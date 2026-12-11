@@ -900,6 +900,51 @@ class _TaskQueueCard(QFrame):
         self.setVisible(len(tasks) > 0)
 
 
+class _ExecutionTrace(QFrame):
+    """One collapsible execution trace per assistant turn (D5/G8).
+
+    Groups a turn's tool calls, diffs, code writes and results under a
+    single collapsed header instead of streaming loose cards into the feed.
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("kali-trace-3d")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 6, 10, 6)
+        lay.setSpacing(6)
+
+        self.header = QToolButton()
+        self.header.setObjectName("kali-trace-header")
+        self.header.setText("Execution trace (0 events)")
+        self.header.setCheckable(True)
+        self.header.setChecked(False)
+        self.header.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.header.toggled.connect(self._on_toggle)
+        lay.addWidget(self.header)
+
+        self.body_host = QWidget()
+        self.body_host.setObjectName("kali-trace-body")
+        self.body = QVBoxLayout(self.body_host)
+        self.body.setContentsMargins(0, 0, 0, 0)
+        self.body.setSpacing(6)
+        self.body_host.setVisible(False)
+        lay.addWidget(self.body_host)
+        self._event_count = 0
+
+    def _on_toggle(self, checked: bool) -> None:
+        self.body_host.setVisible(checked)
+
+    def add_event(self, widget: QWidget) -> None:
+        self._event_count += 1
+        self.body.addWidget(widget)
+        self.header.setText(f"Execution trace ({self._event_count} event{'s' if self._event_count != 1 else ''})")
+
+    @property
+    def event_count(self) -> int:
+        return self._event_count
+
+
 class _MessageBubble(QFrame):
     """Full-width message row with avatar, author, copy action, and markdown segments."""
 
@@ -932,42 +977,49 @@ class _MessageBubble(QFrame):
         outer.setContentsMargins(0, 6, 0, 6)
         outer.setSpacing(12)
 
-        glyph = self._AVATAR_GLYPHS.get(kind, "?")
-        avatar = QLabel(glyph)
-        avatar.setObjectName("kali-chip-3d")
-        avatar.setProperty("kind", kind)
-        avatar.setFixedSize(28, 28)
-        avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        outer.addWidget(avatar, 0, Qt.AlignmentFlag.AlignTop)
-
+        is_user = kind == "user"
         col = QVBoxLayout()
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(4)
 
-        meta = QHBoxLayout()
-        meta.setContentsMargins(0, 0, 0, 0)
-        meta.setSpacing(8)
-        self.author = QLabel(author)
-        self.author.setObjectName("kali-text-strong")
-        meta.addWidget(self.author)
-        self.time_label = QLabel(time.strftime("%H:%M"))
-        self.time_label.setObjectName("kali-text-muted")
-        meta.addWidget(self.time_label)
-        meta.addStretch(1)
+        if not is_user:
+            glyph = self._AVATAR_GLYPHS.get(kind, "?")
+            avatar = QLabel(glyph)
+            avatar.setObjectName("kali-chip-3d")
+            avatar.setProperty("kind", kind)
+            avatar.setFixedSize(28, 28)
+            avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            outer.addWidget(avatar, 0, Qt.AlignmentFlag.AlignTop)
 
-        self.usage_label = QLabel("")
-        self.usage_label.setObjectName("kali-text-muted")
-        self.usage_label.setVisible(False)
-        meta.addWidget(self.usage_label)
+        if not is_user:
+            meta = QHBoxLayout()
+            meta.setContentsMargins(0, 0, 0, 0)
+            meta.setSpacing(8)
+            self.author = QLabel(author)
+            self.author.setObjectName("kali-text-strong")
+            meta.addWidget(self.author)
+            self.header_badge = QLabel("")
+            self.header_badge.setObjectName("kali-text-faint")
+            self.header_badge.setVisible(False)
+            meta.addWidget(self.header_badge)
+            self.time_label = QLabel(time.strftime("%H:%M"))
+            self.time_label.setObjectName("kali-text-muted")
+            meta.addWidget(self.time_label)
+            meta.addStretch(1)
 
-        if kind == "assistant":
-            self.copy_msg_btn = QPushButton("Copy")
-            self.copy_msg_btn.setObjectName("kali-btn-ghost-3d")
-            self.copy_msg_btn.clicked.connect(self._copy_message)
-            meta.addWidget(self.copy_msg_btn)
-        else:
-            self.copy_msg_btn = None
-        col.addLayout(meta)
+            self.usage_label = QLabel("")
+            self.usage_label.setObjectName("kali-text-muted")
+            self.usage_label.setVisible(False)
+            meta.addWidget(self.usage_label)
+
+            if kind == "assistant":
+                self.copy_msg_btn = QPushButton("Copy")
+                self.copy_msg_btn.setObjectName("kali-btn-ghost-3d")
+                self.copy_msg_btn.clicked.connect(self._copy_message)
+                meta.addWidget(self.copy_msg_btn)
+            else:
+                self.copy_msg_btn = None
+            col.addLayout(meta)
 
         self.bubble = QFrame()
         self.bubble.setObjectName("kali-message-bubble-inner")
@@ -989,11 +1041,45 @@ class _MessageBubble(QFrame):
         self.body.setVisible(False)
         self._layout.addWidget(self.body)
 
+        if is_user:
+            # D5/G6: compact right-aligned turn; timestamp lives in the
+            # bubble footer, no avatar column.
+            self.time_label = QLabel(time.strftime("%H:%M"))
+            self.time_label.setObjectName("kali-text-faint")
+            self.time_label.setAlignment(Qt.AlignmentFlag.AlignRight)
+            self._layout.addWidget(self.time_label)
+            self.bubble.setMaximumWidth(560)
+            self.usage_label = QLabel("")
+            self.usage_label.setObjectName("kali-text-muted")
+            self.usage_label.setVisible(False)
+            self.header_badge = QLabel("")
+            self.header_badge.setVisible(False)
+            self.copy_msg_btn = None
+            self.author = QLabel(author)
+            outer.addStretch(1)
+            outer.addLayout(col, 0)
+        else:
+            outer.addLayout(col, 1)
+
         col.addWidget(self.bubble)
-        outer.addLayout(col, 1)
 
         if body:
             self.set_text(body)
+
+    def set_header(self, agent: str, routing: str, model: str, is_local: bool, when: str = "") -> None:
+        """Assistant header badges: `ASSISTANT · routing · model · locality · time` (D5/G7)."""
+        if getattr(self, "kind", "") != "assistant":
+            return
+        parts = ["ASSISTANT"]
+        if routing:
+            parts.append(routing)
+        if model:
+            parts.append(model)
+        parts.append("Local" if is_local else "Remote")
+        if when:
+            parts.append(when)
+        self.header_badge.setText(" · ".join(parts))
+        self.header_badge.setVisible(True)
 
     def set_usage(self, prompt_tokens: int, eval_tokens: int, model: str = "") -> None:
         if prompt_tokens > 0 or eval_tokens > 0:
@@ -1168,6 +1254,8 @@ class ChatPanel(QWidget):
     permission_mode_changed = Signal(str)
     # Emitted from the "Run checks" follow-up chip after a completed turn.
     run_checks_requested = Signal()
+    # Emitted by the graph pill in the selector row (Kilo-style right icons).
+    spatial_map_requested = Signal()
 
     def __init__(self, runtime: AgentRuntime, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1298,9 +1386,9 @@ class ChatPanel(QWidget):
 
         # Agent + model selector as a single popup menu button
         self.agent_btn = QToolButton()
-        self.agent_btn.setObjectName("kali-btn-ghost-3d")
+        self.agent_btn.setObjectName("kali-pill-btn")
         self.agent_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.agent_btn.setText("Kilo CLI  ▾")
+        self.agent_btn.setText("● Hybrid Auto  ▾")
         self.agent_btn.setToolTip("Agent, model, and Kilo session options")
         self._agent_menu = QMenu(self.agent_btn)
 
@@ -1380,7 +1468,7 @@ class ChatPanel(QWidget):
 
         # Kilo model selector — compact, shown only when in Kilo mode
         self.kilo_model = QComboBox()
-        self.kilo_model.setObjectName("kali-input-3d")
+        self.kilo_model.setObjectName("kali-pill-combo")
         self.kilo_model.setToolTip("Kilo / Ollama model")
         self.kilo_model.setVisible(False)
         self.kilo_model.setMinimumWidth(110)
@@ -1390,7 +1478,7 @@ class ChatPanel(QWidget):
 
         # Dynamic Kilo ACP mode selector (populated once ACP session_ready fires)
         self.kilo_mode_combo = QComboBox()
-        self.kilo_mode_combo.setObjectName("kali-input-3d")
+        self.kilo_mode_combo.setObjectName("kali-pill-combo")
         self.kilo_mode_combo.setToolTip("Kilo ACP mode")
         self.kilo_mode_combo.setVisible(False)
         self.kilo_mode_combo.currentIndexChanged.connect(self._on_kilo_mode_changed)
@@ -1398,19 +1486,19 @@ class ChatPanel(QWidget):
 
         # KALI Runtime quick Ollama/active model selector
         self.runtime_model_combo = QComboBox()
-        self.runtime_model_combo.setObjectName("kali-input-3d")
+        self.runtime_model_combo.setObjectName("kali-pill-combo")
         self.runtime_model_combo.setToolTip("Active KALI runtime model")
         self.runtime_model_combo.setMinimumWidth(110)
         self.runtime_model_combo.setMaximumWidth(170)
         self.runtime_model_combo.currentIndexChanged.connect(self._on_runtime_model_changed)
         tbl.addWidget(self.runtime_model_combo)
 
-        tbl.addStretch(1)
-
-        # Route badge — active backend and locality (web route/locality badge)
+        # Route badge — active backend and locality. Hidden: the agent pill
+        # (first in the row) carries the route dot and label.
         self.route_chip = QLabel("")
         self.route_chip.setObjectName("kali-chip-3d")
         self.route_chip.setToolTip("Active backend and locality")
+        self.route_chip.setVisible(False)
         tbl.addWidget(self.route_chip)
 
         # Context meter — prompt tokens of the last request (web kali-ctx-*)
@@ -1422,7 +1510,7 @@ class ChatPanel(QWidget):
 
         # Role selector (KALI Runtime)
         self.role_combo = QComboBox()
-        self.role_combo.setObjectName("kali-input-3d")
+        self.role_combo.setObjectName("kali-pill-combo")
         self.role_combo.setToolTip("Specialized AI role preset")
         self.role_combo.addItem("Coding Agent", "")
         self.role_combo.addItem("Architect", "architect")
@@ -1434,7 +1522,7 @@ class ChatPanel(QWidget):
 
         # Mode selector (KALI Runtime)
         self.mode_combo = QComboBox()
-        self.mode_combo.setObjectName("kali-input-3d")
+        self.mode_combo.setObjectName("kali-pill-combo")
         self.mode_combo.addItems(["Code", "Plan", "Ask", "Debug"])
         self.mode_combo.setCurrentText(self.session.mode.label)
         self.mode_combo.currentTextChanged.connect(self._on_mode_changed)
@@ -1443,7 +1531,7 @@ class ChatPanel(QWidget):
 
         # Permission mode selector (web parity: execution mode in chat header)
         self.permission_combo = QComboBox()
-        self.permission_combo.setObjectName("kali-input-3d")
+        self.permission_combo.setObjectName("kali-pill-combo")
         for mode_key, mode_label in MODE_LABELS.items():
             self.permission_combo.addItem(mode_label, mode_key)
         self.permission_combo.setToolTip(
@@ -1452,10 +1540,27 @@ class ChatPanel(QWidget):
         self.permission_combo.currentIndexChanged.connect(self._on_permission_mode_changed)
         tbl.addWidget(self.permission_combo)
 
+        # Right side of the pill row: workspace graph, export, params.
+        tbl.addStretch(1)
+
+        self.spatial_btn = QToolButton()
+        self.spatial_btn.setObjectName("kali-pill-btn")
+        self.spatial_btn.setText("❖")
+        self.spatial_btn.setToolTip("Open the 3D workspace architecture map")
+        self.spatial_btn.clicked.connect(self.spatial_map_requested.emit)
+        tbl.addWidget(self.spatial_btn)
+
+        self.export_btn = QToolButton()
+        self.export_btn.setObjectName("kali-pill-btn")
+        self.export_btn.setText("⬇")
+        self.export_btn.setToolTip("Export this conversation as Markdown")
+        self.export_btn.clicked.connect(self.export_markdown)
+        tbl.addWidget(self.export_btn)
+
         # Runtime parameters toggle button
         self.params_btn = QToolButton()
-        self.params_btn.setObjectName("kali-btn-ghost-3d")
-        self.params_btn.setText("⚙")
+        self.params_btn.setObjectName("kali-pill-btn")
+        self.params_btn.setText("⚙ Params")
         self.params_btn.setCheckable(True)
         self.params_btn.setToolTip("Ollama runtime parameters (temperature, context, keep-alive, tools)")
         self.params_btn.toggled.connect(lambda checked: self._params_bar.setVisible(checked))
@@ -1590,6 +1695,8 @@ class ChatPanel(QWidget):
         self._current_response_start = ""
         self._stream_buffer = ""
         self._active_assistant: _MessageBubble | None = None
+        self._active_trace: _ExecutionTrace | None = None
+        self._streaming_label: QLabel | None = None
 
         self._insert_empty_card()
 
@@ -1755,8 +1862,6 @@ class ChatPanel(QWidget):
         idx = self.agent_combo.findData(key)
         if idx >= 0:
             self.agent_combo.setCurrentIndex(idx)
-        label = "Kilo CLI" if key == "kilo" else "KALI Runtime"
-        self.agent_btn.setText(f"{label}  ▾")
         self.kilo_model.setVisible(key == "kilo")
 
     def _insert_empty_card(self) -> None:
@@ -2281,7 +2386,6 @@ class ChatPanel(QWidget):
 
     def _on_agent_changed(self, _index: int) -> None:
         kilo = self.agent_combo.currentData() == "kilo"
-        self.agent_btn.setText("Kilo CLI  ▾" if kilo else "KALI Runtime  ▾")
         self._action_kilo.setChecked(kilo)
         self._action_runtime.setChecked(not kilo)
         self.kilo_model.setVisible(kilo)
@@ -2922,6 +3026,8 @@ class ChatPanel(QWidget):
         self.plan_card.setVisible(False)
         self._active_thought = None
         self._active_assistant = None
+        self._active_trace = None
+        self._hide_streaming_indicator()
         self.task_card.setVisible(True)
         self.result_card.setVisible(False)
         self._cancel_requested = False
@@ -3029,6 +3135,8 @@ class ChatPanel(QWidget):
                 self._kilo_replay_agent_open = True
             if self._active_assistant is None or getattr(self._active_assistant, "kind", "") != "assistant":
                 self._active_assistant = self._add_bubble("Kilo", "", kind="assistant")
+            if event.text:
+                self._hide_streaming_indicator()
             self._active_assistant.append_text(event.text)
             self._stream_buffer += event.text
             cursor = self.transcript.textCursor()
@@ -3056,6 +3164,7 @@ class ChatPanel(QWidget):
                 detail = event.message
 
             # Render file edits/diffs directly in chat when payload includes them.
+            self._ensure_trace()
             payload = detail if isinstance(detail, dict) else None
             if payload is None and isinstance(getattr(event, "raw_input", None), dict):
                 payload = event.raw_input
@@ -3749,6 +3858,8 @@ class ChatPanel(QWidget):
         self.input.clear()
         self.plan_card.setVisible(False)
         self._active_thought = None
+        self._active_trace = None
+        self._hide_streaming_indicator()
         self.task_card.setVisible(True)
         self.result_card.setVisible(False)
         self._cancel_requested = False
@@ -3762,7 +3873,9 @@ class ChatPanel(QWidget):
         self._timer.start()
         self._add_bubble("You", raw_text, kind="user")
         self._stream_buffer = ""
-        self._active_assistant = self._add_bubble("KALI", "Thinking…", kind="assistant")
+        self._active_assistant = self._add_bubble("KALI", "", kind="assistant")
+        self._active_assistant.set_header(*self._assistant_header_info())
+        self._show_streaming_indicator()
 
         self.send_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
@@ -3839,16 +3952,21 @@ class ChatPanel(QWidget):
         self.session = session
         for message in session.messages:
             if message.role == "user":
+                self._active_trace = None
                 self._add_bubble("You", message.content, kind="user")
             elif message.role == "assistant":
                 if message.content:
                     self._add_bubble("KALI", message.content, kind="assistant")
-                for call in message.tool_calls or []:
-                    name = (call.get("function") or {}).get("name", "tool")
-                    self._add_tool_row(str(name), "", ok=True)
+                if message.tool_calls:
+                    self._ensure_trace()
+                    for call in message.tool_calls or []:
+                        name = (call.get("function") or {}).get("name", "tool")
+                        self._add_tool_row(str(name), "", ok=True)
             elif message.role == "tool":
                 body = (message.content or "")[:500]
+                self._ensure_trace()
                 self._add_tool_row("result", body, ok=not body.lower().startswith("error"))
+        self._active_trace = None
         self._set_status("Ready")
         self._update_budget_chip()
         return True
@@ -3873,6 +3991,8 @@ class ChatPanel(QWidget):
         self._stream_buffer = ""
         self._active_assistant = None
         self._active_thought = None
+        self._active_trace = None
+        self._streaming_label = None
         self.plan_card.setVisible(False)
         self.task_card.setVisible(False)
         self.result_card.setVisible(False)
@@ -3987,25 +4107,90 @@ class ChatPanel(QWidget):
             chip.setText(f"ctx {_format_token_count(prompt_tokens)} tok")
             chip.setVisible(True)
 
-    def _update_route_chip(self) -> None:
-        """Composer route badge: active backend and its locality."""
-        chip = getattr(self, "route_chip", None)
-        if chip is None:
+    # -- per-turn execution trace (D5/G8) --------------------------------
+    def _ensure_trace(self) -> _ExecutionTrace:
+        """The active turn's execution trace, created lazily after the bubble."""
+        if self._active_trace is not None:
+            return self._active_trace
+        self.empty_card.setVisible(False)
+        trace = _ExecutionTrace(parent=self.chat_body)
+        idx = self.chat_layout.count() - 1
+        if self._active_assistant is not None:
+            bubble_idx = self.chat_layout.indexOf(self._active_assistant)
+            if bubble_idx >= 0:
+                idx = bubble_idx + 1
+        self.chat_layout.insertWidget(idx, trace)
+        self._active_trace = trace
+        QTimer.singleShot(0, self._scroll_chat_to_bottom)
+        return trace
+
+    def _route_to_trace(self, widget: QWidget) -> None:
+        """Move an already-inserted feed card into the active trace, if any."""
+        if self._active_trace is None:
             return
+        self.chat_layout.removeWidget(widget)
+        self._active_trace.add_event(widget)
+
+    # -- streaming indicator (D5/G9) --------------------------------------
+    def _show_streaming_indicator(self) -> None:
+        self._hide_streaming_indicator()
+        if self._active_assistant is None:
+            return
+        label = QLabel("Generating response…")
+        label.setObjectName("kali-streaming-label")
+        idx = self.chat_layout.indexOf(self._active_assistant)
+        if idx >= 0:
+            self.chat_layout.insertWidget(idx + 1, label)
+        else:
+            self.chat_layout.insertWidget(self.chat_layout.count() - 1, label)
+        self._streaming_label = label
+        QTimer.singleShot(0, self._scroll_chat_to_bottom)
+
+    def _hide_streaming_indicator(self) -> None:
+        label = getattr(self, "_streaming_label", None)
+        if label is not None:
+            self.chat_layout.removeWidget(label)
+            label.deleteLater()
+        self._streaming_label = None
+
+    def _assistant_header_info(self) -> tuple[str, str, str, bool, str]:
+        """Live routing/model info for the assistant header badge (D5/G7)."""
+        agent = str(self.agent_combo.currentData() or "").strip()
+        hybrid = self._action_hybrid_fallback.isChecked()
+        if agent == "kilo":
+            routing = "Kilo CLI"
+            model = str(self.kilo_model.currentText() or "").strip()
+            is_local = False
+        else:
+            routing = "Hybrid → Ollama" if hybrid else "Ollama"
+            model = self._active_model_label()
+            is_local = True
+        return agent, routing, model, is_local, time.strftime("%I:%M %p").lstrip("0")
+
+    def _update_route_chip(self) -> None:
+        """Agent pill: active backend, locality dot, and the hidden chip."""
+        chip = getattr(self, "route_chip", None)
+        agent_btn = getattr(self, "agent_btn", None)
         hybrid = getattr(self, "_action_hybrid_fallback", None)
         if str(self.agent_combo.currentData() or "").strip() == "kilo":
-            chip.setText("KILO · remote")
-            state = "warn"
+            text, state, pill = "KILO · remote", "warn", "● Kilo CLI  ▾"
         elif hybrid is not None and hybrid.isChecked():
-            chip.setText("HYBRID · local+remote")
-            state = "busy"
+            text, state, pill = "HYBRID · local+remote", "busy", "● Hybrid Auto  ▾"
         else:
-            chip.setText("OLLAMA · local")
-            state = "done"
-        chip.setProperty("state", state)
-        style = chip.style()
-        style.unpolish(chip)
-        style.polish(chip)
+            text, state, pill = "OLLAMA · local", "done", "● Ollama Local  ▾"
+        if chip is not None:
+            chip.setText(text)
+            chip.setProperty("state", state)
+            style = chip.style()
+            style.unpolish(chip)
+            style.polish(chip)
+        if agent_btn is not None:
+            agent_btn.setText(pill)
+            agent_btn.setProperty("state", state)
+            style = agent_btn.style()
+            style.unpolish(agent_btn)
+            style.polish(agent_btn)
+        self._update_strip()
 
     def _update_placeholder(self) -> None:
         """Dynamic composer placeholder: model, agent and mode (Kilo parity)."""
@@ -4043,11 +4228,17 @@ class ChatPanel(QWidget):
 
     @Slot(str, str)
     def _on_tool(self, name: str, args: str) -> None:
+        self._ensure_trace()
         # Show real edit/write actions directly in chat.
         try:
             parsed = json.loads(args)
         except Exception:
             parsed = None
+        # Some local models emit tool calls as plain JSON text instead of using
+        # native tool calling. The runtime parses and dispatches them, but the
+        # raw JSON already streamed into the live bubble — strip it so the user
+        # sees the resulting card, not the payload.
+        self._strip_text_tool_json_from_stream(parsed if isinstance(parsed, dict) else None)
         if name == "update_plan" and isinstance(parsed, dict) and parsed.get("steps"):
             self.plan_card.set_steps(parsed["steps"])
             self._add_tool_row("plan", f"{len(parsed['steps'])} steps updated", ok=True)
@@ -4073,6 +4264,7 @@ class ChatPanel(QWidget):
 
     @Slot(str, str)
     def _on_tool_result(self, name: str, result: str) -> None:
+        self._ensure_trace()
         try:
             parsed = json.loads(result)
         except Exception:
@@ -4148,6 +4340,7 @@ class ChatPanel(QWidget):
 
     @Slot(str)
     def _on_finished(self, _result: str) -> None:
+        self._hide_streaming_indicator()
         if self._cancel_requested:
             self._set_status("Stopped")
             self._finish_task("Stopped", "Stopped by the user")
@@ -4162,6 +4355,7 @@ class ChatPanel(QWidget):
 
     @Slot(str)
     def _on_failed(self, err: str) -> None:
+        self._hide_streaming_indicator()
         if (
             self._action_hybrid_fallback.isChecked()
             and not self._hybrid_fallback_attempted
@@ -4274,7 +4468,10 @@ class ChatPanel(QWidget):
         self.empty_card.setVisible(False)
         state = "done" if ok else "fail"
         card = _ToolCard(title, detail, state=state, parent=self.chat_body)
-        self.chat_layout.insertWidget(self.chat_layout.count() - 1, card)
+        if self._active_trace is not None:
+            self._active_trace.add_event(card)
+        else:
+            self.chat_layout.insertWidget(self.chat_layout.count() - 1, card)
         self.transcript.moveCursor(self.transcript.textCursor().MoveOperation.End)
         self.transcript.insertPlainText(f"{title}\n{detail}\n" if detail else f"{title}\n")
         QTimer.singleShot(0, self._scroll_chat_to_bottom)
@@ -4287,6 +4484,7 @@ class ChatPanel(QWidget):
         view.set_diff(old_text, new_text)
         view.setMaximumHeight(260)
         bubble.add_widget(view)
+        self._route_to_trace(bubble)
         return bubble
 
     def _add_code_card(self, title: str, text: str) -> _MessageBubble:
@@ -4294,9 +4492,47 @@ class ChatPanel(QWidget):
         block = _CodeBlock(title, text[:12000], parent=bubble)
         block.insert_requested.connect(self.code_insert_requested.emit)
         bubble.add_widget(block)
+        self._route_to_trace(bubble)
         return bubble
 
+    def _strip_text_tool_json_from_stream(self, parsed: dict | None) -> None:
+        """Remove a text-emitted tool-call JSON from the live stream buffer.
+
+        Small local models often answer with the tool call as plain text. The
+        runtime parses and dispatches it (and clears its own transcript copy),
+        but the raw JSON already arrived here via on_delta and would keep
+        rendering in the assistant bubble. Strip exactly that payload — matched
+        by parsed content when available — while preserving any real prose.
+        """
+        if not self._stream_buffer:
+            return
+        candidates: list[str] = []
+        stripped = _strip_tool_json(self._stream_buffer)
+        if stripped != self._stream_buffer:
+            candidates.append(stripped)
+        if parsed is not None:
+            try:
+                blob = json.dumps(parsed, ensure_ascii=False)
+            except Exception:
+                blob = ""
+            if blob:
+                compact = blob.replace(", ", ",").replace(": ", ":")
+                for variant in (blob, compact):
+                    idx = self._stream_buffer.find(variant)
+                    if idx != -1:
+                        candidates.append(
+                            self._stream_buffer[:idx] + self._stream_buffer[idx + len(variant) :]
+                        )
+                        break
+        if not candidates:
+            return
+        # Prefer the parsed-content match (exact), else the heuristic strip.
+        self._stream_buffer = candidates[-1]
+        self._render_stream()
+
     def _render_stream(self) -> None:
+        if self._stream_buffer:
+            self._hide_streaming_indicator()
         if self._active_assistant is None:
             self._active_assistant = self._add_bubble("KALI", self._stream_buffer or "…")
         else:
@@ -4331,3 +4567,43 @@ class ChatPanel(QWidget):
 
 def _esc(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _strip_tool_json(text: str) -> str:
+    """Best-effort removal of a text-emitted tool-call payload from stream text.
+
+    Models with weak tool-calling emit ``{"name": ..., "arguments": {...}}`` or
+    ``{"function": {...}}`` (often fenced in ```json) as chat text. Removes the
+    JSON-looking tail block while preserving everything before it.
+    """
+    # Prefer a fenced block: ```json ... ```
+    fence = re.search(r"```(?:json)?\s*\n(\{.*?\})\s*```", text, re.DOTALL)
+    if fence:
+        try:
+            obj = json.loads(fence.group(1))
+        except Exception:
+            obj = None
+        if isinstance(obj, dict) and _looks_like_tool_call(obj):
+            return (text[: fence.start()] + text[fence.end() :]).strip("\n")
+    # Bare objects: use raw_decode so nested braces parse exactly.
+    decoder = json.JSONDecoder()
+    idx = text.find("{")
+    while idx != -1:
+        try:
+            obj, end = decoder.raw_decode(text, idx)
+        except ValueError:
+            idx = text.find("{", idx + 1)
+            continue
+        if isinstance(obj, dict) and _looks_like_tool_call(obj):
+            return (text[:idx] + text[end:]).strip("\n")
+        idx = text.find("{", idx + 1)
+    return text
+
+
+def _looks_like_tool_call(obj: dict) -> bool:
+    keys = set(obj.keys())
+    return (
+        {"name", "arguments"} <= keys
+        or "function" in keys
+        or ({"tool", "tool_name", "tool_calls"} & keys)
+    )

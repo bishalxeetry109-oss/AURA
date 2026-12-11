@@ -2281,6 +2281,41 @@ QPushButton#kali-btn-primary-3d, QToolButton#kali-btn-primary-3d {{
     padding: 7px 18px;
 }}
 
+/* Execution trace: one collapsed group per assistant turn (D5/G8) */
+QFrame#kali-trace-3d {{
+    background: {t["surface_alt"]};
+    border: 1px solid {t["border"]};
+    border-top-color: {top_bevel};
+    border-radius: {RADIUS["md"]}px;
+}}
+QToolButton#kali-trace-header {{
+    background: transparent;
+    color: {t["text_muted"]};
+    border: none;
+    border-radius: {RADIUS["sm"]}px;
+    padding: 3px 6px;
+    font-size: 9pt;
+    font-weight: 600;
+    text-align: left;
+}}
+QToolButton#kali-trace-header:hover {{
+    background: {t["surface_hover"]};
+    color: {t["text"]};
+}}
+QWidget#kali-trace-body {{
+    background: transparent;
+    border: none;
+}}
+
+/* Streaming indicator: muted italic line under the assistant turn */
+QLabel#kali-streaming-label {{
+    background: transparent;
+    color: {t["text_faint"]};
+    font-style: italic;
+    font-size: 9pt;
+    padding: 2px 4px;
+}}
+
 /* Stop: red square, visually distinct while a run is active */
 QPushButton#kali-btn-stop {{
     background: {error_tint};
@@ -2519,6 +2554,62 @@ QToolButton#kali-strip-btn:hover {{
 }}
 QFrame#kali-selector-row {{
     background: transparent;
+}}
+QToolButton#kali-pill-btn {{
+    background: {t["surface"]};
+    color: {t["text_muted"]};
+    border: 1px solid {t["border"]};
+    border-radius: 13px;
+    padding: 3px 12px;
+    font-size: 9pt;
+    font-weight: 600;
+}}
+QToolButton#kali-pill-btn:hover {{
+    background: {t["surface_alt"]};
+    color: {t["text"]};
+    border-color: {t["accent_soft"]};
+}}
+QToolButton#kali-pill-btn:checked {{
+    background: {accent_subtle};
+    color: {t["accent_soft"]};
+    border-color: {accent_25};
+}}
+QToolButton#kali-pill-btn[state="busy"] {{
+    color: {t["warning"]};
+    border-color: {t["warning"]};
+}}
+QToolButton#kali-pill-btn[state="warn"] {{
+    color: {t["error"]};
+    border-color: {t["error"]};
+}}
+QToolButton#kali-pill-btn[state="done"] {{
+    color: {t["success"]};
+    border-color: {t["success"]};
+}}
+QComboBox#kali-pill-combo {{
+    background: {t["surface"]};
+    color: {t["text_muted"]};
+    border: 1px solid {t["border"]};
+    border-radius: 13px;
+    padding: 2px 10px;
+    font-size: 9pt;
+    font-weight: 600;
+    min-height: 20px;
+}}
+QComboBox#kali-pill-combo:hover {{
+    background: {t["surface_alt"]};
+    color: {t["text"]};
+    border-color: {t["accent_soft"]};
+QComboBox#kali-pill-combo::drop-down {{
+    border: none;
+    width: 16px;
+}}
+QComboBox#kali-pill-combo QAbstractItemView {{
+    background: {t["panel"]};
+    color: {t["text"]};
+    border: 1px solid {t["border"]};
+    selection-background-color: {accent_subtle};
+    selection-color: {t["text"]};
 }}
 
 /* ======================================================
