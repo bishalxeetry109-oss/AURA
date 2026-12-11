@@ -5,7 +5,7 @@ from aura.agent.modes import MODES, get_mode
 
 
 def test_all_expected_modes_exist() -> None:
-    assert set(MODES) == {"code", "plan", "ask", "debug"}
+    assert set(MODES) == {"code", "plan", "ask", "debug", "subagent"}
 
 
 def test_get_mode_returns_named_mode() -> None:

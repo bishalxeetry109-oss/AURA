@@ -6,14 +6,12 @@ action; nothing here is decorative except the brand mark.
 from __future__ import annotations
 
 from aura.branding import APP_NAME, APP_TAGLINE, APP_TAGLINE_CYBER
-from aura.core.permissions import MODE_LABELS, MODES, describe
 from aura.ui.qt import (
-    QActionGroup,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QMenu,
+    QPushButton,
     Qt,
     QToolButton,
     QWidget,
@@ -41,7 +39,9 @@ class HeaderBar(QFrame):
     search_requested = Signal()
     palette_requested = Signal()
     settings_requested = Signal()
-    theme_requested = Signal()
+    theme_cycled = Signal()  # 3-way theme cycle: dark → light → system → dark
+    view_changed = Signal(str)  # Navigation: workspace/editor/spatial/models/sessions
+    context_toggled = Signal()  # Toggle context inspector panel
     open_folder_requested = Signal()
     project_selected = Signal(str)
     model_requested = Signal()
@@ -53,175 +53,226 @@ class HeaderBar(QFrame):
         super().__init__(parent)
         self.setObjectName("appHeader")
         self.setFixedHeight(PANEL["toolbar"])
+        self._active_view = "workspace"  # Track active navigation view
+        self._current_theme = "dark"  # Track current theme for cycling
         self._build_ui()
 
     def _build_ui(self) -> None:
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 0, 10, 0)
-        layout.setSpacing(6)
+        layout.setContentsMargins(20, 0, 20, 0)
+        layout.setSpacing(24)
 
-        self.sidebar_btn = QToolButton()
-        self.sidebar_btn.setText("◧")
-        self.sidebar_btn.setToolTip("Toggle context sidebar (Ctrl+B)")
-        self.sidebar_btn.setObjectName("headerIcon")
-        self.sidebar_btn.clicked.connect(self.sidebar_toggled.emit)
-        layout.addWidget(self.sidebar_btn)
-
+        # Zone 1: Brand button (clickable, navigates to workspace)
+        brand_btn = QPushButton()
+        brand_btn.setObjectName("kali-brand-btn")
+        brand_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        brand_layout = QHBoxLayout()
+        brand_layout.setContentsMargins(0, 0, 0, 0)
+        brand_layout.setSpacing(10)
+        
         logo = QLabel("K")
         logo.setObjectName("brandMark")
-        layout.addWidget(logo)
+        logo.setFixedSize(24, 24)
+        logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        brand_layout.addWidget(logo)
+        
         word = QLabel(APP_NAME)
         word.setObjectName("brandWord")
         word.setToolTip(APP_TAGLINE)
-        layout.addWidget(word)
+        brand_layout.addWidget(word)
+        
+        brand_btn.setLayout(brand_layout)
+        brand_btn.clicked.connect(lambda: self._switch_view("workspace"))
+        layout.addWidget(brand_btn)
 
-        layout.addSpacing(4)
+        # Zone 2: Navigation tabs
+        nav_container = QWidget()
+        nav_container.setObjectName("kali-nav-container")
+        nav_layout = QHBoxLayout(nav_container)
+        nav_layout.setContentsMargins(0, 0, 0, 0)
+        nav_layout.setSpacing(24)
+        
+        self._nav_buttons = {}
+        nav_items = [
+            ("workspace", "Workspace"),
+            ("editor", "Editor"),
+            ("spatial", "3D Spatial"),
+            ("models", "Ollama & Kilo"),
+            ("sessions", "Sessions"),
+        ]
+        
+        for view_id, label in nav_items:
+            btn = QPushButton(label)
+            btn.setObjectName(f"kali-nav-btn-{view_id}")
+            btn.setProperty("active", view_id == self._active_view)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda checked=False, v=view_id: self._switch_view(v))
+            nav_layout.addWidget(btn)
+            self._nav_buttons[view_id] = btn
+        
+        layout.addWidget(nav_container, 1)
 
-        self.project_btn = QToolButton()
-        self.project_btn.setObjectName("headerPill")
-        self.project_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.project_btn.setToolTip("Switch project")
-        self.project_btn.setText("No project  ▾")
-        self.project_menu = QMenu(self.project_btn)
-        self.project_btn.setMenu(self.project_menu)
-        layout.addWidget(self.project_btn)
-
-        self.search_btn = _SearchField()
-        self.search_btn.setObjectName("searchBar")
-        self.search_btn.setPlaceholderText("⌕  Search files, commands…  (Ctrl+Shift+P)")
-        self.search_btn.setMinimumWidth(240)
-        self.search_btn.setMaximumWidth(480)
-        self.search_btn.clicked.connect(self.palette_requested.emit)
-        layout.addWidget(self.search_btn, 1)
-
+        # Zone 3: Right controls
         layout.addStretch(1)
 
-        self.status_chip = QLabel("Ready")
-        self.status_chip.setObjectName("chip")
-        self.status_chip.setProperty("state", "idle")
-        self.status_chip.setToolTip("Agent status")
-        layout.addWidget(self.status_chip)
+        # Context toggle button (only visible in workspace view)
+        self.context_btn = QPushButton()
+        self.context_btn.setObjectName("kali-context-toggle-btn")
+        self.context_btn.setText("⊟ Context")
+        self.context_btn.setToolTip("Show Context & Checks panel")
+        self.context_btn.setProperty("active", False)
+        self.context_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.context_btn.clicked.connect(self._on_context_toggle)
+        layout.addWidget(self.context_btn)
 
-        self.mode_btn = QToolButton()
-        self.mode_btn.setObjectName("headerPill")
-        self.mode_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.mode_btn.setToolTip("Agent permission mode")
-        self.mode_menu = QMenu(self.mode_btn)
-        self._mode_group = QActionGroup(self)
-        self._mode_group.setExclusive(True)
-        self._mode_actions = {}
-        for key in MODES:
-            action = self.mode_menu.addAction(f"{MODE_LABELS[key]} Mode")
-            action.setCheckable(True)
-            self._mode_group.addAction(action)
-            action.setToolTip(describe(key))
-            action.triggered.connect(lambda _checked=False, m=key: self.permission_mode_changed.emit(m))
-            self._mode_actions[key] = action
-        self.mode_btn.setMenu(self.mode_menu)
-        layout.addWidget(self.mode_btn)
-        self.set_permission_mode("trusted")
-
-        self.model_chip = QLabel("no model")
-        self.model_chip.setObjectName("chip")
-        self.model_chip.setToolTip("Active provider and model (click to configure)")
-        self.model_chip.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.model_chip.mousePressEvent = lambda _e: self.model_requested.emit()
-        layout.addWidget(self.model_chip)
-
-        self.health_chip = QLabel("●")
-        self.health_chip.setObjectName("healthChip")
-        self.health_chip.setToolTip("Provider connection (click to re-check)")
-        self.health_chip.setFixedWidth(18)
-        self.health_chip.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.health_chip.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.health_chip.mousePressEvent = lambda _e: self.provider_health_requested.emit()
-        layout.addWidget(self.health_chip)
-
+        # 3-way theme switcher
         self.theme_btn = QToolButton()
-        self.theme_btn.setText("◐")
-        self.theme_btn.setToolTip("Cycle theme (Dark / Cyber / Light / System)")
-        self.theme_btn.setObjectName("headerIcon")
-        self.theme_btn.clicked.connect(self.theme_requested.emit)
+        self.theme_btn.setObjectName("kali-btn-icon-3d")
+        self.theme_btn.setToolTip("Theme: Dark (click for Light)")
+        self.theme_btn.setText("☾")  # Moon for dark
+        self.theme_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.theme_btn.clicked.connect(self._cycle_theme)
         layout.addWidget(self.theme_btn)
 
-        self.settings_btn = QToolButton()
-        self.settings_btn.setText("⚙")
-        self.settings_btn.setToolTip("Settings")
-        self.settings_btn.setObjectName("headerIcon")
-        self.settings_btn.clicked.connect(self.settings_requested.emit)
-        layout.addWidget(self.settings_btn)
+        # Command palette button
+        palette_btn = QPushButton()
+        palette_btn.setObjectName("kali-btn-secondary-3d")
+        palette_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        palette_layout = QHBoxLayout()
+        palette_layout.setContentsMargins(12, 6, 12, 6)
+        palette_layout.setSpacing(8)
+        
+        cmd_icon = QLabel("⌘")
+        cmd_icon.setObjectName("kali-icon-muted")
+        palette_layout.addWidget(cmd_icon)
+        
+        cmd_label = QLabel("Command Palette")
+        palette_layout.addWidget(cmd_label)
+        
+        cmd_hint = QLabel("Ctrl+K")
+        cmd_hint.setObjectName("kali-text-faint")
+        palette_layout.addWidget(cmd_hint)
+        
+        palette_btn.setLayout(palette_layout)
+        palette_btn.clicked.connect(self.palette_requested.emit)
+        layout.addWidget(palette_btn)
+
+    def _switch_view(self, view_id: str) -> None:
+        """Switch active navigation view and update button states."""
+        if view_id == self._active_view:
+            return
+        
+        # Update old button
+        if self._active_view in self._nav_buttons:
+            old_btn = self._nav_buttons[self._active_view]
+            old_btn.setProperty("active", False)
+            old_btn.style().unpolish(old_btn)
+            old_btn.style().polish(old_btn)
+        
+        # Update new button
+        self._active_view = view_id
+        if view_id in self._nav_buttons:
+            new_btn = self._nav_buttons[view_id]
+            new_btn.setProperty("active", True)
+            new_btn.style().unpolish(new_btn)
+            new_btn.style().polish(new_btn)
+        
+        # Toggle context button visibility (only show in workspace view)
+        self.context_btn.setVisible(view_id == "workspace")
+        
+        self.view_changed.emit(view_id)
+
+    def _on_context_toggle(self) -> None:
+        """Toggle context inspector and update button state."""
+        is_active = self.context_btn.property("active")
+        new_state = not is_active
+        self.context_btn.setProperty("active", new_state)
+        self.context_btn.setToolTip(
+            "Hide Context & Checks panel" if new_state else "Show Context & Checks panel"
+        )
+        self.context_btn.style().unpolish(self.context_btn)
+        self.context_btn.style().polish(self.context_btn)
+        self.context_toggled.emit()
+
+    def _cycle_theme(self) -> None:
+        """Cycle through dark → light → system → dark."""
+        cycle_map = {
+            "dark": ("light", "☀", "Theme: Light (click for System)"),
+            "light": ("system", "⚙", "Theme: System (click for Dark)"),
+            "system": ("dark", "☾", "Theme: Dark (click for Light)"),
+        }
+        
+        next_theme, icon, tooltip = cycle_map.get(
+            self._current_theme, ("dark", "☾", "Theme: Dark (click for Light)")
+        )
+        
+        self._current_theme = next_theme
+        self.theme_btn.setText(icon)
+        self.theme_btn.setToolTip(tooltip)
+        self.theme_cycled.emit()
 
     # -- state ---------------------------------------------------------
+    def set_active_view(self, view_id: str) -> None:
+        """Programmatically set the active navigation view."""
+        self._switch_view(view_id)
+
+    def set_context_visible(self, visible: bool) -> None:
+        """Update context button state without emitting signal."""
+        self.context_btn.setProperty("active", visible)
+        self.context_btn.setToolTip(
+            "Hide Context & Checks panel" if visible else "Show Context & Checks panel"
+        )
+        self.context_btn.style().unpolish(self.context_btn)
+        self.context_btn.style().polish(self.context_btn)
+
     def set_project(self, name: str, recents: list[str] | None = None) -> None:
-        label = name or "No project"
-        self.project_btn.setText(f"{label}  ▾")
-        self.project_menu.clear()
-        self.project_menu.addAction("Open Folder…", self.open_folder_requested.emit)
-        recents = recents or []
-        if recents:
-            self.project_menu.addSeparator()
-            for path in recents[:8]:
-                action = self.project_menu.addAction(path)
-                action.triggered.connect(lambda _checked, p=path: self.project_selected.emit(p))
+        # Deprecated - kept for compatibility but not displayed in new design
+        pass
 
     def set_model(self, text: str) -> None:
-        self.model_chip.setText(text)
+        # Deprecated - moved to models view
+        pass
 
     def set_provider_health(self, healthy: bool, detail: str = "") -> None:
-        """Update the provider health indicator."""
-        if healthy:
-            self.health_chip.setText("●")
-            self.health_chip.setProperty("state", "healthy")
-            self.health_chip.setToolTip(f"Provider connected: {detail or 'OK'}")
-        else:
-            self.health_chip.setText("●")
-            self.health_chip.setProperty("state", "unhealthy")
-            self.health_chip.setToolTip(f"Provider unreachable: {detail or 'Check connection'}")
-        self.health_chip.style().unpolish(self.health_chip)
-        self.health_chip.style().polish(self.health_chip)
+        # Deprecated - moved to models view
+        pass
 
     def set_provider_health_checking(self) -> None:
-        self.health_chip.setText("◌")
-        self.health_chip.setProperty("state", "checking")
-        self.health_chip.setToolTip("Checking provider connection...")
-        self.health_chip.style().unpolish(self.health_chip)
-        self.health_chip.style().polish(self.health_chip)
+        # Deprecated - moved to models view
+        pass
 
     def set_permission_mode(self, mode: str) -> None:
-        if mode not in self._mode_actions:
-            mode = "supervised"
-        self._mode_actions[mode].setChecked(True)
-        self.mode_btn.setText(f"{MODE_LABELS[mode]} Mode  ▾")
-        self.mode_btn.setToolTip(describe(mode))
+        # Deprecated - moved to settings
+        pass
 
     def set_agent_status(self, text: str) -> None:
-        raw = (text or "Ready").strip()
-        lower = raw.lower()
-        state = "idle"
-        short = raw
-        if "error" in lower or "failed" in lower or "unavailable" in lower:
-            state = "fail"
-            if ";" in raw:
-                short = raw.split(";", 1)[0].strip()
-        elif "approval" in lower or "waiting" in lower:
-            state = "warn"
-        elif any(
-            k in lower
-            for k in ("running", "thinking", "checking", "starting", "cancelling", "resuming", "tool:")
-        ):
-            state = "busy"
-        elif "completed" in lower or "kilo ready" in lower or "acp v1" in lower:
-            state = "done"
-        if len(short) > 28:
-            short = short[:25].rstrip() + "…"
-        self.status_chip.setText(short)
-        self.status_chip.setToolTip(raw)
-        self.status_chip.setProperty("state", state)
-        self.status_chip.style().unpolish(self.status_chip)
-        self.status_chip.style().polish(self.status_chip)
+        # Deprecated - status moved to chat panel
+        pass
 
     def set_theme(self, theme: str) -> None:
-        """Update tagline based on theme."""
+        """Update theme state and button appearance."""
+        theme = theme.lower()
+        if theme not in ("dark", "light", "system"):
+            theme = "dark"
+        
+        self._current_theme = theme
+        
+        icon_map = {
+            "dark": "☾",  # Moon
+            "light": "☀",  # Sun
+            "system": "⚙",  # Monitor/System icon
+        }
+        
+        tooltip_map = {
+            "dark": "Theme: Dark (click for Light)",
+            "light": "Theme: Light (click for System)",
+            "system": "Theme: System (click for Dark)",
+        }
+        
+        self.theme_btn.setText(icon_map.get(theme, "☾"))
+        self.theme_btn.setToolTip(tooltip_map.get(theme, "Theme: Dark"))
+        
+        # Update brand tagline based on theme
         word = self.findChild(QLabel, "brandWord")
         if word:
             if theme == "cyber":

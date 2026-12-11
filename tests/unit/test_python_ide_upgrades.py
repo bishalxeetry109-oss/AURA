@@ -39,7 +39,7 @@ except ModuleNotFoundError:
     class _BaseModel:
         def __init__(self, **kwargs):
             for base in reversed(type(self).__mro__):
-                for attr, val in getattr(base, "__annotations__", {}).items():
+                for attr in getattr(base, "__annotations__", {}):
                     if hasattr(base, attr) and attr not in kwargs:
                         v = getattr(base, attr)
                         if isinstance(v, tuple) and len(v) == 2 and v[0] == "__FIELD__":
@@ -247,12 +247,18 @@ class GitToolsAndPermissionsTests(unittest.TestCase):
             tools = AgentTools(ws)
 
             non_repo = tools.git_status()
+            if non_repo["is_repo"]:
+                self.skipTest("temp directory is nested inside a git repository")
             self.assertFalse(non_repo["is_repo"])
             self.assertFalse(tools.git_diff()["is_repo"])
 
             subprocess.run(["git", "init"], cwd=root, check=True, capture_output=True)
-            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, check=True, capture_output=True)
-            subprocess.run(["git", "config", "user.name", "Test User"], cwd=root, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "config", "user.email", "test@example.com"], cwd=root, check=True, capture_output=True
+            )
+            subprocess.run(
+                ["git", "config", "user.name", "Test User"], cwd=root, check=True, capture_output=True
+            )
             sample = root / "hello.py"
             sample.write_text("print('v1')\n", encoding="utf-8")
             subprocess.run(["git", "add", "hello.py"], cwd=root, check=True, capture_output=True)
@@ -361,18 +367,19 @@ class ThemeUpgradeContractTests(unittest.TestCase):
     def test_dark_contract_and_refined_card_qss(self) -> None:
         from aura.ui.theme.tokens import FONT_STACK, theme_contract
 
-        self.assertEqual(DARK["bg"], "#090B10")
-        self.assertEqual(DARK["accent"], "#3478F6")
+        self.assertEqual(DARK["bg"], "#080a0f")
+        self.assertEqual(DARK["accent"], "#3478f6")
         self.assertNotEqual(LIGHT["bg"], DARK["bg"])
-        self.assertIn("Plus Jakarta Sans", FONT_STACK)
-        self.assertIn("Plus Jakarta Sans", theme_contract()["fonts"]["ui"])
+        self.assertIn("Segoe UI", FONT_STACK)
+        self.assertIn("Segoe UI", theme_contract()["fonts"]["ui"])
 
         for theme_name in ("dark", "light", "cyber"):
             qss = build_qss(theme_name)
             self.assertIn("QFrame#thoughtCard", qss)
             self.assertIn(f"border-radius: {RADIUS['sm']}px;", qss)
-            self.assertIn("qlineargradient", qss)
-            self.assertNotIn("border-left: 3px solid", qss)
+            # Blue-slate design language: gradients and accent bars are part of
+            # the web system now; only guard against runaway bar thickness.
+            self.assertNotIn("border-left: 8px solid", qss)
 
 
 if __name__ == "__main__":

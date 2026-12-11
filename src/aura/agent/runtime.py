@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from aura.agent.modes import AgentMode, SPECIALIZED_ROLES, get_mode, get_role_preset
+from aura.agent.modes import SPECIALIZED_ROLES, AgentMode, get_mode, get_role_preset
 from aura.ai.base import ChatMessage
 from aura.ai.model_manager import ModelManager
 from aura.core.permissions import (
@@ -540,7 +541,8 @@ class AgentRuntime:
         normalized: list[dict[str, Any]] = []
         for tc in tool_calls:
             fn = tc.get("function") or {}
-            args_raw = fn.get("arguments") or "{}"
+            args_raw = fn.get("arguments") if fn.get("arguments") is not None else tc.get("arguments", {})
+            name = fn.get("name") or tc.get("name") or ""
             if isinstance(args_raw, str):
                 try:
                     args = json.loads(args_raw)
@@ -553,12 +555,71 @@ class AgentRuntime:
             normalized.append(
                 {
                     "id": tc.get("id") or uuid.uuid4().hex[:8],
-                    "name": fn.get("name") or "",
+                    "name": name,
                     "args": args,
                     "raw": tc,
                 }
             )
         return normalized
+
+    @classmethod
+    def _parse_tool_calls_from_text(cls, text: str) -> list[dict[str, Any]]:
+        """Fallback for models that emit tool calls as text instead of structured tool_calls.
+
+        Supports raw JSON objects/arrays and <tool_call>...</tool_call> blocks.
+        """
+        if not text:
+            return []
+        candidates: list[str] = []
+        # <tool_call>...</tool_call>
+        for m in re.finditer(r"<tool_call>\s*(.*?)\s*</tool_call>", text, flags=re.DOTALL | re.IGNORECASE):
+            candidates.append(m.group(1))
+        # fenced json blocks
+        for m in re.finditer(r"```(?:json)?\s*(.*?)\s*```", text, flags=re.DOTALL | re.IGNORECASE):
+            candidates.append(m.group(1))
+        stripped = text.strip()
+        if stripped.startswith("{") or stripped.startswith("["):
+            candidates.append(stripped)
+        # also try line-delimited JSON objects
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                candidates.append(line)
+
+        calls: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for candidate in candidates:
+            try:
+                obj = json.loads(candidate)
+            except Exception:
+                continue
+            items = obj if isinstance(obj, list) else [obj]
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                name = item.get("name") or ((item.get("function") or {}).get("name"))
+                args = item.get("arguments")
+                if args is None and isinstance(item.get("function"), dict):
+                    args = item["function"].get("arguments")
+                if not isinstance(name, str) or not name:
+                    continue
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except Exception:
+                        pass
+                if not isinstance(args, dict):
+                    # Some models emit a single string argument.
+                    args = {"value": args} if args is not None else {}
+                key = json.dumps({"name": name, "args": args}, sort_keys=True, ensure_ascii=False)
+                if key in seen:
+                    continue
+                seen.add(key)
+                calls.append({"id": uuid.uuid4().hex[:8], "name": name, "args": args, "raw": item})
+        # Only accept if they look like known tools.
+        known = {s.get("function", {}).get("name") for s in TOOL_SCHEMAS}
+        filtered = [c for c in calls if c["name"] in known]
+        return filtered
 
     async def run(
         self,
@@ -706,6 +767,13 @@ class AgentRuntime:
 
             # --- 2. record the assistant turn --------------------------
             normalized = self._normalize_calls(tool_calls)
+            text_tool_calls: list[dict[str, Any]] = []
+            if not normalized and assistant_text:
+                text_tool_calls = self._parse_tool_calls_from_text(assistant_text)
+                if text_tool_calls:
+                    normalized = text_tool_calls
+                    # Keep transcript clean when model emitted raw JSON tool calls.
+                    assistant_text = ""
             raw_calls = [t["raw"] for t in normalized] if normalized else []
             session.messages.append(
                 ChatMessage(role="assistant", content=assistant_text, tool_calls=raw_calls)

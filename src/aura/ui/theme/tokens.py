@@ -1,4 +1,4 @@
-"""KALI design tokens and theme stylesheet builder.
+"""KALI design tokens and theme stylesheet builder (Qoder-inspired flat design).
 
 One source of truth for colours, spacing and chrome. Widgets that paint their
 own surfaces (editor, terminal, chat, git) read tokens instead of hardcoding
@@ -8,50 +8,69 @@ Themes: ``dark`` (default), ``light``, ``cyber`` and ``system`` (follows the OS)
 """
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 THEMES = ("dark", "light", "cyber", "system")
 
 DARK: dict[str, Any] = {
-    # KALI reference palette (docs/design/KALI_DESIGN_FOUNDATION.md)
-    "bg": "#090B10",
-    "sidebar": "#0C0F16",
-    "surface": "#10141D",
-    "panel": "#10141D",
-    "surface_alt": "#151B27",
-    "surface_hover": "#1B2332",
-    "border": "#252D3B",
-    "border_strong": "#37425A",
-    "text": "#F4F6FA",
-    "text_muted": "#A3ADBD",
+    # Blue-slate architectural palette ported from the web client (index.css
+    # ``:root.dark``): deep blue-black surfaces with beveled elevation.
+    "bg": "#080a0f",
+    "sidebar": "#0c0f16",
+    "surface": "#10141d",
+    "panel": "#10141d",
+    "surface_alt": "#151b27",
+    "surface_hover": "#1b2332",
+    "surface_raised": "#151b27",
+    "surface_recessed": "#0d1118",
+    "border": "#252d3b",
+    "border_strong": "#37425a",
+    "border_subtle": "#1e2838",
+    "text": "#f4f6fa",
+    "text_muted": "#a3adbd",
     "text_faint": "#687487",
-    "accent": "#3478F6",
-    "accent_soft": "#5798FF",
-    "accent_border": "#3D6BC4",
-    "selection": "#1C2A4D",
-    "success": "#27C978",
-    "warning": "#F4B544",
-    "error": "#F06464",
-    "editor_bg": "#0B0E14",
-    "editor_fg": "#F4F6FA",
-    "gutter_bg": "#0C0F16",
-    "gutter_fg": "#4C586B",
-    "gutter_current": "#A3ADBD",
-    "current_line": "#141A26",
-    "terminal_bg": "#07090E",
-    "terminal_fg": "#E7EAF0",
-    "card_bg": "#10141D",
-    "grid_color": "#1B2332",
-    "health_healthy": "#27C978",
-    "health_unhealthy": "#F06464",
+    "accent": "#3478f6",
+    "accent_soft": "#5798ff",
+    "accent_strong": "#1e60d6",
+    "accent_border": "#3d6bc4",
+    "selection": "#1c2a4d",
+    "success": "#27c978",
+    "success_soft": "#052e16",
+    "success_border": "#166534",
+    "warning": "#f4b544",
+    "warning_soft": "#3d2a00",
+    "warning_border": "#784600",
+    "error": "#f06464",
+    "error_soft": "#3d0d0d",
+    "error_border": "#7f1d1d",
+    "editor_bg": "#0b0e14",
+    "editor_fg": "#f4f6fa",
+    "gutter_bg": "#0c0f16",
+    "gutter_fg": "#4c586b",
+    "gutter_current": "#cbd5e1",
+    "current_line": "#141a26",
+    "terminal_bg": "#0b0e14",
+    "terminal_fg": "#f4f6fa",
+    "card_bg": "#10141d",
+    "grid_color": "#1e2838",
+    "health_healthy": "#27c978",
+    "health_unhealthy": "#f06464",
     "health_unknown": "#687487",
-    "chat_user_bg": "#141C2E",
-    "chat_user_border": "#27406E",
-    "chat_assistant_bg": "#10141D",
-    "chat_assistant_border": "#252D3B",
-    "chat_tool_bg": "#0D121B",
-    "chat_tool_border": "#1E2736",
-    "chat_composer_bg": "#0E131C",
+    "chat_user_bg": "#141c2e",
+    "chat_user_border": "#27406e",
+    "chat_assistant_bg": "#10141d",
+    "chat_assistant_border": "#252d3b",
+    "chat_tool_bg": "#0d121b",
+    "chat_tool_border": "#1e2736",
+    "chat_composer_bg": "#0e131c",
+    "scroll_thumb": "#2b3547",
+    "scroll_track": "transparent",
+    # Architectural bevel elevation from the web depth system.
+    "bevel_top": "rgba(255, 255, 255, 0.08)",
+    "bevel_top_strong": "rgba(255, 255, 255, 0.14)",
+    "bevel_bottom": "rgba(0, 0, 0, 0.40)",
+    "bevel_bottom_strong": "rgba(0, 0, 0, 0.50)",
     "syntax": {
         "Keyword": "#c586c0",
         "Keyword.Type": "#4ec9b0",
@@ -73,50 +92,68 @@ DARK: dict[str, Any] = {
         "Number": "#b5cea8",
         "Literal.Number": "#b5cea8",
         "Comment": "#6a9955",
-        "Operator": "#c6ccd2",
-        "Punctuation": "#c6ccd2",
+        "Operator": "#8d9ab0",
+        "Punctuation": "#8d9ab0",
     },
 }
 
 LIGHT: dict[str, Any] = {
-    "bg": "#F6F7FA",
-    "sidebar": "#FFFFFF",
-    "surface": "#FFFFFF",
-    "panel": "#FFFFFF",
-    "surface_alt": "#F0F3F8",
-    "surface_hover": "#E7ECF4",
-    "border": "#DDE2EA",
-    "border_strong": "#C6CEDA",
-    "text": "#10141B",
-    "text_muted": "#5A6472",
-    "text_faint": "#8C95A3",
-    "accent": "#2563EB",
-    "accent_soft": "#3478F6",
-    "accent_border": "#A9C3F8",
-    "selection": "#D6E2FD",
-    "success": "#128A4E",
-    "warning": "#A15C00",
-    "error": "#C62828",
-    "editor_bg": "#FFFFFF",
-    "editor_fg": "#10141B",
-    "gutter_bg": "#F3F5F9",
-    "gutter_fg": "#9BA4B2",
-    "gutter_current": "#3A4350",
-    "current_line": "#EEF3FB",
-    "terminal_bg": "#FBFCFE",
-    "terminal_fg": "#10141B",
-    "card_bg": "#FFFFFF",
-    "grid_color": "#E7ECF4",
-    "health_healthy": "#128A4E",
-    "health_unhealthy": "#C62828",
-    "health_unknown": "#5A6472",
-    "chat_user_bg": "#EAF1FF",
-    "chat_user_border": "#C9D8F5",
-    "chat_assistant_bg": "#FFFFFF",
-    "chat_assistant_border": "#DDE2EA",
-    "chat_tool_bg": "#F6F8FB",
-    "chat_tool_border": "#E3E8EF",
-    "chat_composer_bg": "#FFFFFF",
+    # Light counterpart ported from the web client (``:root`` light tokens).
+    "bg": "#f4f6fb",
+    "sidebar": "#fcfdff",
+    "surface": "#ffffff",
+    "panel": "#ffffff",
+    "surface_alt": "#eef2f8",
+    "surface_hover": "#e5ebf4",
+    "surface_raised": "#ffffff",
+    "surface_recessed": "#e5ebf4",
+    "border": "#dce2ec",
+    "border_strong": "#c4cddb",
+    "border_subtle": "#e8edf3",
+    "text": "#10141b",
+    "text_muted": "#56606e",
+    "text_faint": "#7b8494",
+    "accent": "#2563eb",
+    "accent_soft": "#3478f6",
+    "accent_strong": "#1d4ed8",
+    "accent_border": "#a5c2f7",
+    "selection": "#d6e2fd",
+    "success": "#128a4e",
+    "success_soft": "#dcfce7",
+    "success_border": "#86efac",
+    "warning": "#a15c00",
+    "warning_soft": "#fef3c7",
+    "warning_border": "#fde68a",
+    "error": "#c62828",
+    "error_soft": "#fee2e2",
+    "error_border": "#fca5a5",
+    "editor_bg": "#ffffff",
+    "editor_fg": "#10141b",
+    "gutter_bg": "#f8fafc",
+    "gutter_fg": "#94a3b8",
+    "gutter_current": "#57606a",
+    "current_line": "#eef3fb",
+    "terminal_bg": "#ffffff",
+    "terminal_fg": "#10141b",
+    "card_bg": "#ffffff",
+    "grid_color": "#e8edf3",
+    "health_healthy": "#128a4e",
+    "health_unhealthy": "#c62828",
+    "health_unknown": "#7b8494",
+    "chat_user_bg": "#eaf1ff",
+    "chat_user_border": "#c9d8f5",
+    "chat_assistant_bg": "#f8fafc",
+    "chat_assistant_border": "#e2e8f0",
+    "chat_tool_bg": "#f1f5f9",
+    "chat_tool_border": "#e2e8f0",
+    "chat_composer_bg": "#ffffff",
+    "scroll_thumb": "#cfd6e3",
+    "scroll_track": "transparent",
+    # Architectural bevel elevation from the web depth system.
+    "bevel_top": "rgba(255, 255, 255, 0.90)",
+    "bevel_top_strong": "rgba(255, 255, 255, 0.95)",
+    "bevel_bottom": "rgba(15, 23, 42, 0.05)",
+    "bevel_bottom_strong": "rgba(15, 23, 42, 0.08)",
     "syntax": {
         "Keyword": "#8250df",
         "Keyword.Type": "#0550ae",
@@ -125,8 +162,8 @@ LIGHT: dict[str, Any] = {
         "Name.Builtin": "#0550ae",
         "Name.Builtin.Pseudo": "#0550ae",
         "Name.Class": "#0550ae",
-        "Name.Function": "#8250df",
-        "Name.Decorator": "#8250df",
+        "Name.Function": "#6639ba",
+        "Name.Decorator": "#6639ba",
         "Name.Attribute": "#953800",
         "Name.Tag": "#116329",
         "Name.Variable": "#953800",
@@ -138,76 +175,93 @@ LIGHT: dict[str, Any] = {
         "Number": "#0550ae",
         "Literal.Number": "#0550ae",
         "Comment": "#6e7781",
-        "Operator": "#24292f",
-        "Punctuation": "#24292f",
+        "Operator": "#57606a",
+        "Punctuation": "#57606a",
     },
 }
 
 CYBER: dict[str, Any] = {
-    "bg": "#05070A",
-    "sidebar": "#080C14",
-    "surface": "#0A0E18",
-    "panel": "#0C111A",
+    "bg": "#05070a",
+    "sidebar": "#080c14",
+    "surface": "#0a0e18",
+    "panel": "#0c111a",
     "surface_alt": "#111926",
-    "surface_hover": "#1A2336",
-    "border": "#1E2838",
-    "border_strong": "#2A3548",
-    "text": "#E8ECF4",
-    "text_muted": "#8B99AB",
-    "text_faint": "#4F5E72",
-    "accent": "#00F0FF",
-    "accent_soft": "#40F4FF",
-    "accent_border": "#00A8B4",
-    "selection": "#0D2A3D",
-    "success": "#00FF9D",
-    "warning": "#FFB800",
-    "error": "#FF3366",
+    "surface_hover": "#1a2336",
+    "surface_raised": "#111926",
+    "surface_recessed": "#080c12",
+    "border": "#1e2838",
+    "border_strong": "#2a3548",
+    "border_subtle": "#182030",
+    "text": "#e8ecf4",
+    "text_muted": "#8b99ab",
+    "text_faint": "#4f5e72",
+    "accent": "#00f0ff",
+    "accent_soft": "#40f4ff",
+    "accent_strong": "#00b8cc",
+    "accent_border": "#00a8b4",
+    "selection": "#0d2a3d",
+    "success": "#00ff9d",
+    "success_soft": "#003d26",
+    "success_border": "#008f5e",
+    "warning": "#ffb800",
+    "warning_soft": "#3d2f00",
+    "warning_border": "#7a5a00",
+    "error": "#ff3366",
+    "error_soft": "#3d0814",
+    "error_border": "#7f0d1f",
     "editor_bg": "#060910",
-    "editor_fg": "#E8ECF4",
-    "gutter_bg": "#080C14",
-    "gutter_fg": "#3A4656",
-    "gutter_current": "#7A8BA3",
-    "current_line": "#0E1520",
+    "editor_fg": "#e8ecf4",
+    "gutter_bg": "#080c14",
+    "gutter_fg": "#3a4656",
+    "gutter_current": "#7a8ba3",
+    "current_line": "#0e1520",
     "terminal_bg": "#030508",
-    "terminal_fg": "#E8ECF4",
-    "card_bg": "#0C111A",
-    "grid_color": "#1A2336",
-    "health_healthy": "#00FF9D",
-    "health_unhealthy": "#FF3366",
-    "health_unknown": "#8B99AB",
-    "neon_primary": "#00F0FF",
-    "neon_secondary": "#7B2FFF",
-    "neon_tertiary": "#FF3366",
-    "chat_user_bg": "#0D1A24",
+    "terminal_fg": "#e8ecf4",
+    "card_bg": "#0c111a",
+    "grid_color": "#1a2336",
+    "health_healthy": "#00ff9d",
+    "health_unhealthy": "#ff3366",
+    "health_unknown": "#8b99ab",
+    "neon_primary": "#00f0ff",
+    "neon_secondary": "#7b2fff",
+    "neon_tertiary": "#ff3366",
+    "chat_user_bg": "#0d1a24",
     "chat_user_border": "#114355",
-    "chat_assistant_bg": "#0C111A",
-    "chat_assistant_border": "#1E2838",
-    "chat_tool_bg": "#080D14",
+    "chat_assistant_bg": "#0c111a",
+    "chat_assistant_border": "#1e2838",
+    "chat_tool_bg": "#080d14",
     "chat_tool_border": "#182233",
-    "chat_composer_bg": "#0A0F18",
+    "chat_composer_bg": "#0a0f18",
+    "scroll_thumb": "#2a3548",
+    "scroll_track": "transparent",
+    # 3D bevel elevation tokens for tactile UI
+    "bevel_top": "rgba(0, 240, 255, 0.12)",
+    "bevel_top_strong": "rgba(0, 240, 255, 0.20)",
+    "bevel_bottom": "rgba(0, 0, 0, 0.20)",
+    "bevel_bottom_strong": "rgba(0, 0, 0, 0.32)",
     "syntax": {
-        "Keyword": "#FF3366",
-        "Keyword.Type": "#00F0FF",
-        "Keyword.Constant": "#FFB800",
-        "Keyword.Namespace": "#7B2FFF",
-        "Name.Builtin": "#00F0FF",
-        "Name.Builtin.Pseudo": "#FFB800",
-        "Name.Class": "#7B2FFF",
-        "Name.Function": "#00FF9D",
-        "Name.Decorator": "#FFB800",
-        "Name.Attribute": "#40F4FF",
-        "Name.Tag": "#FF3366",
-        "Name.Variable": "#40F4FF",
-        "Name.Constant": "#FFB800",
-        "String": "#00FF9D",
-        "Literal.String": "#00FF9D",
-        "String.Doc": "#8B99AB",
-        "String.Escape": "#FFB800",
-        "Number": "#FFB800",
-        "Literal.Number": "#FFB800",
-        "Comment": "#4F5E72",
-        "Operator": "#E8ECF4",
-        "Punctuation": "#8B99AB",
+        "Keyword": "#ff3366",
+        "Keyword.Type": "#00f0ff",
+        "Keyword.Constant": "#ffb800",
+        "Keyword.Namespace": "#7b2fff",
+        "Name.Builtin": "#00f0ff",
+        "Name.Builtin.Pseudo": "#ffb800",
+        "Name.Class": "#7b2fff",
+        "Name.Function": "#00ff9d",
+        "Name.Decorator": "#ffb800",
+        "Name.Attribute": "#40f4ff",
+        "Name.Tag": "#ff3366",
+        "Name.Variable": "#40f4ff",
+        "Name.Constant": "#ffb800",
+        "String": "#00ff9d",
+        "Literal.String": "#00ff9d",
+        "String.Doc": "#8b99ab",
+        "String.Escape": "#ffb800",
+        "Number": "#ffb800",
+        "Literal.Number": "#ffb800",
+        "Comment": "#4f5e72",
+        "Operator": "#e8ecf4",
+        "Punctuation": "#8b99ab",
     },
 }
 
@@ -215,12 +269,12 @@ PALETTES = {"dark": DARK, "light": LIGHT, "cyber": CYBER}
 
 # -- token scales -------------------------------------------------------
 SPACE: dict[str, int] = {"xxs": 2, "xs": 4, "sm": 6, "md": 10, "lg": 14, "xl": 20, "xxl": 28}
-RADIUS: dict[str, int] = {"xs": 4, "sm": 6, "md": 8, "lg": 12, "xl": 16, "pill": 999}
-MOTION_MS: dict[str, int] = {"fast": 80, "normal": 130, "slow": 200}
+RADIUS: dict[str, int] = {"xs": 3, "sm": 4, "md": 6, "lg": 8, "xl": 12, "pill": 9999}
+MOTION_MS: dict[str, int] = {"fast": 80, "normal": 140, "slow": 220}
 Z: dict[str, int] = {"base": 0, "panel": 10, "sticky": 20, "overlay": 100, "dialog": 200, "toast": 300}
 PANEL = {
     "rail": 52,
-    "sidebar": 272,
+    "sidebar": 280,
     "agent": 440,
     "timeline": 320,
     "preview": 360,
@@ -231,22 +285,48 @@ PANEL = {
 }
 LAYOUT = {"min_window_width": 1280, "min_window_height": 760}
 BREAKPOINTS = {"compact": 680, "tablet": 900, "laptop": 1280, "desktop": 1600}
-FONT_STACK = '"Plus Jakarta Sans", "DM Sans", "Segoe UI Variable", "Segoe UI", system-ui'
+FONT_STACK = '"Plus Jakarta Sans", "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui'
 MONO_STACK = '"JetBrains Mono", "Cascadia Code", "Fira Code", "Consolas", monospace'
+
+
+def load_fonts() -> int:
+    """Register bundled web fonts (Plus Jakarta Sans, JetBrains Mono).
+
+    Mirrors the web client's typography (``index.css`` font stacks). Safe to
+    call more than once and harmless when the asset files are missing.
+    """
+    fonts_dir = Path(__file__).resolve().parent.parent / "assets" / "fonts"
+    if not fonts_dir.is_dir():
+        return 0
+    try:
+        from aura.ui.qt import QFontDatabase
+    except Exception:
+        return 0
+    loaded = 0
+    for path in sorted(fonts_dir.glob("*.ttf")):
+        try:
+            if QFontDatabase.addApplicationFont(str(path)) >= 0:
+                loaded += 1
+        except Exception:
+            continue
+    return loaded
 TYPE_SCALE: dict[str, dict[str, int | str]] = {
     "display": {"size": 17, "weight": 700},
     "title": {"size": 13, "weight": 600},
-    "heading": {"size": 10, "weight": 600},
-    "body": {"size": 10, "weight": 400},
-    "label": {"size": 9, "weight": 500},
-    "caption": {"size": 8, "weight": 400},
+    "heading": {"size": 11, "weight": 600},
+    "body": {"size": 13, "weight": 400},
+    "label": {"size": 11, "weight": 500},
+    "caption": {"size": 10, "weight": 400},
+    "xs": {"size": 9, "weight": 400},
 }
 SHADOW = {
     "none": "none",
-    "sm": "0 1px 3px rgba(0, 0, 0, 0.35)",
-    "md": "0 4px 16px rgba(0, 0, 0, 0.45)",
-    "lg": "0 8px 32px rgba(0, 0, 0, 0.55)",
-    "glow": "0 0 12px rgba(52, 120, 246, 0.25)",
+    "xs": "0 1px 2px rgba(0, 0, 0, 0.25)",
+    "sm": "0 2px 4px rgba(0, 0, 0, 0.3), 0 8px 16px rgba(0, 0, 0, 0.2)",
+    "md": "0 4px 12px rgba(0, 0, 0, 0.35), 0 16px 32px rgba(0, 0, 0, 0.25)",
+    "lg": "0 8px 24px rgba(0, 0, 0, 0.4), 0 32px 64px rgba(0, 0, 0, 0.3)",
+    "glow": "0 4px 16px rgba(76, 141, 255, 0.25)",
+    "glow_strong": "0 8px 32px rgba(76, 141, 255, 0.35)",
 }
 
 
@@ -319,12 +399,50 @@ def build_qss(theme: str = "dark") -> str:
     error_tint = _rgba(t["error"], 0.12)
     muted_tint = _rgba(t["text_muted"], 0.12)
 
+    # Use new token names with fallbacks for backward compatibility
+    border_strong = t.get("border_strong", t["border"])
+    surface_raised = t.get("surface_raised", t["surface_alt"])
+    surface_recessed = t.get("surface_recessed", t["surface_alt"])
+    border_subtle = t.get("border_subtle", t["border"])
+    success_border = t.get("success_border", t["success"])
+    warning_border = t.get("warning_border", t["warning"])
+    error_border = t.get("error_border", t["error"])
+    chat_user_bg = t.get("chat_user_bg", surface_recessed)
+    chat_user_border = t.get("chat_user_border", border_strong)
+    chat_tool_bg = t.get("chat_tool_bg", surface_recessed)
+    chat_tool_border = t.get("chat_tool_border", border_subtle)
+
+    # Pre-compute _rgba values for use in f-string
+    error_45 = _rgba(t["error"], 0.45)
+    error_06 = _rgba(t["error"], 0.06)
+    error_12 = _rgba(t["error"], 0.12)
+    error_55 = _rgba(t["error"], 0.55)
+    error_35 = _rgba(t["error"], 0.35)
+    error_50 = _rgba(t["error"], 0.50)
+    accent_45 = _rgba(t["accent"], 0.45)
+    accent_32 = _rgba(t["accent"], 0.32)
+    accent_30 = _rgba(t["accent"], 0.30)
+    accent_25 = _rgba(t["accent"], 0.25)
+    accent_35 = _rgba(t["accent"], 0.35)
+    success_40 = _rgba(t["success"], 0.40)
+    success_35 = _rgba(t["success"], 0.35)
+    success_42 = _rgba(t["success"], 0.42)
+    success_45 = _rgba(t["success"], 0.45)
+    warning_50 = _rgba(t["warning"], 0.50)
+    warning_45 = _rgba(t["warning"], 0.45)
+    warning_55 = _rgba(t["warning"], 0.55)
+    border_45 = _rgba(t["border"], 0.45)
+    white_28 = _rgba("#ffffff", 0.28)
+    white_12 = _rgba("#ffffff", 0.12)
+    black_30 = _rgba("#000000", 0.30)
+    white_30 = _rgba("#ffffff", 0.30)
+
     cyber_extra = ""
     if is_cyber:
         cyber_extra = f"""
 /* -- Cyber Theme Specific -- */
 QLabel#brandMark {{
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {t["neon_primary"]}, stop:1 {t["neon_secondary"]});
+    background: {t["neon_primary"]};
     color: #061018;
     border: 1px solid {t["accent_border"]};
 }}
@@ -351,10 +469,419 @@ QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QComboBox:focus, QSpinBo
    KALI IDE — Token-Driven Desktop Design System
    ====================================================== */
 
+* {{
+    outline: none;
+}}
+
 /* Base reset */
 QWidget {{
     color: {t["text"]};
 }}
+
+/* ======================================================
+   KALI 3D Surface System — matches web kali-* classes
+   ====================================================== */
+
+/* Elevated panel with top bevel highlight and shadow */
+QFrame#kali-panel-3d, QWidget#kali-panel-3d, QScrollArea#kali-panel-3d {{
+    background: {surface_raised};
+    border: 1px solid {t["border"]};
+    border-top-color: {top_bevel};
+    border-radius: {RADIUS["lg"]}px;
+}}
+QFrame#kali-panel-3d:hover, QWidget#kali-panel-3d:hover {{
+    border-color: {border_strong};
+}}
+
+/* Elevated card with subtle elevation */
+QFrame#kali-card-3d, QWidget#kali-card-3d {{
+    background: {surface_raised};
+    border: 1px solid {t["border"]};
+    border-top-color: {top_bevel};
+    border-radius: {RADIUS["lg"]}px;
+}}
+
+/* Recessed well - for input areas, code blocks, chat composer */
+QFrame#kali-well-3d, QWidget#kali-well-3d, QScrollArea#kali-well-3d {{
+    background: {surface_recessed};
+    border: 1px solid {t["border"]};
+    border-top-color: {black_30 if not is_light else white_30};
+    border-radius: {RADIUS["md"]}px;
+}}
+QFrame#kali-well-3d:focus-within, QWidget#kali-well-3d:focus-within {{
+    border-color: {t["accent"]};
+    background: {surface_recessed};
+}}
+
+/* Primary button - tactile 3D press with accent gradient */
+QPushButton#kali-btn-primary-3d, QToolButton#kali-btn-primary-3d {{
+    background: {t["accent_soft"]};
+    color: {primary_fg};
+    border: 1px solid {t["accent_border"]};
+    border-top-color: {white_28};
+    border-radius: {RADIUS["md"]}px;
+    font-weight: 600;
+    font-size: 9pt;
+    padding: 6px 14px;
+    min-height: 20px;
+}}
+QPushButton#kali-btn-primary-3d:hover:!disabled, QToolButton#kali-btn-primary-3d:hover:!disabled {{
+    background: {t["accent_soft"]};
+}}
+QPushButton#kali-btn-primary-3d:pressed:!disabled, QToolButton#kali-btn-primary-3d:pressed:!disabled {{
+    background: {t["accent"]};
+}}
+QPushButton#kali-btn-primary-3d:disabled, QToolButton#kali-btn-primary-3d:disabled {{
+    color: {t["text_faint"]};
+    background: {t["surface_alt"]};
+    border-color: {t["border"]};
+}}
+
+/* Secondary button - subtle with border */
+QPushButton#kali-btn-secondary-3d, QToolButton#kali-btn-secondary-3d {{
+    background: transparent;
+    color: {t["text_muted"]};
+    border: 1px solid {t["border"]};
+    border-radius: {RADIUS["md"]}px;
+    font-weight: 500;
+    font-size: 9pt;
+    padding: 6px 14px;
+    min-height: 20px;
+}}
+QPushButton#kali-btn-secondary-3d:hover:!disabled, QToolButton#kali-btn-secondary-3d:hover:!disabled {{
+    background: {t["surface_alt"]};
+    color: {t["text"]};
+    border-color: {border_strong};
+}}
+QPushButton#kali-btn-secondary-3d:disabled, QToolButton#kali-btn-secondary-3d:disabled {{
+    color: {t["text_faint"]};
+    background: transparent;
+    border-color: {t["border"]};
+}}
+
+/* Ghost button - minimal, no border until hover */
+QPushButton#kali-btn-ghost-3d, QToolButton#kali-btn-ghost-3d {{
+    background: transparent;
+    color: {t["text_muted"]};
+    border: 1px solid transparent;
+    border-radius: {RADIUS["md"]}px;
+    font-weight: 500;
+    font-size: 9pt;
+    padding: 6px 12px;
+    min-height: 20px;
+}}
+QPushButton#kali-btn-ghost-3d:hover:!disabled, QToolButton#kali-btn-ghost-3d:hover:!disabled {{
+    background: {t["surface_alt"]};
+    color: {t["text"]};
+    border-color: {t["border"]};
+}}
+QPushButton#kali-btn-ghost-3d:disabled, QToolButton#kali-btn-ghost-3d:disabled {{
+    color: {t["text_faint"]};
+}}
+
+/* Danger button - error tinted */
+QPushButton#kali-btn-danger-3d, QToolButton#kali-btn-danger-3d {{
+    color: {t["error"]};
+    border: 1px solid {error_45};
+    background: {error_06};
+    border-radius: {RADIUS["md"]}px;
+    font-weight: 500;
+    font-size: 9pt;
+    padding: 6px 14px;
+    min-height: 20px;
+}}
+QPushButton#kali-btn-danger-3d:hover:!disabled, QToolButton#kali-btn-danger-3d:hover:!disabled {{
+    background: {error_12};
+    border-color: {t["error"]};
+}}
+
+/* Icon button - minimal square for icons */
+QPushButton#kali-btn-icon-3d, QToolButton#kali-btn-icon-3d {{
+    background: transparent;
+    color: {t["text_muted"]};
+    border: 1px solid {t["border"]};
+    border-radius: {RADIUS["md"]}px;
+    font-size: 11pt;
+    min-width: 32px;
+    max-width: 32px;
+    min-height: 32px;
+    max-height: 32px;
+    padding: 0;
+}}
+QPushButton#kali-btn-icon-3d:hover:!disabled, QToolButton#kali-btn-icon-3d:hover:!disabled {{
+    background: {t["surface_alt"]};
+    color: {t["text"]};
+    border-color: {border_strong};
+}}
+QPushButton#kali-btn-icon-3d:disabled, QToolButton#kali-btn-icon-3d:disabled {{
+    color: {t["text_faint"]};
+}}
+
+/* Navigation tabs - web TopBar style with bottom accent bar */
+QPushButton#kali-nav-container {{
+    background: transparent;
+    border: none;
+}}
+QPushButton[objectName^="kali-nav-btn-"] {{
+    background: transparent;
+    color: {t["text_muted"]};
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    font-size: 9pt;
+    font-weight: 500;
+    padding: 12px 0px;
+    min-height: 24px;
+}}
+QPushButton[objectName^="kali-nav-btn-"]:hover {{
+    color: {t["text"]};
+}}
+QPushButton[objectName^="kali-nav-btn-"][active="true"] {{
+    color: {t["text"]};
+    border-bottom: 2px solid {t["accent"]};
+}}
+
+/* Brand button - clickable logo + text */
+QPushButton#kali-brand-btn {{
+    background: transparent;
+    border: none;
+    color: {t["text"]};
+    font-weight: 700;
+    font-size: 10pt;
+    padding: 4px 8px;
+    text-align: left;
+}}
+QPushButton#kali-brand-btn:hover {{
+    background: {_rgba(t["accent"], 0.05)};
+    border-radius: {RADIUS["sm"]}px;
+}}
+
+/* Context toggle button */
+QPushButton#kali-context-toggle-btn {{
+    background: transparent;
+    color: {t["text_muted"]};
+    border: 1px solid {t["border"]};
+    border-radius: {RADIUS["md"]}px;
+    font-size: 9pt;
+    font-weight: 500;
+    padding: 6px 10px;
+    min-height: 24px;
+}}
+QPushButton#kali-context-toggle-btn:hover {{
+    background: {t["surface_alt"]};
+    color: {t["text"]};
+    border-color: {border_strong};
+}}
+QPushButton#kali-context-toggle-btn[active="true"] {{
+    color: {t["text"]};
+    border-color: {t["accent"]};
+    background: {_rgba(t["accent"], 0.08)};
+}}
+
+/* Input fields — elevated focus ring */
+QLineEdit#kali-input-3d, QComboBox#kali-input-3d, QSpinBox#kali-input-3d, QDoubleSpinBox#kali-input-3d, QPlainTextEdit#kali-input-3d, QTextEdit#kali-input-3d {{
+    background-color: {t["surface"]};
+    color: {t["text"]};
+    border: 1px solid {t["border"]};
+    border-radius: {RADIUS["md"]}px;
+    padding: 6px 11px;
+    min-height: 22px;
+    selection-background-color: {t["selection"]};
+    selection-color: {t["text"]};
+    font-size: 9pt;
+}}
+QLineEdit#kali-input-3d:hover, QComboBox#kali-input-3d:hover, QSpinBox#kali-input-3d:hover, QDoubleSpinBox#kali-input-3d:hover {{
+    border-color: {border_strong};
+}}
+QLineEdit#kali-input-3d:focus, QComboBox#kali-input-3d:focus, QSpinBox#kali-input-3d:focus, QDoubleSpinBox#kali-input-3d:focus,
+QPlainTextEdit#kali-input-3d:focus, QTextEdit#kali-input-3d:focus {{
+    border: 1px solid {t["accent"]};
+    background-color: {t["surface"]};
+}}
+
+/* Status chips / badges */
+QLabel#kali-chip-3d {{
+    background: {t["surface_alt"]};
+    color: {t["text_muted"]};
+    border: 1px solid {t["border"]};
+    border-radius: {RADIUS["pill"]}px;
+    padding: 2px 9px;
+    font-size: 8pt;
+    font-weight: 500;
+}}
+QLabel#kali-chip-3d[state="busy"] {{
+    color: {t["accent_soft"]};
+    border-color: {t["accent_border"]};
+    background: {accent_tint};
+}}
+QLabel#kali-chip-3d[state="done"] {{
+    color: {t["success"]};
+    border-color: {success_border};
+    background: {success_tint};
+}}
+QLabel#kali-chip-3d[state="fail"] {{
+    color: {t["error"]};
+    border-color: {error_border};
+    background: {error_tint};
+}}
+QLabel#kali-chip-3d[state="warn"] {{
+    color: {t["warning"]};
+    border-color: {warning_border};
+    background: {warning_tint};
+}}
+
+/* Inline code blocks */
+QFrame#kali-code-block-3d {{
+    background: {t["surface_alt"]};
+    border: 1px solid {t["border"]};
+    border-top-color: {border_strong};
+    border-radius: {RADIUS["md"]}px;
+}}
+QLabel#kali-code-block-title {{
+    color: {t["text_muted"]};
+    font-size: 8pt;
+    font-family: {MONO_STACK};
+    font-weight: 500;
+}}
+QFrame#kali-code-block-titlebar {{
+    background: {t["sidebar"]};
+    border-bottom: 1px solid {t["border"]};
+    border-top-left-radius: {RADIUS["md"]}px;
+    border-top-right-radius: {RADIUS["md"]}px;
+}}
+QFrame#kali-code-block-3d QTextEdit {{
+    background: {t["editor_bg"]};
+    border: none;
+    color: {t["text"]};
+    font-family: {MONO_STACK};
+    font-size: 9pt;
+    padding: 10px;
+}}
+
+/* Tool/Thought/Plan cards */
+QFrame#kali-tool-card-3d {{
+    background: {t["surface_alt"]};
+    border: 1px solid {chat_tool_border};
+    border-top-color: {top_bevel};
+    border-radius: {RADIUS["md"]}px;
+}}
+QFrame#kali-tool-card-3d[state="run"] {{
+    border-color: {accent_45};
+    background: {accent_subtle};
+}}
+QFrame#kali-tool-card-3d[state="done"] {{
+    border-color: {success_40};
+}}
+QFrame#kali-tool-card-3d[state="fail"] {{
+    border-color: {error_50};
+    background: {error_tint};
+}}
+
+/* Message bubbles */
+QFrame#kali-message-bubble-3d {{
+    border-radius: {RADIUS["lg"]}px;
+    border: 1px solid transparent;
+}}
+QFrame#kali-message-bubble-3d[kind="user"] {{
+    background: {chat_user_bg};
+    border-color: {chat_user_border};
+}}
+QFrame#kali-message-bubble-3d[kind="assistant"] {{
+    background: transparent;
+    border-color: transparent;
+}}
+QFrame#kali-message-bubble-3d[kind="tool"] {{
+    background: {chat_tool_bg};
+    border-color: {chat_tool_border};
+    border-radius: {RADIUS["sm"]}px;
+}}
+QFrame#kali-message-bubble-3d[kind="error"] {{
+    background: {error_tint};
+    border-color: {error_55};
+}}
+
+/* Message body text */
+QLabel#kali-message-body {{
+    color: {t["text"]};
+    font-size: 9pt;
+    line-height: 1.6;
+}}
+QFrame#kali-message-bubble-inner {{
+    background: transparent;
+    border: none;
+}}
+
+/* Typography helpers */
+QLabel#kali-text-hero {{
+    color: {t["text"]};
+    font-size: 20pt;
+    font-weight: 700;
+}}
+QLabel#kali-text-strong {{
+    color: {t["text"]};
+    font-weight: 600;
+}}
+QLabel#kali-text-muted {{
+    color: {t["text_muted"]};
+}}
+QLabel#mutedLabel {{
+    color: {t["text_muted"]};
+}}
+QLabel#kali-text-faint {{
+    color: {t["text_faint"]};
+    font-family: {MONO_STACK};
+    font-size: 8pt;
+}}
+QLabel#kali-icon-muted {{
+    color: {t["text_muted"]};
+    font-size: 11pt;
+}}
+
+/* Small helpers used by sidebar/palette */
+QFrame#kali-divider {{
+    background: {t["border"]};
+    max-height: 1px;
+    min-height: 1px;
+    border: none;
+}}
+QListWidget#kali-list-3d {{
+    background: {t["surface"]};
+    border: 1px solid {t["border"]};
+    border-radius: {RADIUS["md"]}px;
+    padding: 4px;
+    outline: none;
+}}
+QListWidget#kali-list-3d::item {{
+    padding: 8px 10px;
+    border-radius: {RADIUS["sm"]}px;
+    color: {t["text"]};
+}}
+QListWidget#kali-list-3d::item:selected {{
+    background: {t["selection"]};
+    color: {t["text"]};
+}}
+QListWidget#kali-list-3d::item:hover:!selected {{
+    background: {t["surface_alt"]};
+}}
+QWidget#kali-row {{
+    background: transparent;
+}}
+
+/* Tool card details */
+QPlainTextEdit#kali-tool-card-body {{
+    background: {t["editor_bg"]};
+    color: {t["text_muted"]};
+    border: 1px solid {t["border"]};
+    border-radius: {RADIUS["sm"]}px;
+    font-family: {MONO_STACK};
+    font-size: 8pt;
+    padding: 6px;
+}}
+
+/* ======================================================
+   End of KALI 3D Surface System
+   ====================================================== */
+
 
 QMainWindow, QDialog, QMessageBox, QInputDialog {{
     font-family: {FONT_STACK};
@@ -369,7 +896,7 @@ QMainWindow, QStackedWidget {{
 }}
 QDialog {{
     background-color: {t["bg"]};
-    border: 1px solid {t["border_strong"]};
+    border: 1px solid {border_strong};
 }}
 
 /* Menu bar — slim, integrated with header */
@@ -395,7 +922,7 @@ QMenuBar::item:selected {{
 QMenu {{
     background-color: {t["surface"]};
     color: {t["text"]};
-    border: 1px solid {t["border_strong"]};
+    border: 1px solid {border_strong};
     border-radius: {RADIUS["md"]}px;
     padding: 6px;
     font-size: 9pt;
@@ -544,7 +1071,7 @@ QTreeView::item, QTreeWidget::item, QListView::item, QListWidget::item {{
 }}
 QTableView::item, QTableWidget::item {{
     padding: 6px 10px;
-    border-bottom: 1px solid {_rgba(t["border"], 0.45)};
+    border-bottom: 1px solid {border_45};
 }}
 QTreeView::item:hover, QTreeWidget::item:hover, QListView::item:hover, QListWidget::item:hover, QTableView::item:hover {{
     background: {t["surface_alt"]};
@@ -630,7 +1157,7 @@ QTabBar::tab {{
     font-weight: 500;
 }}
 QTabBar::tab:selected {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t["surface_alt"]}, stop:1 {t["bg"]});
+    background: {t["surface_alt"]};
     color: {t["text"]};
     border-bottom: 2px solid {t["accent"]};
     font-weight: 600;
@@ -646,7 +1173,7 @@ QTabBar::close-button {{
 
 /* Buttons — default, primary, secondary, danger */
 QPushButton {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t["surface_hover"]}, stop:1 {t["surface_alt"]});
+    background: {t["surface_hover"]};
     color: {t["text"]};
     border: 1px solid {t["border"]};
     border-top-color: {t["border_strong"]};
@@ -657,7 +1184,7 @@ QPushButton {{
     min-height: 20px;
 }}
 QPushButton:hover {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t["surface_hover"]}, stop:1 {t["surface_hover"]});
+    background: {t["surface_hover"]};
     border-color: {t["border_strong"]};
 }}
 QPushButton:pressed {{
@@ -684,14 +1211,14 @@ QPushButton[secondary="true"]:hover {{
     border-color: {t["border_strong"]};
 }}
 QPushButton[primary="true"] {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t["accent_soft"]}, stop:1 {t["accent"]});
+    background: {t["accent_soft"]};
     color: {primary_fg};
     border: 1px solid {t["accent_border"]};
-    border-top-color: {_rgba("#ffffff", 0.28)};
+    border-top-color: {white_28};
     font-weight: 600;
 }}
 QPushButton[primary="true"]:hover {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t["accent_soft"]}, stop:1 {t["accent_soft"]});
+    background: {t["accent_soft"]};
 }}
 QPushButton[primary="true"]:disabled {{
     background-color: {t["surface_alt"]};
@@ -700,8 +1227,8 @@ QPushButton[primary="true"]:disabled {{
 }}
 QPushButton[danger="true"] {{
     color: {t["error"]};
-    border: 1px solid {_rgba(t["error"], 0.45)};
-    background: {_rgba(t["error"], 0.06)};
+    border: 1px solid {error_45};
+    background: {error_06};
     font-weight: 500;
 }}
 QPushButton[danger="true"]:hover {{
@@ -766,7 +1293,7 @@ QHeaderView::section {{
 
 /* Group box — modern beveled card */
 QGroupBox {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t["surface_alt"]}, stop:0.18 {t["surface"]}, stop:1 {t["panel"]});
+    background: {t["surface_alt"]};
     border: 1px solid {t["border"]};
     border-top-color: {t["border_strong"]};
     border-radius: {RADIUS["lg"]}px;
@@ -848,7 +1375,7 @@ QProgressBar {{
     text-align: center;
 }}
 QProgressBar::chunk {{
-    background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 {t["accent"]}, stop:1 {t["accent_soft"]});
+    background: {t["accent"]};
     border-radius: 3px;
 }}
 
@@ -858,7 +1385,7 @@ QProgressBar::chunk {{
 
 /* Header toolbar */
 QToolBar#appHeaderBar {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t["surface"]}, stop:1 {t["sidebar"]});
+    background: {t["surface"]};
     border: none;
     border-bottom: 1px solid {t["border_strong"]};
     padding: 0 6px;
@@ -879,7 +1406,7 @@ QWidget#contextBody {{
     background: {t["panel"]};
 }}
 QFrame#contextCard, QFrame#panelCard, QFrame#settingsCard {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t["surface"]}, stop:1 {t["panel"]});
+    background: {t["surface"]};
     border: 1px solid {t["border"]};
     border-top-color: {t["border_strong"]};
     border-radius: {RADIUS["lg"]}px;
@@ -894,7 +1421,7 @@ QPushButton#contextFile {{
 
 /* Panel toolbars & filter bars */
 QWidget#panelToolbar, QWidget#terminalSessionBar, QWidget#explorerFilterBar, QWidget#find_bar {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t["surface"]}, stop:1 {t["sidebar"]});
+    background: {t["surface"]};
     border-bottom: 1px solid {t["border"]};
 }}
 QWidget#terminalInputRow {{
@@ -907,7 +1434,7 @@ QWidget#chatPanel {{
     background: {t["bg"]};
 }}
 QFrame#chatHeaderBar {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t["surface"]}, stop:1 {t["sidebar"]});
+    background: {t["surface"]};
     border-bottom: 1px solid {t["border"]};
     border-radius: 0px;
 }}
@@ -924,25 +1451,25 @@ QFrame#kiloBanner[state="ok"] {{ border-color: {t["success"]}; }}
 
 /* Tool, Thought & Plan cards */
 QFrame#toolCard {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t["surface_alt"]}, stop:1 {t["chat_tool_bg"]});
+    background: {t["surface_alt"]};
     border: 1px solid {t["chat_tool_border"]};
     border-top-color: {top_bevel};
     border-radius: {RADIUS["md"]}px;
 }}
 QFrame#toolCard[state="run"] {{
-    border-color: {_rgba(t["accent"], 0.45)};
+    border-color: {accent_45};
     background: {accent_subtle};
 }}
 QFrame#toolCard[state="done"] {{
-    border-color: {_rgba(t["success"], 0.40)};
+    border-color: {success_40};
 }}
 QFrame#toolCard[state="fail"] {{
-    border-color: {_rgba(t["error"], 0.50)};
+    border-color: {error_50};
     background: {error_tint};
 }}
 QFrame#thoughtCard {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t["surface_alt"]}, stop:1 {t["panel"]});
-    border: 1px solid {_rgba(t["accent"], 0.32)};
+    background: {t["surface_alt"]};
+    border: 1px solid {accent_32};
     border-top-color: {top_bevel};
     border-radius: {RADIUS["md"]}px;
 }}
@@ -973,7 +1500,7 @@ QPlainTextEdit#toolCardBody {{
 
 /* Plan card */
 QFrame#planCard {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t["surface_alt"]}, stop:1 {t["surface"]});
+    background: {t["surface_alt"]};
     border: 1px solid {t["accent_border"]};
     border-top-color: {top_bevel_strong};
     border-radius: {RADIUS["md"]}px;
@@ -986,7 +1513,7 @@ QLabel#planStepRow {{
 
 /* Chat starters, context chips & inline code actions */
 QPushButton#starterBtn {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t["surface_alt"]}, stop:1 {t["surface"]});
+    background: {t["surface_alt"]};
     color: {t["text"]};
     border: 1px solid {t["border"]};
     border-top-color: {t["border_strong"]};
@@ -997,7 +1524,7 @@ QPushButton#starterBtn {{
     font-weight: 500;
 }}
 QPushButton#starterBtn:hover {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t["surface_hover"]}, stop:1 {t["surface_alt"]});
+    background: {t["surface_hover"]};
     border-color: {t["accent_border"]};
 }}
 QPushButton#contextChip {{
@@ -1012,7 +1539,7 @@ QPushButton#contextChip {{
 QPushButton#contextChip:hover {{
     background: {error_tint};
     color: {t["error"]};
-    border-color: {_rgba(t["error"], 0.45)};
+    border-color: {error_45};
 }}
 QPushButton#codeBlockBtn {{
     background: transparent;
@@ -1059,14 +1586,14 @@ QPushButton#compactButton:hover {{
     border-color: {t["border_strong"]};
 }}
 QPushButton#compactButton[primary="true"] {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t["accent_soft"]}, stop:1 {t["accent"]});
+    background: {t["accent_soft"]};
     color: {primary_fg};
     border: 1px solid {t["accent_border"]};
-    border-top-color: {_rgba("#ffffff", 0.28)};
+    border-top-color: {white_28};
     font-weight: 600;
 }}
 QPushButton#compactButton[primary="true"]:hover {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t["accent_soft"]}, stop:1 {t["accent_soft"]});
+    background: {t["accent_soft"]};
 }}
 QPushButton#compactButton[secondary="true"] {{
     background: transparent;
@@ -1080,8 +1607,8 @@ QPushButton#compactButton[secondary="true"]:hover {{
 }}
 QPushButton#compactButton[danger="true"] {{
     color: {t["error"]};
-    border-color: {_rgba(t["error"], 0.45)};
-    background: {_rgba(t["error"], 0.06)};
+    border-color: {error_45};
+    background: {error_06};
 }}
 QPushButton#compactButton[danger="true"]:hover {{
     background: {error_tint};
@@ -1090,8 +1617,7 @@ QPushButton#compactButton[danger="true"]:hover {{
 
 /* Brand identity */
 QLabel#brandMark {{
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-        stop:0 {t["accent"]}, stop:1 {t["accent_soft"]});
+    background: {t["accent"]};
     color: {primary_fg};
     border-radius: {RADIUS["sm"]}px;
     font-weight: 700;
@@ -1219,17 +1745,17 @@ QLabel#chip[state="busy"] {{
 }}
 QLabel#chip[state="done"] {{
     color: {t["success"]};
-    border-color: {_rgba(t["success"], 0.45)};
+    border-color: {success_45};
     background: {success_tint};
 }}
 QLabel#chip[state="fail"] {{
     color: {t["error"]};
-    border-color: {_rgba(t["error"], 0.45)};
+    border-color: {error_45};
     background: {error_tint};
 }}
 QLabel#chip[state="warn"] {{
     color: {t["warning"]};
-    border-color: {_rgba(t["warning"], 0.45)};
+    border-color: {warning_45};
     background: {warning_tint};
 }}
 QLabel#healthChip {{
@@ -1264,8 +1790,8 @@ QToolBar#navRail {{
     border-right: 1px solid {t["border"]};
     padding: 0px;
     spacing: 2px;
-    min-width: {PANEL["rail"]}px;
-    max-width: {PANEL["rail"]}px;
+    min-width: {PANEL["rail"] - 1}px;
+    max-width: {PANEL["rail"] - 1}px;
 }}
 QToolButton#railButton {{
     background: transparent;
@@ -1360,7 +1886,7 @@ QLabel#contextNote {{
 
 /* Cards */
 QFrame#emptyStateCard, QFrame#welcomeCard {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t["surface_alt"]}, stop:0.35 {t["surface"]}, stop:1 {t["panel"]});
+    background: {t["surface_alt"]};
     border: 1px solid {t["border"]};
     border-top-color: {t["border_strong"]};
     border-radius: {RADIUS["lg"]}px;
@@ -1371,14 +1897,14 @@ QFrame#resultCard, QFrame#taskCard, QFrame#approvalCard {{
     border-radius: {RADIUS["lg"]}px;
 }}
 QFrame#taskCard {{
-    border-color: {_rgba(t["accent"], 0.45)};
+    border-color: {accent_45};
     background: {accent_subtle};
 }}
 QFrame#resultCard {{
-    border-color: {_rgba(t["success"], 0.42)};
+    border-color: {success_42};
 }}
 QFrame#approvalCard {{
-    border: 1px solid {_rgba(t["warning"], 0.55)};
+    border: 1px solid {warning_55};
     background: {t["surface"]};
 }}
 QLabel#taskDot {{
@@ -1416,7 +1942,7 @@ QLabel#approvalTitle {{
 
 /* Activity rows */
 QFrame#activityRow {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t["surface_alt"]}, stop:1 {t["surface"]});
+    background: {t["surface_alt"]};
     border: 1px solid {t["border"]};
     border-top-color: {top_bevel};
     border-radius: {RADIUS["md"]}px;
@@ -1447,9 +1973,9 @@ QWidget#chatComposerWrapper {{
     border-top: 1px solid {t["border"]};
 }}
 QFrame#chatComposer {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t["surface"]}, stop:1 {t["chat_composer_bg"]});
+    background: {t["surface"]};
     border: 1px solid {t["border_strong"]};
-    border-top-color: {_rgba("#ffffff", 0.12) if not is_light else t["border_strong"]};
+    border-top-color: {white_12 if not is_light else t["border_strong"]};
     border-radius: {RADIUS["lg"]}px;
 }}
 QFrame#chatComposer:focus-within {{
@@ -1485,12 +2011,12 @@ QLabel#msgAvatar {{
 QLabel#msgAvatar[kind="user"] {{
     background: {accent_tint};
     color: {t["accent_soft"]};
-    border: 1px solid {_rgba(t["accent"], 0.35)};
+    border: 1px solid {accent_35};
 }}
 QLabel#msgAvatar[kind="assistant"] {{
     background: {success_tint};
     color: {t["success"]};
-    border: 1px solid {_rgba(t["success"], 0.35)};
+    border: 1px solid {success_35};
 }}
 QLabel#msgAvatar[kind="tool"] {{
     background: {muted_tint};
@@ -1500,7 +2026,7 @@ QLabel#msgAvatar[kind="tool"] {{
 QLabel#msgAvatar[kind="error"] {{
     background: {error_tint};
     color: {t["error"]};
-    border: 1px solid {_rgba(t["error"], 0.35)};
+    border: 1px solid {error_35};
 }}
 
 QFrame#messageBubble {{
@@ -1508,7 +2034,7 @@ QFrame#messageBubble {{
     border: 1px solid transparent;
 }}
 QFrame#messageBubble[kind="user"] {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t["chat_user_bg"]}, stop:1 {t["surface"]});
+    background: {t["chat_user_bg"]};
     border-color: {t["chat_user_border"]};
 }}
 QFrame#messageBubble[kind="assistant"] {{
@@ -1522,7 +2048,7 @@ QFrame#messageBubble[kind="tool"] {{
 }}
 QFrame#messageBubble[kind="error"] {{
     background: {error_tint};
-    border-color: {_rgba(t["error"], 0.55)};
+    border-color: {error_55};
 }}
 
 QLabel#messageAuthor {{
@@ -1577,10 +2103,10 @@ QFrame#codeBlock QTextEdit {{
 }}
 
 /* Activity state borders */
-QFrame#activityRow[state="run"] {{ border-color: {_rgba(t["accent"], 0.45)}; }}
-QFrame#activityRow[state="done"] {{ border-color: {_rgba(t["success"], 0.40)}; }}
-QFrame#activityRow[state="fail"] {{ border-color: {_rgba(t["error"], 0.50)}; }}
-QFrame#activityRow[state="wait"] {{ border-color: {_rgba(t["warning"], 0.50)}; }}
+QFrame#activityRow[state="run"] {{ border-color: {accent_45}; }}
+QFrame#activityRow[state="done"] {{ border-color: {success_40}; }}
+QFrame#activityRow[state="fail"] {{ border-color: {error_50}; }}
+QFrame#activityRow[state="wait"] {{ border-color: {warning_50}; }}
 
 /* ======================================================
    Context sidebar extras
@@ -1588,7 +2114,7 @@ QFrame#activityRow[state="wait"] {{ border-color: {_rgba(t["warning"], 0.50)}; }
 QLabel#contextIconBadge {{
     color: {t["accent_soft"]};
     background: {accent_subtle};
-    border: 1px solid {_rgba(t["accent"], 0.25)};
+    border: 1px solid {accent_25};
     border-radius: {RADIUS["sm"]}px;
     font-size: 11pt;
     min-width: 26px;
@@ -1650,7 +2176,7 @@ QLabel#mutedLabel {{
 QLabel#branchBadge {{
     background: {accent_subtle};
     color: {t["accent_soft"]};
-    border: 1px solid {_rgba(t["accent"], 0.30)};
+    border: 1px solid {accent_30};
     border-radius: {RADIUS["sm"]}px;
     padding: 3px 9px;
     font-family: {MONO_STACK};
@@ -1694,5 +2220,370 @@ QListWidget#paletteList::item:selected {{
     background: {t["selection"]};
     color: {t["text"]};
 }}
+
+/* ======================================================
+   Chat-first shell polish
+   ====================================================== */
+/* Chat canvas: recessed stage for the message feed */
+QWidget#kali-chat-canvas {{
+    background: {surface_recessed};
+    border: none;
+}}
+QScrollArea#kali-well-3d {{
+    border: none;
+}}
+
+/* Composer: roomier and rounded, quiet accent on focus */
+QPlainTextEdit#kali-input-3d {{
+    font-size: 10pt;
+    padding: 9px 13px;
+    border-radius: {RADIUS["xl"]}px;
+    background-color: {surface_raised};
+}}
+QPlainTextEdit#kali-input-3d:focus {{
+    border: 1px solid {t["accent"]};
+    background-color: {surface_raised};
+}}
+
+/* Message bubbles: web-parity — gradient user bubble with bevel top,
+   assistant bubble transparent so the canvas reads as one surface */
+QFrame#kali-message-bubble-3d {{
+    border-radius: {RADIUS["xl"]}px;
+}}
+QFrame#kali-message-bubble-3d[kind="user"] {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 {t["chat_user_bg"]}, stop:1 {t["surface_alt"]});
+    border: 1px solid {t["chat_user_border"]};
+    border-top-color: {top_bevel};
+}}
+QFrame#kali-message-bubble-3d[kind="assistant"] {{
+    background: transparent;
+    border: 1px solid transparent;
+}}
+
+/* Empty state: centered card with a calm hero */
+QFrame#kali-empty-card {{
+    background: {surface_raised};
+    border: 1px solid {t["border"]};
+    border-top-color: {top_bevel};
+    border-radius: {RADIUS["xl"]}px;
+}}
+QLabel#kali-text-hero {{
+    color: {t["accent_soft"]};
+    letter-spacing: 0.4px;
+}}
+
+/* Chips and primary action: a touch more presence */
+QLabel#kali-chip-3d {{
+    padding: 3px 11px;
+}}
+QPushButton#kali-btn-primary-3d, QToolButton#kali-btn-primary-3d {{
+    padding: 7px 18px;
+}}
+
+/* ======================================================
+   Sessions sidebar (agent page)
+   ====================================================== */
+QWidget#sessionsSidebar {{
+    background: {t["sidebar"]};
+    border-right: 1px solid {t["border"]};
+}}
+QLabel#sessionsHeader {{
+    color: {t["text"]};
+    font-size: 12pt;
+    font-weight: 700;
+    padding: 4px 2px;
+}}
+QPushButton#sessionsNewButton {{
+    background: {surface_raised};
+    color: {t["text"]};
+    border: 1px solid {border_strong};
+    border-top-color: {top_bevel};
+    border-radius: {RADIUS["md"]}px;
+    padding: 7px 12px;
+    text-align: left;
+    font-size: 9pt;
+    font-weight: 500;
+}}
+QPushButton#sessionsNewButton:hover {{
+    background: {t["surface_hover"]};
+    border-color: {t["accent_border"]};
+}}
+QLabel#sessionsRecentLabel {{
+    color: {t["text_faint"]};
+    font-size: 8pt;
+    font-weight: 600;
+    letter-spacing: 0.5px;
+    text-transform: uppercase;
+}}
+QListWidget#sessionsList {{
+    background: transparent;
+    border: none;
+    padding: 2px;
+    outline: none;
+}}
+QListWidget#sessionsList::item {{
+    padding: 7px 10px;
+    border-radius: {RADIUS["sm"]}px;
+    margin: 1px 0;
+    border-left: 3px solid transparent;
+    color: {t["text_muted"]};
+}}
+QListWidget#sessionsList::item:hover:!selected {{
+    background: {t["surface_alt"]};
+    color: {t["text"]};
+}}
+QListWidget#sessionsList::item:selected {{
+    background: {t["surface_raised"]};
+    border-left: 3px solid {t["accent"]};
+    color: {t["text"]};
+    font-weight: 600;
+}}
+QLabel#sessionsEmptyLabel {{
+    color: {t["text_faint"]};
+    font-size: 9pt;
+    padding: 6px 2px;
+}}
+
+/* ======================================================
+   Explorer action bar (VS Code-style header buttons)
+   ====================================================== */
+QWidget#explorerActionBar {{
+    background: {t["surface"]};
+    border-bottom: 1px solid {t["border"]};
+}}
+QToolButton#explorerActionButton {{
+    background: transparent;
+    color: {t["text_muted"]};
+    border: 1px solid transparent;
+    border-radius: {RADIUS["sm"]}px;
+    padding: 3px 7px;
+    font-size: 10pt;
+}}
+QToolButton#explorerActionButton:hover {{
+    background: {t["surface_alt"]};
+    color: {t["text"]};
+    border-color: {t["border"]};
+}}
+
+/* ======================================================
+   Explorer header: section caption + workspace switcher
+   ====================================================== */
+QFrame#explorerHeader {{
+    background: {t["sidebar"]};
+    border-bottom: 1px solid {t["border"]};
+}}
+QLabel#explorerSectionLabel {{
+    color: {t["text_muted"]};
+    font-size: 8.5pt;
+    font-weight: 700;
+    letter-spacing: 1px;
+}}
+QFrame#explorerWorkspaceRow {{
+    background: transparent;
+    border-radius: {RADIUS["sm"]}px;
+}}
+QFrame#explorerWorkspaceRow:hover {{
+    background: {t["surface_alt"]};
+}}
+QLabel#explorerWorkspaceName {{
+    color: {t["text"]};
+    font-size: 10.5pt;
+    font-weight: 600;
+}}
+
+/* ======================================================
+   Explorer empty state (no project open)
+   ====================================================== */
+QFrame#explorerEmpty {{
+    background: {t["sidebar"]};
+}}
+QLabel#explorerEmptyTitle {{
+    color: {t["text"]};
+    font-size: 11.5pt;
+    font-weight: 700;
+}}
+QLabel#explorerEmptyHint {{
+    color: {t["text_muted"]};
+    font-size: 9.5pt;
+}}
+QPushButton#explorerEmptyButton {{
+    background: {t["surface"]};
+    color: {t["text"]};
+    border: 1px solid {t["border"]};
+    border-radius: {RADIUS["sm"]}px;
+    padding: 7px 14px;
+    font-size: 10pt;
+    font-weight: 600;
+}}
+QPushButton#explorerEmptyButton:hover {{
+    background: {accent_subtle};
+    color: {t["accent_soft"]};
+    border-color: {accent_25};
+}}
+QLineEdit#explorerInlineEdit {{
+    background: {t["surface"]};
+    color: {t["text"]};
+    border: 1px solid {t["accent"]};
+    border-radius: {RADIUS["xs"] if "xs" in RADIUS else RADIUS["sm"]}px;
+    padding: 1px 4px;
+    font-size: 9.5pt;
+    selection-background-color: {accent_subtle};
+}}
+
+/* ======================================================
+   Unified Explorer panel: header + Files/Search/Git tabs
+   ====================================================== */
+QWidget#explorerPanel {{
+    background: {t["sidebar"]};
+}}
+QWidget#explorerPanelHeader {{
+    background: {t["sidebar"]};
+    border-bottom: 1px solid {t["border"]};
+}}
+QLabel#panelTitle {{
+    color: {t["text"]};
+    font-size: 11pt;
+    font-weight: 700;
+}}
+QWidget#explorerTabRow {{
+    background: {t["sidebar"]};
+    border-bottom: 1px solid {t["border"]};
+}}
+QToolButton#explorerTabButton {{
+    background: transparent;
+    color: {t["text_muted"]};
+    border: 1px solid transparent;
+    border-radius: {RADIUS["sm"]}px;
+    padding: 4px 10px;
+    font-size: 9.5pt;
+    font-weight: 600;
+}}
+QToolButton#explorerTabButton:hover {{
+    background: {t["surface_alt"]};
+    color: {t["text"]};
+}}
+QToolButton#explorerTabButton:checked {{
+    background: {accent_subtle};
+    color: {t["accent_soft"]};
+    border-color: {accent_25};
+}}
+
+/* ======================================================
+   Web-parity chrome: logo, dock rail, history page, status
+   ====================================================== */
+QToolButton#railLogo {{
+    background: {t["accent"]};
+    color: {primary_fg};
+    border: none;
+    border-radius: {RADIUS["md"]}px;
+    font-weight: 700;
+    font-size: 13pt;
+}}
+QToolButton#railLogo:hover {{
+    background: {t["accent_soft"]};
+}}
+QWidget#railSpacer {{
+    background: transparent;
+}}
+QToolBar#dockRail {{
+    background: {t["sidebar"]};
+    border: none;
+    border-left: 1px solid {t["border"]};
+    padding: 4px 0;
+    spacing: 2px;
+    min-width: 36px;
+    max-width: 36px;
+}}
+QToolButton#dockRailButton {{
+    background: transparent;
+    color: {t["text_faint"]};
+    border: 1px solid transparent;
+    border-radius: {RADIUS["sm"]}px;
+    font-size: 11pt;
+    padding: 0;
+}}
+QToolButton#dockRailButton:hover {{
+    background: {t["surface_alt"]};
+    color: {t["text"]};
+}}
+QToolButton#dockRailButton:checked {{
+    background: {accent_subtle};
+    color: {t["accent_soft"]};
+    border-color: {accent_25};
+}}
+QWidget#dockRailPad {{
+    background: transparent;
+}}
+QLabel#historyTitle {{
+    color: {t["text"]};
+    font-size: 14pt;
+    font-weight: 700;
+}}
+QLabel#historySubtitle {{
+    color: {t["text_muted"]};
+    font-size: 9pt;
+}}
+QLineEdit#historySearch {{
+    max-width: 420px;
+}}
+QToolButton#historyFilterButton {{
+    background: {t["surface_alt"]};
+    color: {t["text_muted"]};
+    border: 1px solid {t["border"]};
+    border-radius: {RADIUS["sm"]}px;
+    padding: 4px 12px;
+    font-size: 9pt;
+    font-weight: 500;
+}}
+QToolButton#historyFilterButton:hover {{
+    color: {t["text"]};
+}}
+QToolButton#historyFilterButton:checked {{
+    background: {t["surface"]};
+    color: {t["text"]};
+    border-color: {border_strong};
+    font-weight: 600;
+}}
+QListWidget#historyList {{
+    background: {t["surface"]};
+    border: 1px solid {t["border"]};
+    border-radius: {RADIUS["lg"]}px;
+    padding: 4px;
+    outline: none;
+}}
+QListWidget#historyList::item {{
+    padding: 9px 12px;
+    border-radius: {RADIUS["sm"]}px;
+    margin: 1px 0;
+}}
+QPushButton#historyToolButton {{
+    background: {t["surface"]};
+    color: {t["text"]};
+    border: 1px solid {t["border"]};
+    border-radius: {RADIUS["md"]}px;
+    padding: 6px 12px;
+    font-size: 9pt;
+    font-weight: 500;
+}}
+QPushButton#historyToolButton:hover {{
+    background: {t["surface_alt"]};
+    border-color: {border_strong};
+}}
+QLabel#branchIndicator,
+QLabel#privacyIndicator {{
+    color: {t["text_muted"]};
+    padding: 0 10px;
+    font-family: {MONO_STACK};
+    font-size: 8pt;
+}}
+QLabel#branchIndicator:hover,
+QLabel#privacyIndicator:hover {{
+    color: {t["text"]};
+}}
+QWidget#modelsPagePanel {{
+    background: {t["bg"]};
+}}
+
 {cyber_extra}
 """

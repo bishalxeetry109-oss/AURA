@@ -1633,7 +1633,9 @@ class LocalModelsPanel(QWidget):
         except ValueError:
             QMessageBox.warning(self, "Invalid path", "Rule file must live inside the active project workspace.")
             return
-        initial = read_rule_file(target) or f"# {target.name}\n\n- Follow repository coding style and test conventions.\n"
+        initial = read_rule_file(target) or (
+            f"# {target.name}\n\n- Follow repository coding style and test conventions.\n"
+        )
         self._open_rule_editor_dialog(target, initial)
 
     def _open_rule_editor_dialog(self, path: Path, content: str) -> None:

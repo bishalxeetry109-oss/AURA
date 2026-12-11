@@ -92,6 +92,50 @@ class GitAdapter:
             args.extend(["--", path])
         return self._run(args).stdout
 
+    def stage(self, paths: list[str]) -> None:
+        if not paths:
+            raise GitError("no paths to stage")
+        self._ensure_repo()
+        self._run(["add", "--", *paths])
+
+    def stage_all(self) -> None:
+        self._ensure_repo()
+        self._run(["add", "--all"])
+
+    def unstage(self, paths: list[str]) -> None:
+        if not paths:
+            raise GitError("no paths to unstage")
+        self._ensure_repo()
+        self._run(["reset", "HEAD", "--", *paths])
+
+    def unstage_all(self) -> None:
+        self._ensure_repo()
+        self._run(["reset", "HEAD"])
+
+    def commit(self, message: str) -> str:
+        """Commit the staged index; returns the new commit's short hash."""
+        if not message.strip():
+            raise GitError("commit message is required")
+        self._ensure_repo()
+        self._run(["commit", "-m", message])
+        proc = self._run(["rev-parse", "--short", "HEAD"])
+        return proc.stdout.strip()
+
+    def branch_overview(self) -> dict[str, Any]:
+        """Current branch plus local and remote branch names."""
+        self._ensure_repo()
+        current = self.current_branch()
+        local = [b for b in self.branches() if b and not b.startswith("(")]
+        remote: list[str] = []
+        proc = self._run(["branch", "-r", "--format=%(refname:short)"])
+        for line in proc.stdout.splitlines():
+            name = line.strip()
+            if not name or name.endswith("/HEAD"):
+                continue
+            if name not in remote:
+                remote.append(name)
+        return {"current": current, "local": local, "remote": remote}
+
     def diff_unstaged_for(self, path: str) -> str:
         return self.diff(path, staged=False)
 
@@ -123,3 +167,64 @@ class GitAdapter:
     def branches(self) -> list[str]:
         proc = self._run(["branch", "--format=%(refname:short)"])
         return [b for b in proc.stdout.splitlines() if b]
+
+    def _ensure_repo(self) -> None:
+        if not self.is_repo():
+            raise GitError("not a git repository")
+
+    def current_branch(self) -> str:
+        self._ensure_repo()
+        proc = self._run(["rev-parse", "--abbrev-ref", "HEAD"])
+        return proc.stdout.strip()
+
+    def create_branch(self, name: str, start_point: str | None = None) -> None:
+        if not name:
+            raise GitError("branch name is required")
+        self._ensure_repo()
+        args = ["branch", name] if not start_point else ["branch", name, start_point]
+        self._run(args)
+
+    def switch_branch(self, name: str) -> None:
+        if not name:
+            raise GitError("branch name is required")
+        self._ensure_repo()
+        self._run(["switch", name])
+
+    def rename_branch(self, old: str, new: str) -> None:
+        if not old or not new:
+            raise GitError("branch names are required")
+        if old == self.current_branch():
+            raise GitError("cannot rename the currently checked out branch")
+        self._ensure_repo()
+        self._run(["branch", "-m", old, new])
+
+    def delete_branch(self, name: str) -> None:
+        if not name:
+            raise GitError("branch name is required")
+        if name == self.current_branch():
+            raise GitError("cannot delete the currently checked out branch")
+        self._ensure_repo()
+        self._run(["branch", "-d", name])
+
+    def remotes(self) -> list[str]:
+        proc = self._run(["remote"])
+        return [r for r in proc.stdout.split() if r]
+
+    def remote_url(self, name: str) -> str:
+        proc = self._run(["remote", "get-url", name])
+        return proc.stdout.strip()
+
+    def fetch(self, remote: str | None = None) -> None:
+        self._ensure_repo()
+        args = ["fetch"] if not remote else ["fetch", remote]
+        self._run(args)
+
+    def pull(self, remote: str | None = None) -> None:
+        self._ensure_repo()
+        args = ["pull"] if not remote else ["pull", remote]
+        self._run(args)
+
+    def push(self, remote: str | None = None) -> None:
+        self._ensure_repo()
+        args = ["push"] if not remote else ["push", remote]
+        self._run(args)

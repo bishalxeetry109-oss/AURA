@@ -41,7 +41,7 @@ class ContextSidebar(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setObjectName("contextSidebar")
+        self.setObjectName("kali-panel-3d")
         self.setAutoFillBackground(True)
         self._key = "agent"
         self._build_ui()
@@ -55,7 +55,7 @@ class ContextSidebar(QWidget):
         title_row = QHBoxLayout()
         title_row.setSpacing(8)
         self.icon_badge = QLabel("◈")
-        self.icon_badge.setObjectName("contextIconBadge")
+        self.icon_badge.setObjectName("kali-chip-3d")
         title_row.addWidget(self.icon_badge)
         title_col = QVBoxLayout()
         title_col.setContentsMargins(0, 0, 0, 0)
@@ -63,7 +63,7 @@ class ContextSidebar(QWidget):
         self.header = SectionHeader("Agent")
         title_col.addWidget(self.header)
         self.subtitle = QLabel("")
-        self.subtitle.setObjectName("contextSubtitle")
+        self.subtitle.setObjectName("kali-text-muted")
         self.subtitle.setWordWrap(True)
         title_col.addWidget(self.subtitle)
         title_row.addLayout(title_col, 1)
@@ -72,14 +72,14 @@ class ContextSidebar(QWidget):
         # Thin separator line
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setObjectName("contextDivider")
+        sep.setObjectName("kali-divider")
         layout.addWidget(sep)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.body_widget = QWidget()
-        self.body_widget.setObjectName("contextBody")
+        self.body_widget.setObjectName("kali-panel-3d")
         self.body_widget.setAutoFillBackground(True)
         self.body = QVBoxLayout(self.body_widget)
         self.body.setContentsMargins(0, 2, 2, 0)
@@ -89,7 +89,7 @@ class ContextSidebar(QWidget):
         layout.addWidget(scroll, 1)
 
         self.footer = QLabel("")
-        self.footer.setObjectName("contextNote")
+        self.footer.setObjectName("kali-text-muted")
         self.footer.setWordWrap(True)
         layout.addWidget(self.footer)
 
@@ -123,7 +123,7 @@ class ContextSidebar(QWidget):
                 btn_row.setSpacing(6)
                 for offset, (label, action_id) in enumerate(actions[idx : idx + 2]):
                     button = QPushButton(label)
-                    button.setObjectName("compactButton")
+                    button.setObjectName("kali-btn-secondary-3d")
                     button.setProperty("primary" if (idx == 0 and offset == 0) else "secondary", True)
                     button.clicked.connect(
                         lambda _checked=False, aid=action_id: self.action_requested.emit(aid)
@@ -136,7 +136,7 @@ class ContextSidebar(QWidget):
         # Info card — all key/value rows in a single card
         if rows:
             card = QFrame()
-            card.setObjectName("contextCard")
+            card.setObjectName("kali-card-3d")
             card_layout = QVBoxLayout(card)
             card_layout.setContentsMargins(12, 8, 12, 8)
             card_layout.setSpacing(0)
@@ -145,14 +145,14 @@ class ContextSidebar(QWidget):
                 if i < len(rows) - 1:
                     divider = QFrame()
                     divider.setFrameShape(QFrame.Shape.HLine)
-                    divider.setObjectName("contextDivider")
+                    divider.setObjectName("kali-divider")
                     card_layout.addWidget(divider)
             self.body.insertWidget(self.body.count() - 1, card)
 
         # File list
         if files:
             files_header = QLabel(f"OPEN FILES ({len(files)})")
-            files_header.setObjectName("contextKey")
+            files_header.setObjectName("kali-text-muted")
             self.body.insertWidget(self.body.count() - 1, files_header)
             for path in files:
                 self.body.insertWidget(self.body.count() - 1, self._file_button(path))
@@ -168,15 +168,15 @@ class ContextSidebar(QWidget):
 
     def _row(self, label: str, value: str) -> QWidget:
         row = QWidget()
-        row.setObjectName("contextRow")
+        row.setObjectName("kali-row")
         layout = QVBoxLayout(row)
         layout.setContentsMargins(0, 7, 0, 7)
         layout.setSpacing(2)
         key_label = QLabel(label.upper())
-        key_label.setObjectName("contextKey")
+        key_label.setObjectName("kali-text-muted")
         layout.addWidget(key_label)
         value_label = QLabel(value or "—")
-        value_label.setObjectName("contextValue")
+        value_label.setObjectName("kali-text-strong")
         value_label.setWordWrap(True)
         value_label.setTextInteractionFlags(value_label.textInteractionFlags().TextSelectableByMouse)
         layout.addWidget(value_label)
@@ -188,7 +188,7 @@ class ContextSidebar(QWidget):
         button = QPushButton(f"  {Path(path).name}")
         button.setProperty("secondary", True)
         button.setToolTip(path)
-        button.setObjectName("contextFile")
+        button.setObjectName("kali-btn-ghost-3d")
         button.clicked.connect(lambda _checked=False, p=path: self.file_activated.emit(p))
         return button
 

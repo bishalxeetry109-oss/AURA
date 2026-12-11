@@ -51,6 +51,7 @@ from aura.ui.widgets.preview_panel import PreviewPanel
 from aura.ui.widgets.project_explorer import ProjectExplorer
 from aura.ui.widgets.search_panel import SearchPanel
 from aura.ui.widgets.settings_workspace import SettingsWorkspace
+from aura.ui.widgets.spatial_map import SpatialArchitectureWidget
 from aura.ui.widgets.terminal_panel import TerminalPanel
 
 _PROVIDER_HEALTH_TIMEOUT_SECONDS = 8.0
@@ -209,6 +210,7 @@ class MainWindow(QMainWindow):
         self.activity_panel = ActivityPanel(self)
         self.automation_panel = AutomationPanel(self.state, self)
         self.preview_panel = PreviewPanel(self)
+        self.spatial_widget = SpatialArchitectureWidget(self)
         self.context_sidebar = ContextSidebar(self)
         self.local_models_panel = LocalModelsPanel(self)
         cfg = self.state.config_service.config
@@ -288,6 +290,7 @@ class MainWindow(QMainWindow):
         add_button("Git", "⑂", "Git changes", "git")
         add_button("Changes", "Δ", "Agent changes review", "changes")
         add_button("Preview", "◫", "Preview workspace", "preview")
+        add_button("Spatial", "◎", "3D spatial architecture map", "spatial")
         rail.addSeparator()
         add_button("Auto", "⚡", "Automations and workflows", "automation")
         rail.addSeparator()
@@ -323,6 +326,7 @@ class MainWindow(QMainWindow):
             "preview": self.preview_dock,
             "automation": self.automation_dock,
             "models": self.models_dock,
+            "spatial": self.spatial_dock,
         }
         if key in dock_for:
             self._focus_dock(dock_for[key])
@@ -335,6 +339,8 @@ class MainWindow(QMainWindow):
             self.automation_panel.refresh()
         elif key == "models":
             self.local_models_panel.refresh()
+        elif key == "spatial":
+            self._refresh_spatial_map()
 
         for name, button in self._rail_buttons.items():
             button.setChecked(name == key)
@@ -391,6 +397,24 @@ class MainWindow(QMainWindow):
 
     def _show_preview(self) -> None:
         self._select_workspace("preview")
+
+    def _show_spatial(self) -> None:
+        self._select_workspace("spatial")
+
+    def _refresh_spatial_map(self) -> None:
+        root = str(self.state.workspace.root) if self.state.workspace.root else ""
+        git_modified: set[str] = set()
+        if root:
+            try:
+                from aura.integrations.git import GitAdapter
+
+                adapter = GitAdapter(root)
+                if adapter.is_repo():
+                    git_modified = {e.path.replace("\\", "/") for e in adapter.status().entries}
+            except Exception:
+                git_modified = set()
+        model_text = self._model_status_text()
+        self.spatial_widget.set_workspace(root, git_modified_paths=git_modified, model_text=model_text)
 
     def _toggle_explorer(self) -> None:
         self._toggle_dock(self.explorer_dock)
@@ -876,12 +900,18 @@ class MainWindow(QMainWindow):
         self.changes_dock.setObjectName("dock_changes")
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.changes_dock)
 
+        self.spatial_dock = QDockWidget("Spatial Architecture", self)
+        self.spatial_dock.setWidget(self.spatial_widget)
+        self.spatial_dock.setObjectName("dock_spatial")
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.spatial_dock)
+
         self.automation_dock = QDockWidget("Automation", self)
         self.automation_dock.setWidget(self.automation_panel)
         self.automation_dock.setObjectName("dock_automation")
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.automation_dock)
         self.tabifyDockWidget(self.timeline_dock, self.changes_dock)
         self.tabifyDockWidget(self.timeline_dock, self.automation_dock)
+        self.tabifyDockWidget(self.timeline_dock, self.spatial_dock)
         self.timeline_dock.raise_()
 
         self.models_dock = QDockWidget("Local Models", self)
@@ -1004,6 +1034,8 @@ class MainWindow(QMainWindow):
         view_menu.addAction(self.output_dock.toggleViewAction())
         view_menu.addAction(self.git_dock.toggleViewAction())
         view_menu.addAction(self.chat_dock.toggleViewAction())
+        view_menu.addAction(self.spatial_dock.toggleViewAction())
+        view_menu.addAction(self.spatial_dock.toggleViewAction())
         view_menu.addAction(self.models_dock.toggleViewAction())
         view_menu.addSeparator()
 
@@ -1065,6 +1097,7 @@ class MainWindow(QMainWindow):
         self.chat_panel.agent_files_changed.connect(self._refresh_agent_files)
         self.changes_panel.file_open_requested.connect(self.editor_tabs.open_file)
         self.preview_panel.file_open_requested.connect(self.editor_tabs.open_file)
+        self.spatial_widget.file_open_requested.connect(self.editor_tabs.open_file)
         self.automation_panel.workflow_run_requested.connect(self._run_automation_workflow)
         self.local_models_panel.status_changed.connect(self._on_local_models_status)
         self.local_models_panel.model_selected.connect(self._on_local_model_selected)
@@ -1077,6 +1110,7 @@ class MainWindow(QMainWindow):
         self.chat_panel.model_selected.connect(self._on_local_model_selected)
         self.context_sidebar.action_requested.connect(self._on_context_action)
         self.context_sidebar.file_activated.connect(self.editor_tabs.open_file)
+        self.git_panel.review_requested_signal.connect(self._on_git_ai_review)
 
     def _insert_code_into_editor(self, code: str) -> None:
         editor = self.editor_tabs.current_editor() or self.editor_tabs.new_untitled()
@@ -1171,6 +1205,17 @@ class MainWindow(QMainWindow):
             self.chat_panel.attach_context("Kilo Rules", "\n\n".join(parts)[:20000])
             self.statusBar().showMessage(f"Attached {len(parts)} rule file(s) to chat", 3000)
 
+    def _on_git_ai_review(self, diff: str) -> None:
+        self._select_workspace("agent")
+        self.chat_panel.attach_context("Git Diff (working tree)", diff)
+        self.chat_panel.set_prefilled_prompt(
+            "Review the uncommitted changes in this repository for bugs, edge cases, "
+            "security issues, and maintainability improvements. Summarize each change "
+            "and list concrete issues with file references.",
+            auto_send=True,
+        )
+        self.statusBar().showMessage("Sent working-tree diff for AI review", 3000)
+
     def _on_editor_ai_action(self, action: str, file_path: str, code: str) -> None:
         self._select_workspace("agent")
         label = Path(file_path).name if file_path else "Selection"
@@ -1245,6 +1290,7 @@ class MainWindow(QMainWindow):
         for action in self.theme_group.actions():
             action.setChecked(labels.get(action.text()) == theme)
         self._apply_theme()
+        self._refresh_spatial_map()
         self.header.set_theme(theme)
 
     def _apply_theme(self) -> None:
@@ -1264,6 +1310,8 @@ class MainWindow(QMainWindow):
             self.preview_panel.apply_theme(tokens)
         if hasattr(self.changes_panel, "apply_theme"):
             self.changes_panel.apply_theme(tokens)
+        if hasattr(self.spatial_widget, "apply_theme"):
+            self.spatial_widget.apply_theme(tokens)
 
     def _toggle_find(self) -> None:
         editor = self.editor_tabs.current_editor()
@@ -1395,9 +1443,15 @@ class MainWindow(QMainWindow):
         palette.add_command("ai_model", "Tools: AI Model", self.open_model_dialog)
         palette.add_command("settings", "Tools: Settings", self.open_settings)
         palette.add_command("quick_open", "Go: Quick Open", self.show_quick_open)
-        palette.add_command("agent_review_file", "Agent: Review Active File", lambda: self._trigger_editor_action("review"))
-        palette.add_command("agent_explain_sel", "Agent: Explain Selection or File", lambda: self._trigger_editor_action("explain"))
-        palette.add_command("agent_docs_file", "Agent: Generate Docstrings", lambda: self._trigger_editor_action("docs"))
+        palette.add_command(
+            "agent_review_file", "Agent: Review Active File", lambda: self._trigger_editor_action("review")
+        )
+        palette.add_command(
+            "agent_explain_sel", "Agent: Explain Selection or File", lambda: self._trigger_editor_action("explain")
+        )
+        palette.add_command(
+            "agent_docs_file", "Agent: Generate Docstrings", lambda: self._trigger_editor_action("docs")
+        )
         palette.add_command("kilo_fork", "Kilo: Fork Active Session", self.chat_panel.fork_kilo_session)
         palette.add_command("kilo_close", "Kilo: Close Active Session", self.chat_panel.close_kilo_session)
         if root:

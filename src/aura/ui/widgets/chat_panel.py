@@ -4,15 +4,19 @@ from __future__ import annotations
 import asyncio
 import html as html_lib
 import json
+import os
 import re
 import sqlite3
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 from aura.agent.runtime import AgentRuntime
 from aura.ai.providers.ollama import OllamaProvider
 from aura.core.change_tracker import AgentChangeTracker
+from aura.core.context_budget import budget_summary
+from aura.core.permissions import MODE_LABELS
 from aura.integrations.kilo_acp import (
     ACPEvent,
     ACPOption,
@@ -37,12 +41,16 @@ from aura.storage.db import KiloSessionRecord, TaskRecord
 from aura.ui.qt import (
     QApplication,
     QCheckBox,
+    QColor,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
+    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
+    QListWidget,
+    QListWidgetItem,
     QMenu,
     QMessageBox,
     QObject,
@@ -256,7 +264,13 @@ class _PromptEnhanceWorker(QThread):
     finished_text = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, runtime: AgentRuntime, prompt: str, workspace_summary: str = "", parent: QObject | None = None) -> None:
+    def __init__(
+        self,
+        runtime: AgentRuntime,
+        prompt: str,
+        workspace_summary: str = "",
+        parent: QObject | None = None,
+    ) -> None:
         super().__init__(parent)
         self.runtime = runtime
         self.prompt = prompt
@@ -289,12 +303,226 @@ class _KiloControlWorker(QThread):
             self.failed.emit(self.action, f"{type(exc).__name__}: {exc}")
 
 
+SLASH_COMMANDS: list[tuple[str, str]] = [
+    ("/hybrid", "Toggle Hybrid fallback (Ollama local-first + Kilo CLI fallback)"),
+    ("/ollama", "Switch runtime exclusively to KALI Runtime (Ollama)"),
+    ("/kilo", "Switch runtime exclusively to Kilo CLI"),
+    ("/code", "Switch to Code mode (workspace edits + verification)"),
+    ("/plan", "Switch to Plan mode (numbered file-level blueprint)"),
+    ("/ask", "Switch to Ask mode (read-only Q&A and explanations)"),
+    ("/debug", "Switch to Debug mode (root-cause trace and minimal fix)"),
+    ("/review", "Set Code Review role and audit uncommitted Git changes"),
+    ("/diff", "Attach uncommitted Git diff to prompt context"),
+    ("/context", "Open workspace context inspector"),
+    ("/enhance", "Refine the current draft prompt with the fast local model"),
+    ("/new", "Start a fresh chat session"),
+    ("/fork", "Fork the current chat session"),
+    ("/clear", "Clear messages in the current chat session"),
+    ("/help", "Show slash command reference"),
+]
+
+_SLASH_TOKEN_RE = re.compile(r"^/[A-Za-z0-9_]*$")
+_MENTION_TOKEN_RE = re.compile(r"(?:^|\s)@([^\s]*)\Z")
+
+# Quick context entries offered by the @-mention popup: (id, label).
+_MENTION_QUICK_CONTEXTS: list[tuple[str, str]] = [
+    ("active_file", "Active Editor File"),
+    ("git_diff", "Uncommitted Git Diff"),
+    ("workspace", "Workspace Structure"),
+    ("kilo_rules", "Kilo Rules & AGENTS.md"),
+]
+
+_MENTION_SKIP_DIRS = {
+    ".git",
+    ".hg",
+    ".idea",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".venv",
+    ".vscode",
+    "__pycache__",
+    "build",
+    "dist",
+    "node_modules",
+    "venv",
+}
+_MENTION_MAX_FILES = 3000
+_MENTION_CACHE_SECONDS = 5.0
+
+
 class _TaskInput(QPlainTextEdit):
-    """Task composer. Enter sends; Shift+Enter inserts a newline."""
+    """Task composer. Enter sends; Shift+Enter inserts a newline.
+
+    While the text is a single ``/``-token a slash-command autocomplete
+    popup is shown above the composer; while the text ends with an
+    ``@``-token a file/context mention popup is shown instead. Both use
+    Up/Down to select, Tab/Enter to accept, Escape to dismiss, and accept
+    mouse clicks.
+    """
 
     submit_requested = Signal()
+    quick_context_requested = Signal(str)
+    mention_file_requested = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._slash_commands: list[tuple[str, str]] = []
+        self._slash_execute: Callable[[str], None] | None = None
+        self._file_provider: Callable[[], list[str]] | None = None
+        self._slash_popup = self._make_popup()
+        self._slash_popup.itemClicked.connect(self._accept_slash_item)
+        self._mention_popup = self._make_popup()
+        self._mention_popup.itemClicked.connect(self._accept_mention_item)
+        self.textChanged.connect(self._update_autocomplete)
+
+    @staticmethod
+    def _make_popup() -> QListWidget:
+        popup = QListWidget()
+        popup.setObjectName("kali-list-3d")
+        popup.setWindowFlags(Qt.WindowType.Popup)
+        popup.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        popup.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        popup.setFixedWidth(430)
+        # Web depth-md shadow: floating surfaces cast a soft occlusion shadow.
+        shadow = QGraphicsDropShadowEffect(popup)
+        shadow.setBlurRadius(24)
+        shadow.setOffset(0, 6)
+        shadow.setColor(QColor(0, 0, 0, 70))
+        popup.setGraphicsEffect(shadow)
+        return popup
+
+    def attach_slash_commands(
+        self, commands: list[tuple[str, str]], execute: Callable[[str], None]
+    ) -> None:
+        self._slash_commands = commands
+        self._slash_execute = execute
+
+    def set_file_provider(self, provider: Callable[[], list[str]] | None) -> None:
+        self._file_provider = provider
+
+    # -- slash popup -----------------------------------------------------
+    def _slash_matches(self, token: str) -> list[tuple[str, str]]:
+        return [(c, d) for c, d in self._slash_commands if c.startswith(token)]
+
+    def _maybe_update_slash_popup(self) -> bool:
+        token = self.toPlainText().strip()
+        matches = self._slash_matches(token) if _SLASH_TOKEN_RE.match(token) else []
+        self._show_popup(self._slash_popup, [(cmd, f"{cmd}  —  {desc}") for cmd, desc in matches])
+        return bool(matches)
+
+    def _accept_slash_item(self, item: QListWidgetItem) -> None:
+        self._slash_popup.hide()
+        cmd = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if not cmd:
+            return
+        if cmd == "/enhance":
+            self.setPlainText(f"{cmd} ")
+            cursor = self.textCursor()
+            cursor.movePosition(cursor.MoveOperation.End)
+            self.setTextCursor(cursor)
+            return
+        if self._slash_execute is not None:
+            self._slash_execute(cmd)
+
+    # -- mention popup ----------------------------------------------------
+    def _maybe_update_mention_popup(self) -> None:
+        if self._file_provider is None:
+            self._mention_popup.hide()
+            return
+        match = _MENTION_TOKEN_RE.search(self.toPlainText())
+        if match is None:
+            self._mention_popup.hide()
+            return
+        query = match.group(1).lower()
+        entries: list[tuple[tuple[str, str], str]] = []
+        for kind_id, label in _MENTION_QUICK_CONTEXTS:
+            if query in label.lower() or query in kind_id:
+                entries.append((("quick", kind_id), f"@ {label}"))
+        for path in self._file_provider():
+            if query in path.lower():
+                entries.append((("file", path), f"@{path}"))
+            if len(entries) >= 12:
+                break
+        self._show_popup(
+            self._mention_popup,
+            [(data, text) for data, text in entries],
+        )
+
+    def _accept_mention_item(self, item: QListWidgetItem) -> None:
+        self._mention_popup.hide()
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(data, tuple):
+            return
+        kind, value = str(data[0]), str(data[1])
+        match = _MENTION_TOKEN_RE.search(self.toPlainText())
+        prefix = self.toPlainText()[: match.start()].rstrip() if match else ""
+        if kind == "quick":
+            self.setPlainText(prefix)
+            self.quick_context_requested.emit(value)
+        else:
+            self.setPlainText(f"{prefix} @{value} " if prefix else f"@{value} ")
+            cursor = self.textCursor()
+            cursor.movePosition(cursor.MoveOperation.End)
+            self.setTextCursor(cursor)
+            self.mention_file_requested.emit(value)
+        self.setFocus()
+
+    # -- shared popup plumbing --------------------------------------------
+    def _update_autocomplete(self) -> None:
+        if self._maybe_update_slash_popup():
+            self._mention_popup.hide()
+            return
+        self._maybe_update_mention_popup()
+
+    def _show_popup(self, popup: QListWidget, entries: list[tuple[object, str]]) -> None:
+        if not entries:
+            popup.hide()
+            return
+        popup.clear()
+        for data, text in entries:
+            item = QListWidgetItem(text)
+            item.setData(Qt.ItemDataRole.UserRole, data)
+            popup.addItem(item)
+        popup.setCurrentRow(0)
+        popup.adjustSize()
+        origin = self.viewport().mapToGlobal(self.viewport().rect().topLeft())
+        popup.move(origin.x(), max(origin.y() - popup.height() - 6, 0))
+        popup.show()
+
+    def _popup_navigate(self, popup: QListWidget, event) -> bool:
+        """Handle popup navigation keys; return True when consumed."""
+        if not popup.isVisible() or popup.count() == 0:
+            return False
+        key = event.key()
+        row = max(popup.currentRow(), 0)
+        count = popup.count()
+        if key == Qt.Key.Key_Down:
+            popup.setCurrentRow((row + 1) % count)
+            return True
+        if key == Qt.Key.Key_Up:
+            popup.setCurrentRow((row - 1 + count) % count)
+            return True
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab) and not (
+            event.modifiers() & Qt.ShiftModifier
+        ):
+            item = popup.currentItem()
+            if item is not None:
+                if popup is self._slash_popup:
+                    self._accept_slash_item(item)
+                else:
+                    self._accept_mention_item(item)
+            return True
+        if key == Qt.Key.Key_Escape:
+            popup.hide()
+            return True
+        return False
 
     def keyPressEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        if self._popup_navigate(self._slash_popup, event):
+            return
+        if self._popup_navigate(self._mention_popup, event):
+            return
         if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not (
             event.modifiers() & Qt.ShiftModifier
         ):
@@ -308,29 +536,29 @@ class _CodeBlock(QFrame):
 
     def __init__(self, title: str, text: str, *, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setObjectName("codeBlock")
+        self.setObjectName("kali-code-block-3d")
         self._code_text = text
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
         title_bar = QFrame()
-        title_bar.setObjectName("codeBlockTitleBar")
+        title_bar.setObjectName("kali-code-block-titlebar")
         title_row = QHBoxLayout(title_bar)
         title_row.setContentsMargins(12, 6, 10, 6)
         title_row.setSpacing(6)
         self.title = QLabel(title)
-        self.title.setObjectName("codeBlockTitle")
+        self.title.setObjectName("kali-code-block-title")
         title_row.addWidget(self.title)
         title_row.addStretch(1)
 
         self.copy_btn = QPushButton("Copy")
-        self.copy_btn.setObjectName("codeBlockBtn")
+        self.copy_btn.setObjectName("kali-btn-ghost-3d")
         self.copy_btn.clicked.connect(self._copy_code)
         title_row.addWidget(self.copy_btn)
 
         self.insert_btn = QPushButton("Insert")
-        self.insert_btn.setObjectName("codeBlockBtn")
+        self.insert_btn.setObjectName("kali-btn-ghost-3d")
         self.insert_btn.setToolTip("Insert into active editor")
         self.insert_btn.clicked.connect(lambda: self.insert_requested.emit(self._code_text))
         title_row.addWidget(self.insert_btn)
@@ -340,6 +568,7 @@ class _CodeBlock(QFrame):
         self.editor.setReadOnly(True)
         self.editor.setPlainText(text)
         self.editor.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
+        self.editor.setObjectName("kali-code-block-editor")
         self._sync_height(text)
         layout.addWidget(self.editor)
 
@@ -377,7 +606,7 @@ class _ToolCard(QFrame):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setObjectName("toolCard")
+        self.setObjectName("kali-tool-card-3d")
         self.setProperty("state", state)
         self._expanded = False
 
@@ -391,30 +620,30 @@ class _ToolCard(QFrame):
 
         glyph = "✓" if state == "done" else "!" if state == "fail" else "⟳"
         self.badge = QLabel(glyph)
-        self.badge.setObjectName("toolCardBadge")
+        self.badge.setObjectName("kali-chip-3d")
         self.badge.setProperty("state", state)
         header.addWidget(self.badge)
 
         self.title_label = QLabel(title)
-        self.title_label.setObjectName("toolCardTitle")
+        self.title_label.setObjectName("kali-text-strong")
         self.title_label.setWordWrap(True)
         header.addWidget(self.title_label, 1)
 
         one_line = " ".join((detail or "").split())[:72]
         self.preview_label = QLabel(one_line)
-        self.preview_label.setObjectName("toolCardPreview")
+        self.preview_label.setObjectName("kali-text-muted")
         self.preview_label.setVisible(bool(one_line))
         header.addWidget(self.preview_label)
 
         self.toggle_btn = QPushButton("▸")
-        self.toggle_btn.setObjectName("codeBlockBtn")
+        self.toggle_btn.setObjectName("kali-btn-ghost-3d")
         self.toggle_btn.setVisible(bool(detail.strip()))
         self.toggle_btn.clicked.connect(self._toggle)
         header.addWidget(self.toggle_btn)
         layout.addLayout(header)
 
         self.detail_view = QPlainTextEdit(detail)
-        self.detail_view.setObjectName("toolCardBody")
+        self.detail_view.setObjectName("kali-tool-card-body")
         self.detail_view.setReadOnly(True)
         self.detail_view.setMaximumHeight(160)
         self.detail_view.setVisible(False)
@@ -431,7 +660,8 @@ class _ThoughtCard(QFrame):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setObjectName("thoughtCard")
+        self.setObjectName("kali-tool-card-3d")
+        self.setProperty("state", "thinking")
         self._expanded = False
         self._text = ""
 
@@ -443,17 +673,17 @@ class _ThoughtCard(QFrame):
         header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(8)
         self.title_label = QLabel("Reasoning")
-        self.title_label.setObjectName("toolCardTitle")
+        self.title_label.setObjectName("kali-text-strong")
         header.addWidget(self.title_label, 1)
 
         self.toggle_btn = QPushButton("Show")
-        self.toggle_btn.setObjectName("codeBlockBtn")
+        self.toggle_btn.setObjectName("kali-btn-ghost-3d")
         self.toggle_btn.clicked.connect(self._toggle)
         header.addWidget(self.toggle_btn)
         layout.addLayout(header)
 
         self.body = QPlainTextEdit()
-        self.body.setObjectName("toolCardBody")
+        self.body.setObjectName("kali-tool-card-body")
         self.body.setReadOnly(True)
         self.body.setMaximumHeight(160)
         self.body.setVisible(False)
@@ -477,7 +707,7 @@ class _PlanCard(QFrame):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setObjectName("planCard")
+        self.setObjectName("kali-card-3d")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 8, 12, 8)
         layout.setSpacing(4)
@@ -485,13 +715,13 @@ class _PlanCard(QFrame):
         head = QHBoxLayout()
         head.setContentsMargins(0, 0, 0, 0)
         self.title = QLabel("Execution Plan")
-        self.title.setObjectName("taskTitleLabel")
+        self.title.setObjectName("kali-text-strong")
         head.addWidget(self.title, 1)
         self.count_label = QLabel("")
-        self.count_label.setObjectName("taskMeta")
+        self.count_label.setObjectName("kali-text-muted")
         head.addWidget(self.count_label)
         self.exec_btn = QPushButton("Execute Plan")
-        self.exec_btn.setObjectName("codeBlockBtn")
+        self.exec_btn.setObjectName("kali-btn-primary-3d")
         self.exec_btn.setToolTip("Switch to Code mode and execute this plan step by step")
         self.exec_btn.clicked.connect(self.execute_requested.emit)
         head.addWidget(self.exec_btn)
@@ -510,7 +740,9 @@ class _PlanCard(QFrame):
                 w.deleteLater()
         done_count = 0
         for step in steps:
-            content = str(step.get("content") or step.get("title") or "").strip()
+            content = str(
+                step.get("content") or step.get("title") or step.get("text") or ""
+            ).strip()
             if not content:
                 continue
             status = str(step.get("status", "pending")).lower()
@@ -553,7 +785,7 @@ class _MessageBubble(QFrame):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setObjectName("messageRow")
+        self.setObjectName("kali-message-bubble-3d")
         self.kind = kind
         self.raw_text = body
         self._tokens = tokens or DEFAULT_TOKENS
@@ -565,7 +797,7 @@ class _MessageBubble(QFrame):
 
         glyph = self._AVATAR_GLYPHS.get(kind, "?")
         avatar = QLabel(glyph)
-        avatar.setObjectName("msgAvatar")
+        avatar.setObjectName("kali-chip-3d")
         avatar.setProperty("kind", kind)
         avatar.setFixedSize(28, 28)
         avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -579,21 +811,21 @@ class _MessageBubble(QFrame):
         meta.setContentsMargins(0, 0, 0, 0)
         meta.setSpacing(8)
         self.author = QLabel(author)
-        self.author.setObjectName("messageAuthor")
+        self.author.setObjectName("kali-text-strong")
         meta.addWidget(self.author)
         self.time_label = QLabel(time.strftime("%H:%M"))
-        self.time_label.setObjectName("messageTime")
+        self.time_label.setObjectName("kali-text-muted")
         meta.addWidget(self.time_label)
         meta.addStretch(1)
 
         self.usage_label = QLabel("")
-        self.usage_label.setObjectName("messageTime")
+        self.usage_label.setObjectName("kali-text-muted")
         self.usage_label.setVisible(False)
         meta.addWidget(self.usage_label)
 
         if kind == "assistant":
             self.copy_msg_btn = QPushButton("Copy")
-            self.copy_msg_btn.setObjectName("codeBlockBtn")
+            self.copy_msg_btn.setObjectName("kali-btn-ghost-3d")
             self.copy_msg_btn.clicked.connect(self._copy_message)
             meta.addWidget(self.copy_msg_btn)
         else:
@@ -601,7 +833,7 @@ class _MessageBubble(QFrame):
         col.addLayout(meta)
 
         self.bubble = QFrame()
-        self.bubble.setObjectName("messageBubble")
+        self.bubble.setObjectName("kali-message-bubble-inner")
         self.bubble.setProperty("kind", kind)
         self._layout = QVBoxLayout(self.bubble)
         self._layout.setContentsMargins(
@@ -613,7 +845,7 @@ class _MessageBubble(QFrame):
         self._layout.setSpacing(6)
 
         self.body = QLabel(body)
-        self.body.setObjectName("messageBody")
+        self.body.setObjectName("kali-message-body")
         self.body.setWordWrap(True)
         self.body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.body.setTextFormat(Qt.TextFormat.PlainText)
@@ -626,9 +858,13 @@ class _MessageBubble(QFrame):
         if body:
             self.set_text(body)
 
-    def set_usage(self, prompt_tokens: int, eval_tokens: int) -> None:
+    def set_usage(self, prompt_tokens: int, eval_tokens: int, model: str = "") -> None:
         if prompt_tokens > 0 or eval_tokens > 0:
-            self.usage_label.setText(f"{prompt_tokens} in · {eval_tokens} out tok")
+            parts = []
+            if model:
+                parts.append(model)
+            parts.append(f"{prompt_tokens} in · {eval_tokens} out tok")
+            self.usage_label.setText(" · ".join(parts))
             self.usage_label.setVisible(True)
 
     def _copy_message(self) -> None:
@@ -708,6 +944,11 @@ class _MessageBubble(QFrame):
         self._layout.addWidget(widget)
 
 
+def _format_token_count(count: int) -> str:
+    if count >= 1000:
+        return f"{count / 1000:.1f}k".replace(".0k", "k")
+    return str(count)
+
 
 class AgentWorker(QObject):
     delta = Signal(str)
@@ -758,8 +999,8 @@ class AgentWorker(QObject):
             on_thought=lambda t: self.thought.emit(t),
             on_usage=lambda p, e: self.usage_reported.emit(p, e),
             on_status=lambda s: self.status.emit(s),
-            on_tool=lambda n, a: self.tool_call.emit(n, str(a)[:800]),
-            on_tool_result=lambda n, r: self.tool_result.emit(n, str(r)[:1200]),
+            on_tool=lambda n, a: self.tool_call.emit(n, json.dumps(a, default=str)[:4000]),
+            on_tool_result=lambda n, r: self.tool_result.emit(n, str(r)[:4000]),
             on_approval=(
                 lambda aid, n, a, old, new: self.approval_requested.emit(
                     aid, n, str(a)[:1200], old, new
@@ -786,6 +1027,10 @@ class ChatPanel(QWidget):
     code_insert_requested = Signal(str)
     context_requested = Signal(str)
     model_selected = Signal(str)
+    # Emitted when the user picks a permission mode in the chat top bar.
+    permission_mode_changed = Signal(str)
+    # Emitted from the "Run checks" follow-up chip after a completed turn.
+    run_checks_requested = Signal()
 
     def __init__(self, runtime: AgentRuntime, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -821,6 +1066,8 @@ class ChatPanel(QWidget):
         self._kilo_models_loaded = False
         self._kilo_saved_actions: list[object] = []
         self._attached_contexts: list[tuple[str, str]] = []
+        self._mention_files_cache: list[str] | None = None
+        self._mention_files_ts = 0.0
         self._active_thought: _ThoughtCard | None = None
         self._change_tracker = AgentChangeTracker(
             runtime.storage,
@@ -839,13 +1086,27 @@ class ChatPanel(QWidget):
 
     # -- construction --------------------------------------------------
     def _build_ui(self) -> None:
-        layout = QVBoxLayout(self)
+        # The sessions section lives inside the chat (agent) panel as its
+        # left rail, so the whole agent experience stays in one widget.
+        from aura.ui.widgets.sessions_sidebar import SessionsSidebar
+
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self.sessions_sidebar = SessionsSidebar()
+        self.sessions_sidebar.setFixedWidth(236)
+        outer.addWidget(self.sessions_sidebar)
+
+        body = QWidget()
+        layout = QVBoxLayout(body)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
+        outer.addWidget(body, 1)
 
         # ── Top bar: Agent selector pill + Mode + Status ──────────────
         top_bar = QFrame()
-        top_bar.setObjectName("chatHeaderBar")
+        top_bar.setObjectName("kali-panel-3d")
         top_bar.setFixedHeight(44)
         tbl = QHBoxLayout(top_bar)
         tbl.setContentsMargins(14, 0, 14, 0)
@@ -853,7 +1114,7 @@ class ChatPanel(QWidget):
 
         # Agent + model selector as a single popup menu button
         self.agent_btn = QToolButton()
-        self.agent_btn.setObjectName("headerPill")
+        self.agent_btn.setObjectName("kali-btn-ghost-3d")
         self.agent_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.agent_btn.setText("Kilo CLI  ▾")
         self.agent_btn.setToolTip("Agent, model, and Kilo session options")
@@ -882,8 +1143,10 @@ class ChatPanel(QWidget):
         self._action_hybrid_fallback.setCheckable(True)
         self._action_hybrid_fallback.setChecked(True)
         self._action_hybrid_fallback.setToolTip(
-            "Automatically fall back between Local Ollama (KALI Runtime) and Kilo CLI if the active engine cannot respond."
+            "Automatically fall back between Local Ollama (KALI Runtime) and Kilo CLI "
+            "if the active engine cannot respond."
         )
+        self._action_hybrid_fallback.toggled.connect(lambda *_: self._update_route_chip())
 
         # Auto-approve toggle
         self._action_auto_approve = self._agent_menu.addAction("Auto-approve permissions")
@@ -924,7 +1187,7 @@ class ChatPanel(QWidget):
 
         # Kilo model selector — compact, shown only when in Kilo mode
         self.kilo_model = QComboBox()
-        self.kilo_model.setObjectName("headerPill")
+        self.kilo_model.setObjectName("kali-input-3d")
         self.kilo_model.setToolTip("Kilo / Ollama model")
         self.kilo_model.setVisible(False)
         self.kilo_model.setMinimumWidth(110)
@@ -933,7 +1196,7 @@ class ChatPanel(QWidget):
 
         # Dynamic Kilo ACP mode selector (populated once ACP session_ready fires)
         self.kilo_mode_combo = QComboBox()
-        self.kilo_mode_combo.setObjectName("headerPill")
+        self.kilo_mode_combo.setObjectName("kali-input-3d")
         self.kilo_mode_combo.setToolTip("Kilo ACP mode")
         self.kilo_mode_combo.setVisible(False)
         self.kilo_mode_combo.currentIndexChanged.connect(self._on_kilo_mode_changed)
@@ -941,7 +1204,7 @@ class ChatPanel(QWidget):
 
         # KALI Runtime quick Ollama/active model selector
         self.runtime_model_combo = QComboBox()
-        self.runtime_model_combo.setObjectName("headerPill")
+        self.runtime_model_combo.setObjectName("kali-input-3d")
         self.runtime_model_combo.setToolTip("Active KALI runtime model")
         self.runtime_model_combo.setMinimumWidth(110)
         self.runtime_model_combo.setMaximumWidth(170)
@@ -950,9 +1213,22 @@ class ChatPanel(QWidget):
 
         tbl.addStretch(1)
 
+        # Route badge — active backend and locality (web route/locality badge)
+        self.route_chip = QLabel("")
+        self.route_chip.setObjectName("kali-chip-3d")
+        self.route_chip.setToolTip("Active backend and locality")
+        tbl.addWidget(self.route_chip)
+
+        # Context meter — prompt tokens of the last request (web kali-ctx-*)
+        self.ctx_chip = QLabel("ctx —")
+        self.ctx_chip.setObjectName("kali-chip-3d")
+        self.ctx_chip.setToolTip("Prompt tokens sent in the most recent request")
+        self.ctx_chip.setVisible(False)
+        tbl.addWidget(self.ctx_chip)
+
         # Role selector (KALI Runtime)
         self.role_combo = QComboBox()
-        self.role_combo.setObjectName("headerPill")
+        self.role_combo.setObjectName("kali-input-3d")
         self.role_combo.setToolTip("Specialized AI role preset")
         self.role_combo.addItem("Coding Agent", "")
         self.role_combo.addItem("Architect", "architect")
@@ -964,25 +1240,52 @@ class ChatPanel(QWidget):
 
         # Mode selector (KALI Runtime)
         self.mode_combo = QComboBox()
-        self.mode_combo.setObjectName("headerPill")
+        self.mode_combo.setObjectName("kali-input-3d")
         self.mode_combo.addItems(["Code", "Plan", "Ask", "Debug"])
         self.mode_combo.setCurrentText(self.session.mode.label)
         self.mode_combo.currentTextChanged.connect(self._on_mode_changed)
         self.mode_combo.setToolTip("Agent mode")
         tbl.addWidget(self.mode_combo)
 
+        # Permission mode selector (web parity: execution mode in chat header)
+        self.permission_combo = QComboBox()
+        self.permission_combo.setObjectName("kali-input-3d")
+        for mode_key, mode_label in MODE_LABELS.items():
+            self.permission_combo.addItem(mode_label, mode_key)
+        self.permission_combo.setToolTip(
+            "Execution approval mode for agent tool calls (same setting as the app header)"
+        )
+        self.permission_combo.currentIndexChanged.connect(self._on_permission_mode_changed)
+        tbl.addWidget(self.permission_combo)
+
         # Runtime parameters toggle button
         self.params_btn = QToolButton()
-        self.params_btn.setObjectName("headerIcon")
+        self.params_btn.setObjectName("kali-btn-ghost-3d")
         self.params_btn.setText("⚙")
         self.params_btn.setCheckable(True)
         self.params_btn.setToolTip("Ollama runtime parameters (temperature, context, keep-alive, tools)")
         self.params_btn.toggled.connect(lambda checked: self._params_bar.setVisible(checked))
         tbl.addWidget(self.params_btn)
 
+        self.setup_kilo_ollama_btn = QPushButton("Setup Kilo+Ollama")
+        self.setup_kilo_ollama_btn.setProperty("secondary", True)
+        self.setup_kilo_ollama_btn.setObjectName("kali-btn-secondary-3d")
+        self.setup_kilo_ollama_btn.setToolTip("Write/update project Kilo config for the selected local Ollama model")
+        self.setup_kilo_ollama_btn.clicked.connect(self._setup_kilo_ollama_from_chat)
+        self.setup_kilo_ollama_btn.setVisible(False)
+        tbl.addWidget(self.setup_kilo_ollama_btn)
+
+        self.test_kilo_ollama_btn = QPushButton("Test Kilo+Ollama")
+        self.test_kilo_ollama_btn.setProperty("secondary", True)
+        self.test_kilo_ollama_btn.setObjectName("kali-btn-secondary-3d")
+        self.test_kilo_ollama_btn.setToolTip("Test local Ollama and Kilo ACP wiring (no prompt)")
+        self.test_kilo_ollama_btn.clicked.connect(self._test_kilo_ollama_from_chat)
+        self.test_kilo_ollama_btn.setVisible(False)
+        tbl.addWidget(self.test_kilo_ollama_btn)
+
         # Status chip
         self.status_label = QLabel("Ready")
-        self.status_label.setObjectName("chip")
+        self.status_label.setObjectName("kali-chip-3d")
         self.status_label.setProperty("state", "idle")
         self.status_label.setToolTip(self._active_model_tooltip())
         tbl.addWidget(self.status_label)
@@ -991,7 +1294,7 @@ class ChatPanel(QWidget):
 
         # Collapsible runtime parameter tuning bar
         self._params_bar = QFrame()
-        self._params_bar.setObjectName("chatHeaderBar")
+        self._params_bar.setObjectName("kali-panel-3d")
         self._params_bar.setVisible(False)
         p_lay = QHBoxLayout(self._params_bar)
         p_lay.setContentsMargins(14, 6, 14, 6)
@@ -1003,10 +1306,12 @@ class ChatPanel(QWidget):
         self.temp_spin.setSingleStep(0.1)
         self.temp_spin.setDecimals(1)
         self.temp_spin.setFixedWidth(64)
+        self.temp_spin.setObjectName("kali-input-3d")
         p_lay.addWidget(self.temp_spin)
 
         p_lay.addWidget(QLabel("Ctx"))
         self.ctx_combo = QComboBox()
+        self.ctx_combo.setObjectName("kali-input-3d")
         for ctx in (8192, 16384, 32768, 65536, 131072):
             self.ctx_combo.addItem(f"{ctx // 1024}k", ctx)
         self.ctx_combo.setCurrentIndex(2)
@@ -1014,6 +1319,7 @@ class ChatPanel(QWidget):
 
         p_lay.addWidget(QLabel("Keep"))
         self.keep_alive_combo = QComboBox()
+        self.keep_alive_combo.setObjectName("kali-input-3d")
         for label, val in (("5m", "5m"), ("10m", "10m"), ("30m", "30m"), ("1h", "1h"), ("Always", "-1")):
             self.keep_alive_combo.addItem(label, val)
         self.keep_alive_combo.setCurrentIndex(1)
@@ -1065,12 +1371,12 @@ class ChatPanel(QWidget):
         self.chat_scroll.setWidgetResizable(True)
         self.chat_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.chat_scroll.setMinimumHeight(220)
-        self.chat_scroll.setObjectName("chatScroll")
+        self.chat_scroll.setObjectName("kali-well-3d")
         self.chat_body = QWidget()
-        self.chat_body.setObjectName("chatBody")
+        self.chat_body.setObjectName("kali-chat-canvas")
         self.chat_layout = QVBoxLayout(self.chat_body)
-        self.chat_layout.setContentsMargins(16, 16, 16, 16)
-        self.chat_layout.setSpacing(12)
+        self.chat_layout.setContentsMargins(20, 18, 20, 18)
+        self.chat_layout.setSpacing(14)
         self.chat_layout.addStretch(1)
         self.chat_scroll.setWidget(self.chat_body)
         layout.addWidget(self.chat_scroll, 1)
@@ -1082,8 +1388,7 @@ class ChatPanel(QWidget):
         self._stream_buffer = ""
         self._active_assistant: _MessageBubble | None = None
 
-        self.empty_card = self._build_empty_state_card()
-        self.chat_layout.insertWidget(0, self.empty_card)
+        self._insert_empty_card()
 
         # ── Approval card (supports both KALI Runtime and Kilo ACP) ──
         self.approval_card = self._build_approval_card()
@@ -1091,14 +1396,39 @@ class ChatPanel(QWidget):
         layout.addWidget(self.approval_card)
 
         # ── Composer ─────────────────────────────────────────────────
+        # Follow-up suggestion chips (web parity: kali-followups footer).
+        self.followup_bar = QWidget()
+        followup_layout = QHBoxLayout(self.followup_bar)
+        followup_layout.setContentsMargins(12, 6, 12, 0)
+        followup_layout.setSpacing(6)
+        followup_layout.addStretch(1)
+        for label, prompt in (
+            ("Review for edge cases", "Review the solution above for bugs, edge cases, and regressions."),
+            ("Add unit tests", "Write clean unit tests covering the changes or logic discussed above."),
+        ):
+            chip = QPushButton(label)
+            chip.setObjectName("kali-btn-secondary-3d")
+            chip.setProperty("secondary", True)
+            chip.setToolTip(prompt)
+            chip.clicked.connect(lambda _checked=False, p=prompt: self.set_prefilled_prompt(p))
+            followup_layout.addWidget(chip)
+        checks_chip = QPushButton("Run checks")
+        checks_chip.setObjectName("kali-btn-secondary-3d")
+        checks_chip.setProperty("secondary", True)
+        checks_chip.setToolTip("Run the TypeScript check preset in the Checks panel")
+        checks_chip.clicked.connect(self.run_checks_requested.emit)
+        followup_layout.addWidget(checks_chip)
+        self.followup_bar.setVisible(False)
+        layout.addWidget(self.followup_bar)
+
         composer_wrapper = QWidget()
-        composer_wrapper.setObjectName("chatComposerWrapper")
+        composer_wrapper.setObjectName("kali-well-3d")
         wrapper_layout = QVBoxLayout(composer_wrapper)
         wrapper_layout.setContentsMargins(12, 6, 12, 12)
         wrapper_layout.setSpacing(0)
 
         composer = QFrame()
-        composer.setObjectName("chatComposer")
+        composer.setObjectName("kali-panel-3d")
         composer_layout = QVBoxLayout(composer)
         composer_layout.setContentsMargins(14, 10, 14, 10)
         composer_layout.setSpacing(8)
@@ -1113,11 +1443,15 @@ class ChatPanel(QWidget):
         composer_layout.addWidget(self._context_bar)
 
         self.input = _TaskInput()
-        self.input.setObjectName("chatInput")
+        self.input.setObjectName("kali-input-3d")
         self.input.setPlaceholderText("Message KALI…  (Enter to send, Shift+Enter for newline)")
         self.input.setMaximumHeight(120)
         self.input.setMinimumHeight(56)
         self.input.submit_requested.connect(self.send_message)
+        self.input.attach_slash_commands(SLASH_COMMANDS, self._handle_slash_command)
+        self.input.set_file_provider(self._mention_file_candidates)
+        self.input.quick_context_requested.connect(self.context_requested.emit)
+        self.input.mention_file_requested.connect(self._attach_mentioned_file)
         composer_layout.addWidget(self.input)
 
         bottom_row = QHBoxLayout()
@@ -1125,7 +1459,7 @@ class ChatPanel(QWidget):
         bottom_row.setSpacing(6)
 
         self.context_btn = QToolButton()
-        self.context_btn.setObjectName("compactButton")
+        self.context_btn.setObjectName("kali-btn-ghost-3d")
         self.context_btn.setText("@ Context")
         self.context_btn.setToolTip("Attach active file, selection, Git diff, or workspace context")
         self.context_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
@@ -1140,29 +1474,39 @@ class ChatPanel(QWidget):
 
         self.enhance_btn = QPushButton("Enhance")
         self.enhance_btn.setProperty("secondary", True)
-        self.enhance_btn.setObjectName("compactButton")
+        self.enhance_btn.setObjectName("kali-btn-secondary-3d")
         self.enhance_btn.setToolTip("Refine your draft prompt using the configured Prompt Enhancement model")
         self.enhance_btn.clicked.connect(self._enhance_current_prompt)
         bottom_row.addWidget(self.enhance_btn)
 
         bottom_row.addStretch(1)
 
+        # Context-window budget chip (web parity: ContextInspectorPane budget card)
+        self.budget_chip = QLabel("")
+        self.budget_chip.setObjectName("kali-chip-3d")
+        self.budget_chip.setToolTip("Context window budget for the next prompt")
+        bottom_row.addWidget(self.budget_chip)
+        self.input.textChanged.connect(self._update_budget_chip)
+        self.ctx_combo.currentIndexChanged.connect(self._update_budget_chip)
+        self.run_finished.connect(self._update_budget_chip)
+        self._update_budget_chip()
+
         self.clear_btn = QPushButton("New chat")
         self.clear_btn.setProperty("secondary", True)
-        self.clear_btn.setObjectName("compactButton")
+        self.clear_btn.setObjectName("kali-btn-secondary-3d")
         self.clear_btn.clicked.connect(self.clear_chat)
         bottom_row.addWidget(self.clear_btn)
 
         self.cancel_btn = QPushButton("Stop")
         self.cancel_btn.setProperty("secondary", True)
-        self.cancel_btn.setObjectName("compactButton")
+        self.cancel_btn.setObjectName("kali-btn-secondary-3d")
         self.cancel_btn.clicked.connect(self.cancel)
         self.cancel_btn.setEnabled(False)
         bottom_row.addWidget(self.cancel_btn)
 
         self.send_btn = QPushButton("Send  ↵")
         self.send_btn.setProperty("primary", True)
-        self.send_btn.setObjectName("compactButton")
+        self.send_btn.setObjectName("kali-btn-primary-3d")
         self.send_btn.clicked.connect(self.send_message)
         bottom_row.addWidget(self.send_btn)
 
@@ -1174,6 +1518,20 @@ class ChatPanel(QWidget):
         self.result_card.setVisible(False)
         layout.addWidget(self.result_card)
 
+    @Slot(int)
+    def _on_permission_mode_changed(self, index: int) -> None:
+        mode = self.permission_combo.currentData()
+        if mode:
+            self.permission_mode_changed.emit(str(mode))
+
+    def set_permission_mode(self, mode: str) -> None:
+        """Sync the chat permission selector without re-emitting the signal."""
+        idx = self.permission_combo.findData(mode)
+        if idx >= 0 and idx != self.permission_combo.currentIndex():
+            self.permission_combo.blockSignals(True)
+            self.permission_combo.setCurrentIndex(idx)
+            self.permission_combo.blockSignals(False)
+
     def _set_agent(self, key: str) -> None:
         """Switch agent via the popup menu, keeping the hidden combo in sync."""
         idx = self.agent_combo.findData(key)
@@ -1183,15 +1541,27 @@ class ChatPanel(QWidget):
         self.agent_btn.setText(f"{label}  ▾")
         self.kilo_model.setVisible(key == "kilo")
 
+    def _insert_empty_card(self) -> None:
+        """Add the welcome card centered as a column inside the chat feed."""
+        self.empty_card = self._build_empty_state_card()
+        self.empty_card.setObjectName("kali-empty-card")
+        self.empty_card.setMaximumWidth(720)
+        empty_row = QHBoxLayout()
+        empty_row.setContentsMargins(0, 0, 0, 0)
+        empty_row.addStretch(1)
+        empty_row.addWidget(self.empty_card, 1)
+        empty_row.addStretch(1)
+        self.chat_layout.insertLayout(0, empty_row)
+
     def _build_empty_state_card(self) -> QFrame:
         card = QFrame()
-        card.setObjectName("welcomeCard")
+        card.setObjectName("kali-card-3d")
         layout = QVBoxLayout(card)
         layout.setContentsMargins(20, 22, 20, 20)
         layout.setSpacing(12)
 
         hero = QLabel("KALI Code Agent")
-        hero.setObjectName("emptyHero")
+        hero.setObjectName("kali-text-hero")
         hero.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(hero)
 
@@ -1199,7 +1569,7 @@ class ChatPanel(QWidget):
             "Build, debug, and review with local Ollama models or Kilo Code ACP.\n"
             "Attach files with @ Context or select a quick workflow below."
         )
-        self.empty_state.setObjectName("emptyState")
+        self.empty_state.setObjectName("kali-text-muted")
         self.empty_state.setWordWrap(True)
         self.empty_state.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.empty_state)
@@ -1216,7 +1586,7 @@ class ChatPanel(QWidget):
         ]
         for label, kind, target_row in starter_specs:
             btn = QPushButton(label)
-            btn.setObjectName("starterBtn")
+            btn.setObjectName("kali-btn-secondary-3d")
             btn.clicked.connect(lambda _=False, k=kind: self._trigger_starter(k))
             target_row.addWidget(btn)
         layout.addLayout(starters_row1)
@@ -1227,7 +1597,8 @@ class ChatPanel(QWidget):
         hints.addStretch(1)
         for text in ("Enter  Send", "Shift+Enter  Newline", "Ctrl+K  Commands"):
             chip = QLabel(text)
-            chip.setObjectName("shortcutChip")
+            chip.setObjectName("kali-chip-3d")
+            chip.setProperty("state", "idle")
             hints.addWidget(chip)
         hints.addStretch(1)
         layout.addLayout(hints)
@@ -1235,9 +1606,15 @@ class ChatPanel(QWidget):
 
     def _trigger_starter(self, kind: str) -> None:
         prompts = {
-            "explain_file": ("active_file", "Explain how the attached file works, its key abstractions, and any edge cases."),
-            "review_diff": ("git_diff", "Review the current uncommitted Git diff for bugs, regressions, and missing tests."),
-            "run_tests": ("workspace", "Inspect the project structure, run the relevant test suite, and diagnose any failures."),
+            "explain_file": (
+                "active_file", "Explain how the attached file works, its key abstractions, and any edge cases."
+            ),
+            "review_diff": (
+                "git_diff", "Review the current uncommitted Git diff for bugs, regressions, and missing tests."
+            ),
+            "run_tests": (
+                "workspace", "Inspect the project structure, run the relevant test suite, and diagnose any failures."
+            ),
             "refactor_docs": ("active_file", "Suggest clean refactors and add clear docstrings for the attached file."),
         }
         ctx_kind, text = prompts.get(kind, ("", ""))
@@ -1246,6 +1623,53 @@ class ChatPanel(QWidget):
         if text:
             self.input.setPlainText(text)
             self.input.setFocus()
+
+    def _mention_file_candidates(self) -> list[str]:
+        """Workspace-relative file paths for the @-mention popup (cached)."""
+        root = self.runtime.workspace.root
+        if root is None:
+            return []
+        now = time.monotonic()
+        if self._mention_files_cache is not None and now - self._mention_files_ts < (
+            _MENTION_CACHE_SECONDS
+        ):
+            return self._mention_files_cache
+        files: list[str] = []
+        root = Path(root)
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in _MENTION_SKIP_DIRS]
+            for name in filenames:
+                rel = (Path(dirpath) / name).relative_to(root).as_posix()
+                files.append(rel)
+                if len(files) >= _MENTION_MAX_FILES:
+                    break
+            if len(files) >= _MENTION_MAX_FILES:
+                break
+        files.sort()
+        self._mention_files_cache = files
+        self._mention_files_ts = now
+        return files
+
+    def _attach_mentioned_file(self, rel_path: str) -> None:
+        """Attach the content of an @-mentioned workspace file to the prompt."""
+        root = self.runtime.workspace.root
+        if root is None:
+            self._set_status("Open a workspace first")
+            return
+        path = Path(root) / rel_path
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            self._set_status(f"Cannot read {rel_path}: {exc}")
+            return
+        if b"\0" in raw[:8192]:
+            self._set_status(f"Skipped binary file: {rel_path}")
+            return
+        text = raw.decode("utf-8", errors="replace")
+        if not text.strip():
+            self._set_status(f"Skipped empty file: {rel_path}")
+            return
+        self.attach_context(f"File: {rel_path}", text[:24000])
 
     def attach_context(self, label: str, content: str) -> None:
         clean_label = label.strip() or "Context"
@@ -1289,14 +1713,14 @@ class ChatPanel(QWidget):
         for label, body in self._attached_contexts:
             total_chars += len(body)
             chip = QPushButton(f"{label}  ×")
-            chip.setObjectName("contextChip")
+            chip.setObjectName("kali-chip-3d")
             chip.setToolTip(f"{len(body)} chars attached — click to remove")
             chip.clicked.connect(lambda _=False, lbl=label: self.remove_context(lbl))
             self._context_layout.insertWidget(self._context_layout.count() - 1, chip)
         count = len(self._attached_contexts)
         if count > 1:
             clear_btn = QPushButton("Clear")
-            clear_btn.setObjectName("contextChip")
+            clear_btn.setObjectName("kali-chip-3d")
             clear_btn.setToolTip("Clear all attached prompt context")
             clear_btn.clicked.connect(self.clear_contexts)
             self._context_layout.insertWidget(self._context_layout.count() - 1, clear_btn)
@@ -1312,6 +1736,40 @@ class ChatPanel(QWidget):
                 "Attach active file, selection, Git diff, or workspace context"
             )
         self._context_bar.setVisible(bool(self._attached_contexts))
+        self._update_budget_chip()
+
+    def _update_budget_chip(self) -> None:
+        """Refresh the context-window budget chip from live session state."""
+        if not hasattr(self, "budget_chip"):
+            return
+        num_ctx = self.ctx_combo.currentData()
+        if not isinstance(num_ctx, int) or num_ctx <= 0:
+            num_ctx = 32768
+        budget = budget_summary(
+            attachments=[body for _, body in self._attached_contexts],
+            history=[
+                m.content
+                for m in self.session.messages
+                if m.role in ("user", "assistant") and m.content
+            ],
+            draft=self.input.toPlainText(),
+            num_ctx=num_ctx,
+        )
+        self.budget_chip.setText(
+            f"~{budget.total_tokens:,} / {budget.num_ctx:,} tok ({budget.pct}%)"
+        )
+        self.budget_chip.setProperty(
+            "state", {"ok": "", "warn": "warn", "crit": "fail"}[budget.level]
+        )
+        self.budget_chip.setToolTip(
+            f"Context window budget\n"
+            f"Attachments: ~{budget.attachment_tokens:,} tok\n"
+            f"History: ~{budget.history_tokens:,} tok\n"
+            f"Draft: ~{budget.draft_tokens:,} tok\n"
+            f"Window: {budget.num_ctx:,} tokens — amber at 65%, red at 85%"
+        )
+        self.budget_chip.style().unpolish(self.budget_chip)
+        self.budget_chip.style().polish(self.budget_chip)
 
     def _enhance_current_prompt(self) -> None:
         raw = self.input.toPlainText().strip()
@@ -1351,55 +1809,56 @@ class ChatPanel(QWidget):
 
     def _build_task_card(self) -> QFrame:
         card = QFrame()
-        card.setObjectName("taskCard")
+        card.setObjectName("kali-card-3d")
         layout = QVBoxLayout(card)
         layout.setContentsMargins(14, 10, 14, 10)
         layout.setSpacing(6)
         top = QHBoxLayout()
         top.setSpacing(8)
         dot = QLabel("●")
-        dot.setObjectName("taskDot")
+        dot.setObjectName("kali-chip-3d")
         top.addWidget(dot)
         self.task_title = QLabel()
-        self.task_title.setObjectName("taskTitleLabel")
+        self.task_title.setObjectName("kali-text-strong")
         self.task_title.setWordWrap(True)
         top.addWidget(self.task_title, 1)
         self.task_state = QLabel("Running")
-        self.task_state.setObjectName("chip")
+        self.task_state.setObjectName("kali-chip-3d")
         self.task_state.setProperty("state", "busy")
         top.addWidget(self.task_state)
         layout.addLayout(top)
         self.task_meta = QLabel("0s")
-        self.task_meta.setObjectName("taskMeta")
+        self.task_meta.setObjectName("kali-text-muted")
         layout.addWidget(self.task_meta)
         return card
 
     def _build_result_card(self) -> QFrame:
         card = QFrame()
-        card.setObjectName("resultCard")
+        card.setObjectName("kali-card-3d")
         layout = QVBoxLayout(card)
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(6)
         top = QHBoxLayout()
         top.setSpacing(8)
         check = QLabel("✓")
-        check.setObjectName("resultCheck")
+        check.setObjectName("kali-chip-3d")
+        check.setProperty("state", "done")
         top.addWidget(check)
         self.result_title = QLabel("Task complete")
-        self.result_title.setObjectName("resultTitle")
+        self.result_title.setObjectName("kali-text-strong")
         top.addWidget(self.result_title, 1)
         layout.addLayout(top)
         self.result_detail = QLabel("")
         self.result_detail.setWordWrap(True)
-        self.result_detail.setObjectName("taskMeta")
+        self.result_detail.setObjectName("kali-text-muted")
         layout.addWidget(self.result_detail)
         self.result_files = QLabel("")
-        self.result_files.setObjectName("taskMeta")
+        self.result_files.setObjectName("kali-text-muted")
         self.result_files.setWordWrap(True)
         layout.addWidget(self.result_files)
         self.restore_btn = QPushButton("Restore backups")
         self.restore_btn.setProperty("secondary", True)
-        self.restore_btn.setObjectName("compactButton")
+        self.restore_btn.setObjectName("kali-btn-secondary-3d")
         self.restore_btn.setToolTip("Restore the files this task changed from its backups")
         self.restore_btn.clicked.connect(self._restore_changes)
         layout.addWidget(self.restore_btn)
@@ -1407,22 +1866,24 @@ class ChatPanel(QWidget):
 
     def _build_approval_card(self) -> QFrame:
         card = QFrame()
-        card.setObjectName("approvalCard")
+        card.setObjectName("kali-card-3d")
+        card.setProperty("state", "warning")
         layout = QVBoxLayout(card)
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(8)
         top = QHBoxLayout()
         top.setSpacing(8)
         warn = QLabel("⚠")
-        warn.setObjectName("approvalIcon")
+        warn.setObjectName("kali-chip-3d")
+        warn.setProperty("state", "warn")
         top.addWidget(warn)
         self.approval_heading = QLabel("Approval required")
-        self.approval_heading.setObjectName("approvalTitle")
+        self.approval_heading.setObjectName("kali-text-strong")
         top.addWidget(self.approval_heading, 1)
         layout.addLayout(top)
         self.approval_detail = QLabel()
         self.approval_detail.setWordWrap(True)
-        self.approval_detail.setObjectName("taskMeta")
+        self.approval_detail.setObjectName("kali-text-muted")
         layout.addWidget(self.approval_detail)
         self.approval_diff = DiffView()
         layout.addWidget(self.approval_diff)
@@ -1434,11 +1895,11 @@ class ChatPanel(QWidget):
         kali_buttons.setSpacing(8)
         approve = QPushButton("Approve")
         approve.setProperty("primary", True)
-        approve.setObjectName("compactButton")
+        approve.setObjectName("kali-btn-primary-3d")
         approve.clicked.connect(lambda: self._resolve_approval(True))
         deny = QPushButton("Deny")
         deny.setProperty("danger", True)
-        deny.setObjectName("compactButton")
+        deny.setObjectName("kali-btn-danger-3d")
         deny.clicked.connect(lambda: self._resolve_approval(False))
         kali_buttons.addWidget(approve)
         kali_buttons.addWidget(deny)
@@ -1604,6 +2065,10 @@ class ChatPanel(QWidget):
         self.kilo_mode_combo.setVisible(kilo and self.kilo_mode_combo.count() > 0)
         self.kilo_session_combo.setVisible(kilo)
         self.kilo_auto_approve.setVisible(kilo)
+        if hasattr(self, "setup_kilo_ollama_btn"):
+            self.setup_kilo_ollama_btn.setVisible(kilo)
+        if hasattr(self, "test_kilo_ollama_btn"):
+            self.test_kilo_ollama_btn.setVisible(kilo)
         if hasattr(self, "runtime_model_combo"):
             self.runtime_model_combo.setVisible(not kilo)
         if hasattr(self, "role_combo"):
@@ -1614,6 +2079,7 @@ class ChatPanel(QWidget):
                 self._params_bar.setVisible(False)
         self.mode_combo.setEnabled(not kilo)
         self.mode_combo.setVisible(not kilo)
+        self._update_route_chip()
         if kilo:
             self._refresh_kilo_session_choices()
             self._start_kilo_discovery()
@@ -1719,6 +2185,124 @@ class ChatPanel(QWidget):
 
     def _ollama_v1_base_url(self) -> str:
         return self._ollama_base_url().rstrip("/") + "/v1"
+
+    def _setup_kilo_ollama_from_chat(self) -> None:
+        root = self.runtime.workspace.root
+        if root is None:
+            self._set_status("Open a project first")
+            return
+        model_id = self._kilo_model_id()
+        if not str(model_id).startswith("ollama/"):
+            cfg = getattr(getattr(self.runtime, "model_manager", None), "config", None)
+            ai = getattr(cfg, "ai", None)
+            model = str(getattr(ai, "model_name", "") or getattr(ai, "model_path", "") or "qwen2.5-coder:3b").strip()
+            model_id = model if model.startswith("ollama/") else f"ollama/{model}"
+        try:
+            note = self._write_kilo_ollama_config(root, str(model_id))
+            config_path = default_project_config_path(root)
+            msg = note or f"Kilo Ollama config already up to date ({config_path.name})."
+            self._set_status("Kilo+Ollama configured")
+            self._append_html(f"<i style='color:{self._tokens['text_muted']}'>{_esc(msg)}</i><br>")
+        except Exception as exc:
+            self._record_kilo_error(f"Kilo config failed: {exc}")
+            self._set_status("Kilo config failed")
+            self._append_html(
+                f"<pre style='color:{self._tokens['error']}'>"
+                f"{_esc(f'Kilo config failed: {type(exc).__name__}: {exc}')}</pre>"
+            )
+
+    def _test_kilo_ollama_from_chat(self) -> None:
+        root = self.runtime.workspace.root
+        if root is None:
+            self._set_status("Open a project first")
+            return
+        model_id = self._kilo_model_id()
+        if not str(model_id).startswith("ollama/"):
+            cfg = getattr(getattr(self.runtime, "model_manager", None), "config", None)
+            ai = getattr(cfg, "ai", None)
+            model = str(getattr(ai, "model_name", "") or getattr(ai, "model_path", "") or "qwen2.5-coder:3b").strip()
+            model_id = model if model.startswith("ollama/") else f"ollama/{model}"
+        model_name = str(model_id).removeprefix("ollama/")
+        self._set_status("Testing Kilo+Ollama...")
+        self.setup_kilo_ollama_btn.setEnabled(False)
+        self.test_kilo_ollama_btn.setEnabled(False)
+        try:
+            import httpx
+
+            with httpx.Client(base_url=self._ollama_base_url(), timeout=3.0) as client:
+                resp = client.get("/api/tags")
+                resp.raise_for_status()
+                names = {
+                    m.get("name")
+                    for m in (resp.json() or {}).get("models", [])
+                    if isinstance(m, dict)
+                }
+            if model_name not in names:
+                raise RuntimeError(f"Model '{model_name}' is not installed. Run `ollama pull {model_name}`.")
+
+            config_note = self._write_kilo_ollama_config(root, str(model_id))
+            config_path = default_project_config_path(root)
+            acp = KiloACPClient()
+            try:
+                acp.connect(str(root))
+                caps = acp.initialize()
+                session = acp.create_session(str(root))
+                sid = session.get("sessionId")
+                model_set = "ok"
+                try:
+                    acp.set_model(str(sid), str(model_id))
+                except Exception as exc:
+                    model_set = f"{type(exc).__name__}: {exc}"
+            finally:
+                try:
+                    acp.close()
+                except Exception:
+                    pass
+            msg = (
+                f"Kilo+Ollama OK. ACP v{caps.runtime_version} (protocol {caps.protocol_version}), "
+                f"session {sid}, model set: {model_set}. Config: {config_path.name}."
+            )
+            if config_note:
+                msg += f" {config_note}"
+            self._set_status("Kilo+Ollama OK")
+            self._append_html(f"<i style='color:{self._tokens['success']}'>{_esc(msg)}</i><br>")
+        except Exception as exc:
+            self._record_kilo_error(f"Kilo+Ollama test failed: {exc}")
+            self._set_status("Kilo+Ollama failed")
+            self._append_html(
+                f"<pre style='color:{self._tokens['error']}'>"
+                f"{_esc(f'Kilo+Ollama test failed: {type(exc).__name__}: {exc}')}</pre>"
+            )
+        finally:
+            self.setup_kilo_ollama_btn.setEnabled(True)
+            self.test_kilo_ollama_btn.setEnabled(True)
+
+    def _write_kilo_ollama_config(self, root: Path, model_id: str) -> str:
+        """Write/update project Kilo config for a local Ollama model."""
+        if not model_id.startswith("ollama/"):
+            return ""
+        model_name = model_id.removeprefix("ollama/")
+        config_path = default_project_config_path(root)
+        manager = KiloConfigManager(config_path)
+        allow_sidecar = config_path.suffix.lower() == ".jsonc"
+        config = getattr(getattr(self.runtime, "model_manager", None), "config", None)
+        ai = getattr(config, "ai", None)
+        context = int(getattr(ai, "ollama_context_tokens", 32768) or 32768)
+        output = int(getattr(ai, "ollama_output_tokens", 8192) or 8192)
+        change = manager.ensure_local_ollama(
+            model=model_name,
+            base_url=self._ollama_v1_base_url(),
+            context=context,
+            output=output,
+            tool_call=True,
+            allow_sidecar_for_jsonc=allow_sidecar,
+        )
+        if change.changed:
+            note = f"Configured Kilo Ollama model in {change.path.name}"
+            if change.warnings:
+                note += " (" + "; ".join(change.warnings) + ")"
+            return note
+        return ""
 
     def _ensure_kilo_ollama_config(self, root: Path, model_id: str) -> str:
         """Check project Kilo config for the selected local Ollama model.
@@ -2424,7 +3008,11 @@ class ChatPanel(QWidget):
         )
 
         # Show diff when Kilo provides old/new text in rawInput.
-        if isinstance(detail, dict) and isinstance(detail.get("old_text"), str) and isinstance(detail.get("new_text"), str):
+        if (
+            isinstance(detail, dict)
+            and isinstance(detail.get("old_text"), str)
+            and isinstance(detail.get("new_text"), str)
+        ):
             self.approval_diff.set_diff(detail["old_text"], detail["new_text"])
             self.approval_diff.setVisible(True)
         else:
@@ -2439,11 +3027,13 @@ class ChatPanel(QWidget):
         if request.options:
             for option in request.options:
                 btn = QPushButton(option.name or option.kind or "Choose")
-                btn.setObjectName("compactButton")
+                btn.setObjectName("kali-btn-secondary-3d")
                 if option.kind in {"allow_once", "allow_always"}:
                     btn.setProperty("primary", True)
+                    btn.setObjectName("kali-btn-primary-3d")
                 else:
                     btn.setProperty("danger", True)
+                    btn.setObjectName("kali-btn-danger-3d")
                 btn.clicked.connect(
                     lambda _=False, opt=option: self._resolve_kilo_permission_inline(opt)
                 )
@@ -2451,7 +3041,7 @@ class ChatPanel(QWidget):
         else:
             cancel_btn = QPushButton("Dismiss")
             cancel_btn.setProperty("danger", True)
-            cancel_btn.setObjectName("compactButton")
+            cancel_btn.setObjectName("kali-btn-danger-3d")
             cancel_btn.clicked.connect(lambda: self._resolve_kilo_permission_inline(None))
             self._kilo_approval_layout.insertWidget(0, cancel_btn)
 
@@ -2754,7 +3344,8 @@ class ChatPanel(QWidget):
             self.input.clear()
             self._add_bubble(
                 "System",
-                "Slash commands: /kilo, /ollama, /hybrid, /code, /plan, /ask, /debug, /review, /diff, /context, /enhance, /new, /fork",
+                "Slash commands: /kilo, /ollama, /hybrid, /code, /plan, /ask, /debug, /review, /diff, "
+                "/context, /enhance, /new, /fork, /clear. Type / in the composer for autocomplete.",
                 kind="tool",
             )
             return True
@@ -2773,6 +3364,7 @@ class ChatPanel(QWidget):
         full_prompt = self._compose_prompt_with_attachments(raw_text)
         self._attached_contexts.clear()
         self._rebuild_context_bar()
+        self.followup_bar.setVisible(False)
         self._last_submitted_raw = raw_text
         self._last_submitted_full = full_prompt
         self._hybrid_fallback_attempted = False
@@ -2825,7 +3417,9 @@ class ChatPanel(QWidget):
         self._set_status("Starting...")
         self.activity.emit("start", "Task submitted", raw_text[:160])
 
-        model_override = str(self.runtime_model_combo.currentData() or "").strip() if hasattr(self, "runtime_model_combo") else ""
+        model_override = ""
+        if hasattr(self, "runtime_model_combo"):
+            model_override = str(self.runtime_model_combo.currentData() or "").strip()
         temp_override = float(self.temp_spin.value()) if hasattr(self, "temp_spin") else None
         ctx_val = self.ctx_combo.currentData() if hasattr(self, "ctx_combo") else None
         opts_override = {"num_ctx": int(ctx_val)} if isinstance(ctx_val, int) and ctx_val > 0 else None
@@ -2902,6 +3496,7 @@ class ChatPanel(QWidget):
                 body = (message.content or "")[:500]
                 self._add_tool_row("result", body, ok=not body.lower().startswith("error"))
         self._set_status("Ready")
+        self._update_budget_chip()
         return True
 
     def clear_chat(self) -> None:
@@ -2912,8 +3507,14 @@ class ChatPanel(QWidget):
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
-        self.empty_card = self._build_empty_state_card()
-        self.chat_layout.insertWidget(0, self.empty_card)
+            elif item.layout() is not None:
+                sub = item.layout()
+                while sub.count():
+                    child = sub.takeAt(0)
+                    child_widget = child.widget()
+                    if child_widget is not None:
+                        child_widget.deleteLater()
+        self._insert_empty_card()
         self.transcript.clear()
         self._stream_buffer = ""
         self._active_assistant = None
@@ -2922,9 +3523,11 @@ class ChatPanel(QWidget):
         self.task_card.setVisible(False)
         self.result_card.setVisible(False)
         self.approval_card.setVisible(False)
+        self.followup_bar.setVisible(False)
         self._attached_contexts.clear()
         self._rebuild_context_bar()
         self.session = self.runtime.create_session()
+        self._update_budget_chip()
         self._kilo_session_id = ""
         self._kilo_session_cwd = ""
         self._kilo_resume_selected = False
@@ -2960,6 +3563,7 @@ class ChatPanel(QWidget):
         self.task_state.style().polish(self.task_state)
         activity_state = {"Completed": "done", "Stopped": "wait", "Failed": "fail"}.get(state, "info")
         self.activity.emit(activity_state, state, detail)
+        self.followup_bar.setVisible(state == "Completed")
 
     # -- worker slots --------------------------------------------------
     @Slot(str)
@@ -2982,7 +3586,45 @@ class ChatPanel(QWidget):
     @Slot(int, int)
     def _on_usage_reported(self, prompt_tokens: int, eval_tokens: int) -> None:
         if self._active_assistant is not None:
-            self._active_assistant.set_usage(prompt_tokens, eval_tokens)
+            self._active_assistant.set_usage(prompt_tokens, eval_tokens, self._active_model_label())
+        self._update_ctx_meter(prompt_tokens)
+
+    def _active_model_label(self) -> str:
+        """Visible runtime model name for the message footer (web parity)."""
+        combo = getattr(self, "runtime_model_combo", None)
+        if combo is None or not combo.isVisible():
+            return ""
+        text = str(combo.currentText() or "").strip()
+        return "" if text == "default model" else text
+
+    def _update_ctx_meter(self, prompt_tokens: int) -> None:
+        """Composer context meter: prompt tokens of the last request."""
+        chip = getattr(self, "ctx_chip", None)
+        if chip is None:
+            return
+        if prompt_tokens > 0:
+            chip.setText(f"ctx {_format_token_count(prompt_tokens)} tok")
+            chip.setVisible(True)
+
+    def _update_route_chip(self) -> None:
+        """Composer route badge: active backend and its locality."""
+        chip = getattr(self, "route_chip", None)
+        if chip is None:
+            return
+        hybrid = getattr(self, "_action_hybrid_fallback", None)
+        if str(self.agent_combo.currentData() or "").strip() == "kilo":
+            chip.setText("KILO · remote")
+            state = "warn"
+        elif hybrid is not None and hybrid.isChecked():
+            chip.setText("HYBRID · local+remote")
+            state = "busy"
+        else:
+            chip.setText("OLLAMA · local")
+            state = "done"
+        chip.setProperty("state", state)
+        style = chip.style()
+        style.unpolish(chip)
+        style.polish(chip)
 
     @Slot(str)
     def _on_delta(self, delta: str) -> None:
@@ -3002,7 +3644,14 @@ class ChatPanel(QWidget):
             parsed = json.loads(args)
         except Exception:
             parsed = None
-        if name == "edit_file" and isinstance(parsed, dict):
+        if name == "update_plan" and isinstance(parsed, dict) and parsed.get("steps"):
+            self.plan_card.set_steps(parsed["steps"])
+            self._add_tool_row("plan", f"{len(parsed['steps'])} steps updated", ok=True)
+        elif name == "spawn_subagents" and isinstance(parsed, dict):
+            subs = parsed.get("subagents") or []
+            names = ", ".join(str(s.get("name", "?")) for s in subs if isinstance(s, dict))
+            self._add_tool_row("spawn_subagents", f"{len(subs)} parallel subagents: {names}", ok=True)
+        elif name == "edit_file" and isinstance(parsed, dict):
             path = str(parsed.get("path", "file"))
             old = str(parsed.get("old_text", ""))
             new = str(parsed.get("new_text", ""))
@@ -3020,6 +3669,46 @@ class ChatPanel(QWidget):
 
     @Slot(str, str)
     def _on_tool_result(self, name: str, result: str) -> None:
+        try:
+            parsed = json.loads(result)
+        except Exception:
+            parsed = None
+        if name == "spawn_subagents" and isinstance(parsed, dict):
+            for sub in parsed.get("results", []):
+                if not isinstance(sub, dict):
+                    continue
+                sub_name = str(sub.get("name", "?"))
+                if sub.get("ok"):
+                    summary = str(sub.get("summary", "")).replace("\n", " ").strip()
+                    self._add_tool_row(f"subagent {sub_name}", summary[:280], ok=True)
+                else:
+                    self._add_tool_row(f"subagent {sub_name}", str(sub.get("error", "failed"))[:280], ok=False)
+            self.activity.emit("done", "Subagents finished", str(parsed.get("completed", 0)))
+            return
+        if name in ("run_tests", "run_lint") and isinstance(parsed, dict):
+            if name == "run_tests":
+                detail = (
+                    f"passed {parsed.get('passed', 0)}, failed {parsed.get('failed', 0)}"
+                    f", errors {parsed.get('errors', 0)}"
+                )
+                ok = not parsed.get("failed") and not parsed.get("errors")
+            else:
+                detail = f"{parsed.get('issue_count', 0)} issues ({parsed.get('runner', 'lint')})"
+                ok = not parsed.get("issue_count")
+            self._add_tool_row(f"{name} result", detail, ok=ok)
+            self.activity.emit("done", f"Finished: {name}", detail)
+            return
+        if name == "git_commit" and isinstance(parsed, dict) and parsed.get("ok"):
+            detail = f"{parsed.get('commit', '')} on {parsed.get('branch', '')}: {parsed.get('message', '')}"
+            self._add_tool_row("git_commit result", detail[:280], ok=True)
+            self.activity.emit("done", "Committed", detail[:160])
+            return
+        if name == "update_plan" and isinstance(parsed, dict) and parsed.get("ok"):
+            done = parsed.get("done", 0)
+            total = parsed.get("steps", 0)
+            self._add_tool_row("plan result", f"{done}/{total} steps done", ok=True)
+            self.activity.emit("done", "Plan updated", f"{done}/{total}")
+            return
         summary = result[:280].replace("\n", " ").strip()
         is_err = summary.lower().startswith("{\"error\"") or summary.lower().startswith("error")
         self._add_tool_row(f"{name} result", summary, ok=not is_err)

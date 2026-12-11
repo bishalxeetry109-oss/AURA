@@ -10,7 +10,7 @@ from aura.core.env import load_dotenv
 from aura.core.state import AppState
 from aura.ui.main_window import MainWindow
 from aura.ui.qt import QApplication, QIcon
-from aura.ui.theme.tokens import build_qss, resolve_theme
+from aura.ui.theme.tokens import build_qss, load_fonts, resolve_theme
 
 
 def app_icon() -> QIcon:
@@ -72,6 +72,7 @@ def main() -> int:
 
     state = AppState()
     state.initialize()
+    load_fonts()
     app.setStyleSheet(build_qss(resolve_theme(state.config_service.config.theme)))
     icon = app_icon()
     if not icon.isNull():

@@ -96,7 +96,8 @@ def _fill_gpu(snap: HardwareSnapshot) -> None:
         try:
             proc = subprocess.run(
                 [nvidia, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
-                capture_output=True, text=True, timeout=5, check=False,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=5, check=False,
             )
             lines = [raw_line.strip() for raw_line in (proc.stdout or "").splitlines() if raw_line.strip()]
             for line in lines:
@@ -122,7 +123,8 @@ def _fill_gpu(snap: HardwareSnapshot) -> None:
                     "Get-CimInstance Win32_VideoController "
                     "| Select-Object Name,AdapterRAM | ConvertTo-Json -Depth 4",
                 ],
-                capture_output=True, text=True, timeout=8, check=False,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=8, check=False,
             )
             raw = (proc.stdout or "").strip()
             if raw:

@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from pathlib import Path
-
-import pytest
+from typing import Any
 
 from aura.agent.modes import MODES, SPECIALIZED_ROLES, get_role_preset
 from aura.agent.runtime import AgentRuntime
@@ -13,10 +11,11 @@ from aura.ai.model_manager import ModelManager
 from aura.ai.providers.ollama import OllamaProvider
 from aura.ai.providers.ollama_openai import OllamaOpenAICompatProvider
 from aura.core.config import AppConfig
-from aura.integrations.kilo_acp import AgentThoughtDelta, KiloACPClient
+from aura.core.workspace import WorkspaceManager
+from aura.integrations.kilo_acp import ACPCapabilities, AgentThoughtDelta, KiloACPClient
 from aura.integrations.kilo_config import KiloConfigManager, discover_rules
 from aura.integrations.ollama_runtime import OllamaRuntimeManager
-from aura.tools.agent_tools import ToolRegistry
+from aura.tools.agent_tools import AgentTools
 from aura.ui.widgets.chat_markdown import prose_to_html, split_markdown_segments
 
 
@@ -27,7 +26,10 @@ def test_ollama_provider_preserves_tool_metadata_on_format() -> None:
             ChatMessage(
                 role="assistant",
                 content="",
-                tool_calls=[{"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": {"path": "a.py"}}}],
+                tool_calls=[
+                    {"id": "call_1", "type": "function",
+                     "function": {"name": "read_file", "arguments": {"path": "a.py"}}}
+                ],
             ),
             ChatMessage(role="tool", content="print(1)", name="read_file", tool_call_id="call_1"),
         ]
@@ -39,8 +41,10 @@ def test_ollama_provider_preserves_tool_metadata_on_format() -> None:
 
 def test_ollama_openai_compat_stream_reassembles_split_tool_calls(monkeypatch) -> None:
     lines = [
-        'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc_1","function":{"name":"read_","arguments":"{\\"pa"}}]},"finish_reason":null}]}',
-        'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"file","arguments":"th\\":\\"x.py\\"}"}}]},"finish_reason":"tool_calls"}]}',
+        'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc_1",'
+        '"function":{"name":"read_","arguments":"{\\"pa"}}]},"finish_reason":null}]}',
+        'data: {"choices":[{"delta":{"tool_calls":[{"index":0,'
+        '"function":{"name":"file","arguments":"th\\":\\"x.py\\"}"}}]},"finish_reason":"tool_calls"}]}',
         "data: [DONE]",
     ]
 
@@ -103,14 +107,19 @@ def test_model_manager_resolves_role_and_injects_ollama_options(monkeypatch) -> 
 
     captured: dict[str, object] = {}
 
-    class StubProvider:
-        async def chat(self, messages, *, model, temperature=0.2, tools=None, stream=True, options=None, keep_alive=None):
+    class StubProvider(OllamaProvider):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def chat(
+            self, messages, *, model, temperature=0.2, tools=None, stream=True, options=None, keep_alive=None
+        ):
             captured["model"] = model
             captured["options"] = options
             captured["keep_alive"] = keep_alive
             yield StreamChunk(delta="ok", done=True)
 
-    monkeypatch.setattr("aura.ai.model_manager.OllamaProvider", lambda *a, **kw: StubProvider())
+    monkeypatch.setattr("aura.ai.model_manager.OllamaProvider", StubProvider)
 
     async def _run() -> str:
         out = ""
@@ -172,19 +181,36 @@ def test_kilo_config_mcp_crud_and_rule_discovery(tmp_path: Path, monkeypatch) ->
 
 def test_kilo_acp_thought_delta_and_fork_updates_session(monkeypatch) -> None:
     client = KiloACPClient()
-    events = client._map_update("sess_1", {"sessionUpdate": "agent_thought_chunk", "content": {"text": "Checking types"}})
+    events = client._map_update(
+        "sess_1", {"sessionUpdate": "agent_thought_chunk", "content": {"text": "Checking types"}}, False
+    )
     assert len(events) == 1
     assert isinstance(events[0], AgentThoughtDelta)
     assert events[0].text == "Checking types"
 
-    monkeypatch.setattr(client, "request", lambda method, params=None, timeout=30.0: {"sessionId": "sess_fork_2"})
-    res = client.fork_session("sess_1")
+    monkeypatch.setattr(
+        client,
+        "capabilities",
+        ACPCapabilities(
+            protocol_version=1,
+            agent_name="kilo",
+            runtime_version="0",
+            load_session=True,
+            list_sessions=True,
+            close_session=True,
+            fork_session=True,
+            set_mode=True,
+            auth_status=True,
+        ),
+    )
+    monkeypatch.setattr(client, "_request", lambda method, params: {"sessionId": "sess_fork_2"})
+    res = client.fork_session("sess_1", str(Path(".").resolve()))
     assert res["sessionId"] == "sess_fork_2"
     assert client.current_session_id == "sess_fork_2"
 
 
 def test_agent_modes_contract_and_role_helpers(tmp_path: Path, monkeypatch) -> None:
-    assert set(MODES) == {"code", "plan", "ask", "debug"}
+    assert set(MODES) == {"code", "plan", "ask", "debug", "subagent"}
     assert {"architect", "orchestrator", "review", "docs"}.issubset(set(SPECIALIZED_ROLES))
     assert get_role_preset("review").name == "review"
 
@@ -195,7 +221,9 @@ def test_agent_modes_contract_and_role_helpers(tmp_path: Path, monkeypatch) -> N
         yield StreamChunk(delta=f"role={role};len={len(messages)}", done=True)
 
     monkeypatch.setattr(mm, "chat", fake_chat)
-    rt = AgentRuntime(mm, ToolRegistry(tmp_path), cfg)
+    ws = WorkspaceManager()
+    ws.open(tmp_path)
+    rt = AgentRuntime(mm, AgentTools(ws))
     enhanced = asyncio.run(rt.enhance_prompt("fix bug"))
     review = asyncio.run(rt.review_code("app.py", "def f(): pass"))
     docs = asyncio.run(rt.generate_docs("app.py", "def f(): pass"))

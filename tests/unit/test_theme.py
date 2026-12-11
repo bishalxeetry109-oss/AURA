@@ -40,25 +40,33 @@ def test_tokens_for_unknown_theme_is_dark() -> None:
 
 
 def test_design_palette_contract() -> None:
-    """The KALI reference palette must stay stable."""
-    assert DARK["bg"] == "#090B10"
-    assert DARK["sidebar"] == "#0C0F16"
-    assert DARK["panel"] == "#10141D"
-    assert DARK["surface_alt"] == "#151B27"
-    assert DARK["surface_hover"] == "#1B2332"
-    assert DARK["accent"] == "#3478F6"
-    assert DARK["accent_soft"] == "#5798FF"
-    assert DARK["success"] == "#27C978"
-    assert DARK["warning"] == "#F4B544"
-    assert DARK["error"] == "#F06464"
-    assert DARK["text"] == "#F4F6FA"
-    assert DARK["text_muted"] == "#A3ADBD"
+    """The blue-slate web palette (client/src/index.css) must stay stable."""
+    assert DARK["bg"] == "#080a0f"
+    assert DARK["sidebar"] == "#0c0f16"
+    assert DARK["panel"] == "#10141d"
+    assert DARK["surface_alt"] == "#151b27"
+    assert DARK["surface_hover"] == "#1b2332"
+    assert DARK["accent"] == "#3478f6"
+    assert DARK["accent_soft"] == "#5798ff"
+    assert DARK["success"] == "#27c978"
+    assert DARK["warning"] == "#f4b544"
+    assert DARK["error"] == "#f06464"
+    assert DARK["text"] == "#f4f6fa"
+    assert DARK["text_muted"] == "#a3adbd"
     assert DARK["text_faint"] == "#687487"
-    assert DARK["border"] == "#252D3B"
+    assert DARK["border"] == "#252d3b"
     # Light theme mirrors every required key with a different value.
     for key in ("bg", "sidebar", "panel", "text", "border", "accent"):
         assert key in LIGHT
         assert LIGHT[key] != DARK[key]
+
+
+def test_bevel_depth_tokens_match_web_depth_system() -> None:
+    """Bevel elevation tokens mirror the web depth system (index.css)."""
+    assert DARK["bevel_top"] == "rgba(255, 255, 255, 0.08)"
+    assert DARK["bevel_bottom"] == "rgba(0, 0, 0, 0.40)"
+    assert LIGHT["bevel_top"] == "rgba(255, 255, 255, 0.90)"
+    assert LIGHT["bevel_bottom"] == "rgba(15, 23, 42, 0.05)"
 
 
 def test_theme_uses_shared_scales() -> None:
