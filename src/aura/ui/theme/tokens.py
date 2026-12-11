@@ -2403,6 +2403,21 @@ QLabel#sessionsEmptyLabel {{
     font-size: 9pt;
     padding: 6px 2px;
 }}
+QToolButton#sessionsToolButton {{
+    background: transparent;
+    color: {t["text_faint"]};
+    border: none;
+    border-radius: {RADIUS["sm"]}px;
+    padding: 2px 5px;
+    font-size: 10pt;
+}}
+QToolButton#sessionsToolButton:hover {{
+    background: {t["surface_hover"]};
+    color: {t["text"]};
+}}
+QToolButton#sessionsToolButton:disabled {{
+    color: {t["border"]};
+}}
 
 /* ======================================================
    Explorer action bar (VS Code-style header buttons)
