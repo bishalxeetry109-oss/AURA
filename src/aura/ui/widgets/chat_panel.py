@@ -12,7 +12,10 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
+from aura.agent.intelligence import PromptIntelligence
+from aura.agent.pipeline import PipelineResult, PromptContext, default_pipeline
 from aura.agent.runtime import AgentRuntime
+from aura.agent.task_queue import TaskQueueManager
 from aura.ai.providers.ollama import OllamaProvider
 from aura.core.change_tracker import AgentChangeTracker
 from aura.core.context_budget import budget_summary
@@ -44,6 +47,8 @@ from aura.ui.qt import (
     QColor,
     QComboBox,
     QDoubleSpinBox,
+    QDragEnterEvent,
+    QDropEvent,
     QFileDialog,
     QFrame,
     QGraphicsDropShadowEffect,
@@ -284,6 +289,27 @@ class _PromptEnhanceWorker(QThread):
             self.failed.emit(f"{type(exc).__name__}: {exc}")
 
 
+class _PromptPipelineWorker(QThread):
+    """Runs the prompt automation layer off the GUI thread."""
+
+    completed = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, pipeline, ctx: PromptContext, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.pipeline = pipeline
+        self.ctx = ctx
+
+    def run(self) -> None:
+        try:
+            import asyncio
+
+            result = asyncio.run(self.pipeline.run(self.ctx))
+            self.completed.emit(result)
+        except Exception as exc:
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
+
+
 class _KiloControlWorker(QThread):
     """Executes non-prompt ACP control calls (fork/close/set_mode) off the UI thread."""
 
@@ -364,6 +390,7 @@ class _TaskInput(QPlainTextEdit):
     submit_requested = Signal()
     quick_context_requested = Signal(str)
     mention_file_requested = Signal(str)
+    files_dropped = Signal(list)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -375,6 +402,7 @@ class _TaskInput(QPlainTextEdit):
         self._mention_popup = self._make_popup()
         self._mention_popup.itemClicked.connect(self._accept_mention_item)
         self.textChanged.connect(self._update_autocomplete)
+        self.setAcceptDrops(True)
 
     @staticmethod
     def _make_popup() -> QListWidget:
@@ -391,6 +419,34 @@ class _TaskInput(QPlainTextEdit):
         shadow.setColor(QColor(0, 0, 0, 70))
         popup.setGraphicsEffect(shadow)
         return popup
+
+    # -- drag & drop (composer accepts file drops) ------------------------
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802 (Qt API)
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragMoveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802 (Qt API)
+        if not event.mimeData().hasUrls():
+            super().dropEvent(event)
+            return
+        paths = [
+            url.toLocalFile()
+            for url in event.mimeData().urls()
+            if url.isLocalFile() and url.toLocalFile()
+        ]
+        if paths:
+            event.acceptProposedAction()
+            self.files_dropped.emit(paths)
+        else:
+            super().dropEvent(event)
 
     def attach_slash_commands(
         self, commands: list[tuple[str, str]], execute: Callable[[str], None]
@@ -763,6 +819,87 @@ class _PlanCard(QFrame):
         self.setVisible(total > 0)
 
 
+class _TaskQueueCard(QFrame):
+    """Background task queue: parallel top-level agent runs with live status."""
+
+    def __init__(self, queue: TaskQueueManager, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._queue = queue
+        self.setObjectName("kali-card-3d")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(4)
+
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        self.title = QLabel("Background Tasks")
+        self.title.setObjectName("kali-text-strong")
+        head.addWidget(self.title, 1)
+        self.count_label = QLabel("")
+        self.count_label.setObjectName("kali-text-muted")
+        head.addWidget(self.count_label)
+        self.clear_btn = QPushButton("Clear done")
+        self.clear_btn.setObjectName("kali-btn-secondary-3d")
+        self.clear_btn.setProperty("secondary", True)
+        self.clear_btn.setToolTip("Remove completed, failed and cancelled tasks from the list")
+        self.clear_btn.clicked.connect(self._clear_finished)
+        head.addWidget(self.clear_btn)
+        layout.addLayout(head)
+
+        self.rows_layout = QVBoxLayout()
+        self.rows_layout.setContentsMargins(0, 0, 0, 0)
+        self.rows_layout.setSpacing(3)
+        layout.addLayout(self.rows_layout)
+
+        self.refresh()
+
+    def _clear_finished(self) -> None:
+        self._queue.clear_finished()
+
+    def refresh(self) -> None:
+        tasks = self._queue.snapshot()
+        counts = self._queue.counts()
+        running, queued = counts.get("running", 0), counts.get("queued", 0)
+        self.count_label.setText(
+            f"{running} running · {queued} queued" if (running or queued) else ""
+        )
+        while self.rows_layout.count():
+            item = self.rows_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        for snap in tasks[-8:]:
+            status = str(snap.get("status", "queued"))
+            glyph = {
+                "queued": "○",
+                "running": "●",
+                "completed": "✓",
+                "failed": "✕",
+                "cancelled": "◌",
+            }.get(status, "○")
+            title = str(snap.get("title") or "Untitled task")[:70]
+            detail = str(snap.get("detail") or status)[:80]
+            row = QWidget()
+            row_lay = QHBoxLayout(row)
+            row_lay.setContentsMargins(0, 0, 0, 0)
+            row_lay.setSpacing(6)
+            label = QLabel(f"{glyph}  {title}  —  {detail}")
+            label.setObjectName("planStepRow")
+            label.setProperty("state", status if status != "running" else "in_progress")
+            label.setWordWrap(True)
+            row_lay.addWidget(label, 1)
+            if status in {"queued", "running"}:
+                stop = QPushButton("Cancel")
+                stop.setObjectName("kali-btn-secondary-3d")
+                stop.setProperty("secondary", True)
+                stop.setToolTip("Cancel this background task")
+                task_id = str(snap.get("id", ""))
+                stop.clicked.connect(lambda _=False, tid=task_id: self._queue.cancel(tid))
+                row_lay.addWidget(stop)
+            self.rows_layout.addWidget(row)
+        self.setVisible(len(tasks) > 0)
+
+
 class _MessageBubble(QFrame):
     """Full-width message row with avatar, author, copy action, and markdown segments."""
 
@@ -1036,6 +1173,7 @@ class ChatPanel(QWidget):
         super().__init__(parent)
         self.runtime = runtime
         self.session = self.runtime.create_session()
+        self.task_queue = TaskQueueManager(self.runtime, self)
         self._thread: QThread | None = None
         self._worker: AgentWorker | None = None
         self._enhance_worker: _PromptEnhanceWorker | None = None
@@ -1043,6 +1181,7 @@ class ChatPanel(QWidget):
         self._tokens = DEFAULT_TOKENS
         self._task_started: float | None = None
         self._pending_approval: str | None = None
+        self._intelligence = PromptIntelligence()
         self._pending_kilo_permission: PermissionRequest | None = None
         self._cancel_requested = False
         self._kilo = KiloCLI()
@@ -1076,6 +1215,19 @@ class ChatPanel(QWidget):
         self._last_submitted_raw = ""
         self._last_submitted_full = ""
         self._hybrid_fallback_attempted = False
+        self._pipeline = default_pipeline(
+            context_fn=self._pipeline_context_fn,
+            enhance_fn=self._pipeline_enhance_fn,
+        )
+        try:
+            _cfg = getattr(getattr(self.runtime, "model_manager", None), "config", None)
+            _ai = getattr(_cfg, "ai", None)
+            if _ai is not None and not _ai.prompt_intelligence:
+                self._pipeline.set_enabled("subagent_plan", False)
+        except Exception:
+            pass
+        self._pipeline_worker: _PromptPipelineWorker | None = None
+        self._pipeline_pending: tuple[str, str] | None = None
         self._build_ui()
         self._timer = QTimer(self)
         self._timer.setInterval(1000)
@@ -1104,12 +1256,44 @@ class ChatPanel(QWidget):
         layout.setSpacing(0)
         outer.addWidget(body, 1)
 
-        # ── Top bar: Agent selector pill + Mode + Status ──────────────
+        # ── Slim status strip: one-line routing summary ────────────────
+        # Kilo-style: the top of the chat is a muted single line
+        # (route · model · Kilo CLI state · transient status). All
+        # selectors live in the row under the composer.
         top_bar = QFrame()
-        top_bar.setObjectName("kali-panel-3d")
-        top_bar.setFixedHeight(44)
-        tbl = QHBoxLayout(top_bar)
-        tbl.setContentsMargins(14, 0, 14, 0)
+        top_bar.setObjectName("kali-status-strip")
+        top_bar.setFixedHeight(28)
+        strip_lay = QHBoxLayout(top_bar)
+        strip_lay.setContentsMargins(14, 0, 14, 0)
+        strip_lay.setSpacing(10)
+
+        self.strip_label = QLabel("")
+        self.strip_label.setObjectName("kali-strip-label")
+        strip_lay.addWidget(self.strip_label, 1)
+        strip_lay.addStretch(1)
+
+        self.strip_help_btn = QToolButton()
+        self.strip_help_btn.setObjectName("kali-strip-btn")
+        self.strip_help_btn.setText("/help")
+        self.strip_help_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.strip_help_btn.setToolTip("Show slash command reference")
+        self.strip_help_btn.clicked.connect(lambda: self._handle_slash_command("/help"))
+        strip_lay.addWidget(self.strip_help_btn)
+
+        self.strip_context_btn = QToolButton()
+        self.strip_context_btn.setObjectName("kali-strip-btn")
+        self.strip_context_btn.setText("Context (0)")
+        self.strip_context_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.strip_context_btn.setToolTip("Attach context (active file, selection, Git diff, workspace)")
+        self.strip_context_btn.clicked.connect(lambda: self.context_btn.showMenu())
+        strip_lay.addWidget(self.strip_context_btn)
+
+        # ── Selector row: lives under the composer (Kilo-style pills in a
+        # later pass). Built now, added to the layout after the composer.
+        selector_row = QFrame()
+        selector_row.setObjectName("kali-selector-row")
+        tbl = QHBoxLayout(selector_row)
+        tbl.setContentsMargins(14, 4, 14, 4)
         tbl.setSpacing(8)
 
         # Agent + model selector as a single popup menu button
@@ -1147,6 +1331,15 @@ class ChatPanel(QWidget):
             "if the active engine cannot respond."
         )
         self._action_hybrid_fallback.toggled.connect(lambda *_: self._update_route_chip())
+
+        # Prompt automation layer (runs between the user prompt and the engines)
+        self._action_prompt_pipeline = self._agent_menu.addAction("Prompt Automation Layer")
+        self._action_prompt_pipeline.setCheckable(True)
+        self._action_prompt_pipeline.setChecked(True)
+        self._action_prompt_pipeline.setToolTip(
+            "Run automation stages before each prompt reaches Kilo/Ollama: "
+            "intent routing, project context injection, prompt enhancement, plan scaffold."
+        )
 
         # Auto-approve toggle
         self._action_auto_approve = self._agent_menu.addAction("Auto-approve permissions")
@@ -1192,6 +1385,7 @@ class ChatPanel(QWidget):
         self.kilo_model.setVisible(False)
         self.kilo_model.setMinimumWidth(110)
         self.kilo_model.setMaximumWidth(175)
+        self.kilo_model.currentIndexChanged.connect(lambda _i: self._update_placeholder())
         tbl.addWidget(self.kilo_model)
 
         # Dynamic Kilo ACP mode selector (populated once ACP session_ready fires)
@@ -1283,16 +1477,19 @@ class ChatPanel(QWidget):
         self.test_kilo_ollama_btn.setVisible(False)
         tbl.addWidget(self.test_kilo_ollama_btn)
 
-        # Status chip
+        # Status chip (kept as the canonical status text store; the strip
+        # label mirrors it, so the chip itself stays hidden).
         self.status_label = QLabel("Ready")
         self.status_label.setObjectName("kali-chip-3d")
         self.status_label.setProperty("state", "idle")
         self.status_label.setToolTip(self._active_model_tooltip())
+        self.status_label.setVisible(False)
         tbl.addWidget(self.status_label)
 
         layout.addWidget(top_bar)
 
-        # Collapsible runtime parameter tuning bar
+        # Collapsible runtime parameter tuning bar (toggled from the
+        # selector row under the composer; added to the layout there).
         self._params_bar = QFrame()
         self._params_bar.setObjectName("kali-panel-3d")
         self._params_bar.setVisible(False)
@@ -1330,7 +1527,6 @@ class ChatPanel(QWidget):
         self.tools_enabled_chk.setToolTip("Enable workspace & Git tool calling for KALI Runtime")
         p_lay.addWidget(self.tools_enabled_chk)
         p_lay.addStretch(1)
-        layout.addWidget(self._params_bar)
 
         # Hidden combo widgets kept for API/test compatibility & popup menu sync
         self.kilo_session_combo = QComboBox()
@@ -1354,6 +1550,8 @@ class ChatPanel(QWidget):
         self.agent_combo.currentIndexChanged.connect(self._on_agent_changed)
 
         self.refresh_runtime_state()
+        self.kilo_model.currentTextChanged.connect(lambda *_: self._update_strip())
+        self.runtime_model_combo.currentTextChanged.connect(lambda *_: self._update_strip())
         self._on_agent_changed(self.agent_combo.currentIndex())
 
         # ── Task card + Live Plan card ────────────────────────────────
@@ -1365,6 +1563,11 @@ class ChatPanel(QWidget):
         self.plan_card.setVisible(False)
         self.plan_card.execute_requested.connect(self._execute_active_plan)
         layout.addWidget(self.plan_card)
+
+        self.task_queue_card = _TaskQueueCard(self.task_queue)
+        self.task_queue.queue_changed.connect(self.task_queue_card.refresh)
+        self.task_queue.task_updated.connect(lambda _tid: self.task_queue_card.refresh())
+        layout.addWidget(self.task_queue_card)
 
         # ── Message feed ──────────────────────────────────────────────
         self.chat_scroll = QScrollArea()
@@ -1444,7 +1647,7 @@ class ChatPanel(QWidget):
 
         self.input = _TaskInput()
         self.input.setObjectName("kali-input-3d")
-        self.input.setPlaceholderText("Message KALI…  (Enter to send, Shift+Enter for newline)")
+        self._update_placeholder()
         self.input.setMaximumHeight(120)
         self.input.setMinimumHeight(56)
         self.input.submit_requested.connect(self.send_message)
@@ -1452,6 +1655,7 @@ class ChatPanel(QWidget):
         self.input.set_file_provider(self._mention_file_candidates)
         self.input.quick_context_requested.connect(self.context_requested.emit)
         self.input.mention_file_requested.connect(self._attach_mentioned_file)
+        self.input.files_dropped.connect(self._attach_dropped_files)
         composer_layout.addWidget(self.input)
 
         bottom_row = QHBoxLayout()
@@ -1497,9 +1701,19 @@ class ChatPanel(QWidget):
         self.clear_btn.clicked.connect(self.clear_chat)
         bottom_row.addWidget(self.clear_btn)
 
+        self.background_btn = QPushButton("Background")
+        self.background_btn.setProperty("secondary", True)
+        self.background_btn.setObjectName("kali-btn-secondary-3d")
+        self.background_btn.setCheckable(True)
+        self.background_btn.setToolTip(
+            "Queue the next message as a parallel background agent task "
+            "instead of the main conversation"
+        )
+        bottom_row.addWidget(self.background_btn)
+
         self.cancel_btn = QPushButton("Stop")
         self.cancel_btn.setProperty("secondary", True)
-        self.cancel_btn.setObjectName("kali-btn-secondary-3d")
+        self.cancel_btn.setObjectName("kali-btn-stop")
         self.cancel_btn.clicked.connect(self.cancel)
         self.cancel_btn.setEnabled(False)
         bottom_row.addWidget(self.cancel_btn)
@@ -1513,6 +1727,10 @@ class ChatPanel(QWidget):
         composer_layout.addLayout(bottom_row)
         wrapper_layout.addWidget(composer)
         layout.addWidget(composer_wrapper)
+
+        # Selector row + params bar sit directly under the composer.
+        layout.addWidget(self._params_bar)
+        layout.addWidget(selector_row)
 
         self.result_card = self._build_result_card()
         self.result_card.setVisible(False)
@@ -1735,6 +1953,9 @@ class ChatPanel(QWidget):
             self.context_btn.setToolTip(
                 "Attach active file, selection, Git diff, or workspace context"
             )
+        strip_ctx = getattr(self, "strip_context_btn", None)
+        if strip_ctx is not None:
+            strip_ctx.setText(f"Context ({count})" if count else "Context")
         self._context_bar.setVisible(bool(self._attached_contexts))
         self._update_budget_chip()
 
@@ -1930,6 +2151,7 @@ class ChatPanel(QWidget):
     # -- task lifecycle ------------------------------------------------
     def _on_mode_changed(self, label: str) -> None:
         self.runtime.set_mode(self.session.id, label.lower())
+        self._update_placeholder()
         if hasattr(self, "role_combo") and self.role_combo.currentData():
             self.role_combo.blockSignals(True)
             self.role_combo.setCurrentIndex(0)
@@ -1955,6 +2177,7 @@ class ChatPanel(QWidget):
             ai.model_path = model_id
             self.model_selected.emit(model_id)
         self.status_label.setToolTip(self._active_model_tooltip())
+        self._update_placeholder()
 
     def set_runtime_models(self, models: list[str]) -> None:
         """Populate the quick runtime model switcher without dropping active config."""
@@ -2080,6 +2303,7 @@ class ChatPanel(QWidget):
         self.mode_combo.setEnabled(not kilo)
         self.mode_combo.setVisible(not kilo)
         self._update_route_chip()
+        self._update_placeholder()
         if kilo:
             self._refresh_kilo_session_choices()
             self._start_kilo_discovery()
@@ -3353,7 +3577,12 @@ class ChatPanel(QWidget):
 
     def send_message(self) -> None:
         raw_text = self.input.toPlainText().strip()
-        if not raw_text or self._thread is not None or self._kilo_worker is not None:
+        if (
+            not raw_text
+            or self._thread is not None
+            or self._kilo_worker is not None
+            or self._pipeline_worker is not None
+        ):
             return
         if raw_text.startswith("/"):
             if self._handle_slash_command(raw_text):
@@ -3361,18 +3590,143 @@ class ChatPanel(QWidget):
             raw_text = self.input.toPlainText().strip()
             if not raw_text:
                 return
-        full_prompt = self._compose_prompt_with_attachments(raw_text)
-        self._attached_contexts.clear()
-        self._rebuild_context_bar()
         self.followup_bar.setVisible(False)
         self._last_submitted_raw = raw_text
-        self._last_submitted_full = full_prompt
         self._hybrid_fallback_attempted = False
+        pipeline_on = getattr(self, "_action_prompt_pipeline", None) is not None and (
+            self._action_prompt_pipeline.isChecked()
+        )
+        attachments = list(self._attached_contexts)
+        full_prompt = raw_text if pipeline_on else self._compose_prompt_with_attachments(raw_text)
+        self._last_submitted_full = full_prompt
+        self._attached_contexts.clear()
+        self._rebuild_context_bar()
+
+        if pipeline_on:
+            self._run_prompt_pipeline(raw_text, full_prompt, attachments)
+            return
+        self._route_prompt(raw_text, full_prompt)
+
+    def _route_prompt(self, raw_text: str, full_prompt: str) -> None:
+        if self.background_btn.isChecked() and self.agent_combo.currentData() != "kilo":
+            self.input.clear()
+            self.background_btn.setChecked(False)
+            title = raw_text.splitlines()[0][:80]
+            self.task_queue.enqueue(full_prompt, title=title)
+            self._add_bubble("You", raw_text)
+            self._add_bubble(
+                "System",
+                f"Queued as a background task: {title}",
+                kind="tool",
+            )
+            return
 
         if self.agent_combo.currentData() == "kilo":
             self._send_kilo(raw_text, full_prompt=full_prompt)
             return
+        full_prompt = self._apply_intelligence(raw_text, full_prompt)
         self._start_runtime_task(raw_text, full_prompt)
+
+    # -- prompt automation layer -----------------------------------------
+    def _pipeline_context_fn(self, root: str, query: str) -> str:
+        storage = self.runtime.storage
+        if storage is None or not root:
+            return ""
+        from aura.core.project_index import ProjectMemoryService
+
+        return ProjectMemoryService(storage).context_for(root, query)
+
+    def _pipeline_enhance_fn(self, prompt: str, workspace_summary: str):
+        return self.runtime.enhance_prompt(prompt, workspace_summary)
+
+    def _run_prompt_pipeline(
+        self, raw_text: str, full_prompt: str, attachments: list[tuple[str, str]]
+    ) -> None:
+        root = self.runtime.workspace.root
+        if self.agent_combo.currentData() == "kilo":
+            current_mode = str(self.kilo_mode_combo.currentData() or "") or "code"
+        else:
+            current_mode = self.mode_combo.currentText().lower() or "code"
+        ctx = PromptContext(
+            raw_prompt=raw_text,
+            attachments=attachments,
+            workspace_root=str(root) if root else "",
+            current_mode=current_mode,
+            model=self._kilo_model_id() if self.agent_combo.currentData() == "kilo" else "",
+            backend="kilo" if self.agent_combo.currentData() == "kilo" else "runtime",
+        )
+        self._pipeline_pending = (raw_text, full_prompt, attachments)
+        self.input.clear()
+        self._set_status("Prompt automation running...")
+        worker = _PromptPipelineWorker(self._pipeline, ctx, self)
+        worker.completed.connect(self._on_pipeline_done)
+        worker.failed.connect(self._on_pipeline_failed)
+        worker.finished.connect(self._cleanup_pipeline_worker)
+        worker.finished.connect(worker.deleteLater)
+        self._pipeline_worker = worker
+        worker.start()
+
+    @Slot(object)
+    def _on_pipeline_done(self, result: PipelineResult) -> None:
+        self._pipeline_pending = None
+        self._last_submitted_full = result.final_prompt
+        line = result.summary_line()
+        if line != "Pipeline: no changes":
+            self._append_html(
+                f"<i style='color:{self._tokens['text_muted']}'>{_esc(line)}</i><br>"
+            )
+        if result.suggested_mode:
+            self._apply_suggested_mode(result.suggested_mode)
+        self._route_prompt(result.context.raw_prompt, result.final_prompt)
+
+    @Slot(str)
+    def _on_pipeline_failed(self, error: str) -> None:
+        pending = self._pipeline_pending
+        self._pipeline_pending = None
+        self._set_status("Prompt automation skipped")
+        if pending:
+            self._route_prompt(pending[0], pending[1])
+
+    def _cleanup_pipeline_worker(self) -> None:
+        self._pipeline_worker = None
+
+    def _apply_suggested_mode(self, mode: str) -> None:
+        if self.agent_combo.currentData() == "kilo":
+            idx = self.kilo_mode_combo.findData(mode)
+            if idx >= 0 and idx != self.kilo_mode_combo.currentIndex():
+                self.kilo_mode_combo.setCurrentIndex(idx)
+            return
+        label = mode.capitalize()
+        if self.mode_combo.currentText() != label:
+            self.mode_combo.setCurrentText(label)
+
+    def _apply_intelligence(self, raw_text: str, full_prompt: str) -> str:
+        """IDE intelligence layer: classify the prompt and pre-plan subagent work.
+
+        Local heuristics only; never switches backends and never writes config.
+        """
+        if "[IDE intelligence]" in full_prompt:
+            # The prompt pipeline already ran the subagent planner stage.
+            return full_prompt
+        try:
+            cfg = getattr(getattr(self.runtime, "model_manager", None), "config", None)
+            ai = getattr(cfg, "ai", None)
+            if ai is not None and not ai.prompt_intelligence:
+                return full_prompt
+            kilo_available = bool(getattr(self, "_kilo_runtime_version", ""))
+            plan = self._intelligence.plan(raw_text, backend="runtime", kilo_available=kilo_available)
+        except Exception:
+            return full_prompt
+        for note in plan.notes:
+            self.activity.emit("plan", "Intelligence", note)
+        if plan.route == "kilo":
+            self.activity.emit("plan", "Intelligence", "High complexity: Kilo CLI recommended for this task")
+        if plan.directives:
+            self._set_status(f"Intelligence: {plan.intent} · {len(plan.subagent_specs)} subagents planned")
+            return f"{full_prompt}\n\n{plan.directives}"
+        if plan.intent != "question":
+            self._set_status(f"Intelligence: {plan.intent}")
+        return full_prompt
 
     def _start_runtime_task(self, raw_text: str, full_prompt: str) -> None:
         # Soft warning for local models not validated for tool calling.
@@ -3542,9 +3896,36 @@ class ChatPanel(QWidget):
         shown = text
         if text.lower() == "ready" and tip:
             shown = f"Ready · {tip}"
+        self._status_text = text
         self.status_label.setText(shown)
         self.status_label.setToolTip(tip)
         self.status_changed.emit(text)
+        self._update_strip()
+
+    def _update_strip(self) -> None:
+        """Compose the slim status strip: route · model · Kilo state · status."""
+        label = getattr(self, "strip_label", None)
+        if label is None:
+            return
+        agent = str(self.agent_combo.currentData() or "").strip()
+        hybrid = self._action_hybrid_fallback.isChecked()
+        if agent == "kilo":
+            parts = ["Kilo CLI"]
+            model = self.kilo_model.currentText().strip()
+        else:
+            parts = ["Hybrid Auto" if hybrid else "Ollama Local"]
+            model = str(self.runtime_model_combo.currentData() or "").strip()
+        if model:
+            parts.append(model)
+        if agent != "kilo" and hybrid:
+            status = self._kilo_discovery_status
+            if status is not None:
+                parts.append("Kilo CLI ready" if status.available else "Kilo CLI missing")
+        text = str(getattr(self, "_status_text", "") or "")
+        low = text.lower()
+        if text and low != "ready" and not low.startswith("kilo ") and not low.startswith("checking kilo"):
+            parts.append(text)
+        label.setText("  ·  ".join(parts))
 
     def _update_elapsed(self) -> None:
         if self._task_started is None:
@@ -3625,6 +4006,29 @@ class ChatPanel(QWidget):
         style = chip.style()
         style.unpolish(chip)
         style.polish(chip)
+
+    def _update_placeholder(self) -> None:
+        """Dynamic composer placeholder: model, agent and mode (Kilo parity)."""
+        if not hasattr(self, "input"):
+            return
+        is_kilo = str(self.agent_combo.currentData() or "").strip() == "kilo"
+        model_combo = self.kilo_model if is_kilo else getattr(self, "runtime_model_combo", None)
+        model = ""
+        if model_combo is not None and model_combo.isVisible():
+            model = str(model_combo.currentText() or "").strip()
+        if not model or model == "default model":
+            model = "KALI"
+        agent = "Kilo CLI" if is_kilo else "KALI Runtime"
+        mode = self.mode_combo.currentText() if self.mode_combo.isVisible() else "Code"
+        self.input.setPlaceholderText(
+            f"Ask {model} ({agent} · {mode}) — '/' commands, '@' files, drop files, Enter to send"
+        )
+
+    def _attach_dropped_files(self, paths: list) -> None:
+        """Attach files dropped onto the composer (D4 drag-and-drop)."""
+        for path in paths:
+            self._attach_mentioned_file(str(path))
+        self._update_strip()
 
     @Slot(str)
     def _on_delta(self, delta: str) -> None:

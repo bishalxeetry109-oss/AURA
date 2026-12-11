@@ -2281,6 +2281,30 @@ QPushButton#kali-btn-primary-3d, QToolButton#kali-btn-primary-3d {{
     padding: 7px 18px;
 }}
 
+/* Stop: red square, visually distinct while a run is active */
+QPushButton#kali-btn-stop {{
+    background: {error_tint};
+    color: {t["error"]};
+    border: 1px solid {error_50};
+    border-radius: {RADIUS["sm"]}px;
+    font-weight: 600;
+    font-size: 9pt;
+    padding: 7px 14px;
+    min-height: 20px;
+}}
+QPushButton#kali-btn-stop:hover:!disabled {{
+    background: {error_12};
+    border-color: {t["error"]};
+}}
+QPushButton#kali-btn-stop:pressed:!disabled {{
+    background: {error_35};
+}}
+QPushButton#kali-btn-stop:disabled {{
+    background: transparent;
+    color: {t["text_faint"]};
+    border-color: {t["border"]};
+}}
+
 /* ======================================================
    Sessions sidebar (agent page)
    ====================================================== */
@@ -2467,6 +2491,34 @@ QToolButton#explorerTabButton:checked {{
     background: {accent_subtle};
     color: {t["accent_soft"]};
     border-color: {accent_25};
+}}
+
+/* ======================================================
+   Chat slim status strip + selector row
+   ====================================================== */
+QFrame#kali-status-strip {{
+    background: {t["sidebar"]};
+    border-bottom: 1px solid {t["border"]};
+}}
+QLabel#kali-strip-label {{
+    background: transparent;
+    color: {t["text_faint"]};
+    font-size: 8.5pt;
+}}
+QToolButton#kali-strip-btn {{
+    background: transparent;
+    color: {t["text_faint"]};
+    border: none;
+    border-radius: {RADIUS["sm"]}px;
+    padding: 2px 6px;
+    font-size: 8.5pt;
+}}
+QToolButton#kali-strip-btn:hover {{
+    background: {t["surface_alt"]};
+    color: {t["text"]};
+}}
+QFrame#kali-selector-row {{
+    background: transparent;
 }}
 
 /* ======================================================
