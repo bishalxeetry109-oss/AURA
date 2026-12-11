@@ -10,6 +10,7 @@ from typing import Any
 from aura.ai.model_capabilities import ModelCapabilityStore
 from aura.branding import APP_DISPLAY_NAME, APP_TAGLINE
 from aura.core.config import AppConfig
+from aura.core.context_budget import MAX_INDEX_FILES, WorkspaceIndex, format_bytes, workspace_index_stats
 from aura.core.permissions import MODE_LABELS, normalize_mode
 from aura.core.state import AppState
 from aura.ui.dialogs.history_dialog import HistoryDialog
@@ -18,11 +19,15 @@ from aura.ui.qt import (
     QAction,
     QActionGroup,
     QApplication,
+    QDialog,
     QDockWidget,
     QFileDialog,
+    QHBoxLayout,
+    QInputDialog,
     QKeySequence,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QObject,
     QRunnable,
@@ -33,6 +38,8 @@ from aura.ui.qt import (
     QTimer,
     QToolBar,
     QToolButton,
+    QVBoxLayout,
+    QWidget,
     Signal,
 )
 from aura.ui.theme.tokens import LAYOUT, PANEL, build_qss, resolve_theme, tokens_for
@@ -40,16 +47,18 @@ from aura.ui.widgets.activity_panel import ActivityPanel
 from aura.ui.widgets.automation_panel import AutomationPanel
 from aura.ui.widgets.changes_panel import ChangesPanel
 from aura.ui.widgets.chat_panel import ChatPanel
+from aura.ui.widgets.checks_panel import ChecksPanel
 from aura.ui.widgets.command_palette import CommandPalette, QuickOpenDialog
 from aura.ui.widgets.context_sidebar import ContextSidebar
 from aura.ui.widgets.editor_tabs import EditorTabs
+from aura.ui.widgets.explorer_panel import TAB_FILES, TAB_GIT, TAB_SEARCH, ExplorerPanel
 from aura.ui.widgets.git_panel import GitPanel
-from aura.ui.widgets.header_bar import HeaderBar
 from aura.ui.widgets.local_models_panel import LocalModelsPanel
 from aura.ui.widgets.output_panel import OutputPanel
 from aura.ui.widgets.preview_panel import PreviewPanel
 from aura.ui.widgets.project_explorer import ProjectExplorer
 from aura.ui.widgets.search_panel import SearchPanel
+from aura.ui.widgets.session_history import SessionHistoryPage
 from aura.ui.widgets.settings_workspace import SettingsWorkspace
 from aura.ui.widgets.spatial_map import SpatialArchitectureWidget
 from aura.ui.widgets.terminal_panel import TerminalPanel
@@ -142,6 +151,7 @@ class MainWindow(QMainWindow):
         self._automation_worker: _AutomationWorker | None = None
         self._settings_dock_visibility: dict[QDockWidget, bool] | None = None
         self._settings_return_workspace = "agent"
+        self._workspace_index_cache: dict[str, WorkspaceIndex] = {}
         self.resize(state.config_service.config.window.width, state.config_service.config.window.height)
         if state.config_service.config.window.maximized:
             self.showMaximized()
@@ -183,12 +193,13 @@ class MainWindow(QMainWindow):
 
     def _apply_shell_sizes(self) -> None:
         """Apply token widths to the visible shell docks."""
+        # Only the raised dock: resizing both tabified docks would make Qt
+        # split the tab group into separate columns.
         self.resizeDocks(
-            [self.context_dock, self.chat_dock],
-            [PANEL["sidebar"], PANEL["agent"]],
+            [self.explorer_dock],
+            [PANEL["sidebar"]],
             Qt.Orientation.Horizontal,
         )
-        self.resizeDocks([self.timeline_dock], [PANEL["timeline"]], Qt.Orientation.Horizontal)
 
     def _build_widgets(self) -> None:
         self.editor_tabs = EditorTabs(self)
@@ -204,6 +215,7 @@ class MainWindow(QMainWindow):
         self.explorer = ProjectExplorer(self)
         self.terminal = TerminalPanel(self.state.process_supervisor, self)
         self.output_panel = OutputPanel(self)
+        self.checks_panel = ChecksPanel(self)
         self.git_panel = GitPanel(self)
         self.search_panel = SearchPanel(self)
         self.chat_panel = ChatPanel(self.state.agent_runtime, self)
@@ -224,38 +236,71 @@ class MainWindow(QMainWindow):
             root,
             self,
         )
+        self.explorer_panel = ExplorerPanel(self.explorer, self.search_panel, self.git_panel, self)
+        self._build_workspace_pages()
         self._build_status_bar()
 
-    # -- header / navigation -------------------------------------------
-    def _build_header(self) -> None:
-        self.header = HeaderBar(self)
-        toolbar = QToolBar("Header", self)
-        toolbar.setObjectName("appHeaderBar")
-        toolbar.setMovable(False)
-        toolbar.setFloatable(False)
-        toolbar.addWidget(self.header)
-        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, toolbar)
-        self.header_toolbar = toolbar
+    def _build_workspace_pages(self) -> None:
+        """Central pages: full-screen agent chat, editor, settings + models.
 
-        self.header.search_requested.connect(self.show_command_palette)
-        self.header.palette_requested.connect(self.show_command_palette)
-        self.header.settings_requested.connect(self.open_settings)
-        self.header.theme_requested.connect(self._cycle_theme)
-        self.header.model_requested.connect(self.open_model_dialog)
-        self.header.provider_health_requested.connect(self._check_provider_health)
-        self.header.open_folder_requested.connect(self.open_folder_dialog)
-        self.header.project_selected.connect(self.open_workspace)
-        self.header.sidebar_toggled.connect(self._toggle_context)
-        self.header.permission_mode_changed.connect(self._set_permission_mode)
-        cfg = self.state.config_service.config
-        self.header.set_project(
-            Path(cfg.last_workspace).name if cfg.last_workspace else "No project",
-            cfg.recent_workspaces,
-        )
-        self.header.set_model(self._model_status_text())
-        self.header.set_permission_mode(cfg.approval.mode)
+        Qoder-style shell: the agent chat is a full-screen page in the
+        workspace stack rather than a dock, and local model management lives
+        inside the settings page instead of its own dock.
+
+        The agent page hosts the chat panel, which now owns the sessions
+        rail inside itself (Devin-style: sessions live in the chat section).
+        """
+        self.sessions_sidebar = self.chat_panel.sessions_sidebar
+        self.sessions_sidebar.session_selected.connect(self._on_session_selected)
+        self.sessions_sidebar.new_session_requested.connect(self._on_new_session)
+        agent_page = QWidget(self)
+        agent_layout = QHBoxLayout(agent_page)
+        agent_layout.setContentsMargins(0, 0, 0, 0)
+        agent_layout.setSpacing(0)
+        agent_layout.addWidget(self.chat_panel, 1)
+        self.agent_page = agent_page
+        self.workspace_stack.addWidget(agent_page)
+
+        # Web-parity views: a dedicated Ollama & Kilo models page and a
+        # full-page session history with search, filters and JSON import.
+        self.models_page = QWidget(self)
+        models_layout = QVBoxLayout(self.models_page)
+        models_layout.setContentsMargins(0, 0, 0, 0)
+        models_layout.setSpacing(0)
+        self.local_models_panel.setObjectName("modelsPagePanel")
+        models_layout.addWidget(self.local_models_panel)
+        self.workspace_stack.addWidget(self.models_page)
+
+        self.history_page = SessionHistoryPage(self)
+        self.history_page.open_session.connect(self._on_history_session_open)
+        self.history_page.new_session_requested.connect(self._on_new_session)
+        self.workspace_stack.addWidget(self.history_page)
+
+        self.settings_page = QWidget(self)
+        page_layout = QVBoxLayout(self.settings_page)
+        page_layout.setContentsMargins(0, 0, 0, 0)
+        page_layout.setSpacing(0)
+        page_layout.addWidget(self.settings_workspace)
+        self.workspace_stack.addWidget(self.settings_page)
+
+    # -- navigation ------------------------------------------------------
+    def _build_header(self) -> None:
+        """Qoder-style shell: no header bar.
+
+        View switching lives in the left activity rail, model/permission
+        controls live inside the agent chat panel, project and health state
+        live in the status bar, and everything else is reachable from the
+        menu bar and command palette.
+        """
+        self.chat_panel.permission_mode_changed.connect(self._set_permission_mode)
 
     def _build_rail(self) -> None:
+        """Web AppRail parity: logo, primary views, palette, utility buttons.
+
+        Top: Agent, Editor, Models, History and the command palette.
+        Middle: Files and Git dock toggles. Bottom: theme cycle, privacy
+        toggle and settings.
+        """
         rail = QToolBar("Navigation", self)
         rail.setObjectName("navRail")
         rail.setMovable(False)
@@ -269,46 +314,68 @@ class MainWindow(QMainWindow):
         self.nav_rail = rail
         self._rail_buttons: dict[str, QToolButton] = {}
 
+        def spacer() -> None:
+            pad = QWidget()
+            pad.setObjectName("railSpacer")
+            pad.setFixedWidth(PANEL["rail"] - 10)
+            rail.addWidget(pad)
+
         def add_button(label: str, glyph: str, tip: str, key: str) -> None:
             btn = QToolButton()
             btn.setObjectName("railButton")
-            btn.setText(f"{glyph}\n{label}")
+            # D7: icon-only rail — glyph only, label lives in the tooltip.
+            btn.setText(glyph)
             btn.setToolTip(tip)
             btn.setAccessibleName(tip)
             btn.setAccessibleDescription(label)
             size = PANEL["rail_button"]
-            btn.setFixedSize(size, size + 2)
+            btn.setFixedSize(size, size)
             btn.setCheckable(True)
             btn.clicked.connect(lambda _checked=False, k=key: self._select_workspace(k))
             rail.addWidget(btn)
             self._rail_buttons[key] = btn
 
+        def add_action_button(label: str, glyph: str, tip: str, callback) -> QToolButton:
+            btn = QToolButton()
+            btn.setObjectName("railButton")
+            btn.setText(glyph)
+            btn.setToolTip(tip)
+            btn.setAccessibleName(tip)
+            size = PANEL["rail_button"]
+            btn.setFixedSize(size, size)
+            btn.clicked.connect(callback)
+            rail.addWidget(btn)
+            return btn
+
+        logo = QToolButton()
+        logo.setObjectName("railLogo")
+        logo.setText("K")
+        logo.setToolTip(f"{APP_DISPLAY_NAME} — Agent workspace")
+        logo.setFixedSize(34, 34)
+        logo.clicked.connect(lambda: self._select_workspace("agent"))
+        rail.addWidget(logo)
+
+        spacer()
         add_button("Agent", "◈", "Agent workspace (Ctrl+Shift+A)", "agent")
         add_button("Editor", "</>", "Editor (Ctrl+E)", "editor")
-        add_button("Repo", "▣", "Repository (Ctrl+Shift+E)", "repository")
-        add_button("Terminal", ">_", "Terminal (Ctrl+`)", "terminal")
+        add_button("Models", "◉", "Ollama & Kilo models", "models")
+        add_button("History", "≡", "Session history", "history")
+        self.palette_button = add_action_button(
+            "Palette", "⌘", "Command Palette (Ctrl+K)", self.show_command_palette
+        )
+        spacer()
+        add_button("Files", "▣", "Explorer (Ctrl+Shift+E)", "repository")
         add_button("Git", "⑂", "Git changes", "git")
-        add_button("Changes", "Δ", "Agent changes review", "changes")
-        add_button("Preview", "◫", "Preview workspace", "preview")
-        add_button("Spatial", "◎", "3D spatial architecture map", "spatial")
-        rail.addSeparator()
-        add_button("Auto", "⚡", "Automations and workflows", "automation")
-        rail.addSeparator()
-        add_button("Models", "◉", "Local Ollama models and runtime", "models")
-        rail.addSeparator()
-        add_button("History", "◷", "Session history", "history")
+        spacer()
+        self.theme_button = add_action_button("Theme", "◐", "Cycle theme", self._cycle_theme)
+        self.privacy_button = add_action_button("Privacy", "⛨", "Toggle local-only privacy", self._toggle_privacy_mode)
+        self.privacy_button.setCheckable(True)
         add_button("Settings", "⚙", "Settings", "settings")
+        self._update_privacy_button()
 
     # -- workspace switching -------------------------------------------
     def _select_workspace(self, key: str) -> None:
-        """Switch the visible workspace and refresh the contextual sidebar."""
-        if key == "history":
-            if self._current_workspace == "settings":
-                self._leave_settings()
-            self.open_history()
-            for name, button in self._rail_buttons.items():
-                button.setChecked(name == self._current_workspace)
-            return
+        """Switch the visible workspace page and refresh the context state."""
         if key == "settings":
             self._show_settings_workspace()
             for name, button in self._rail_buttons.items():
@@ -317,30 +384,35 @@ class MainWindow(QMainWindow):
         if self._current_workspace == "settings":
             self._leave_settings()
         self._current_workspace = key
-        self.workspace_stack.setCurrentWidget(self.editor_tabs)
-        dock_for = {
-            "repository": self.explorer_dock,
-            "terminal": self.terminal_dock,
-            "git": self.git_dock,
-            "changes": self.changes_dock,
-            "preview": self.preview_dock,
-            "automation": self.automation_dock,
-            "models": self.models_dock,
-            "spatial": self.spatial_dock,
-        }
-        if key in dock_for:
-            self._focus_dock(dock_for[key])
-
-        if key == "editor":
-            self.editor_tabs.setFocus()
-        elif key == "agent":
-            self._focus_dock(self.chat_dock)
-        elif key == "automation":
-            self.automation_panel.refresh()
+        if key == "agent":
+            # Qoder: the agent chat is a full-screen page; the sidebar hides.
+            self.workspace_stack.setCurrentWidget(self.agent_page)
+            if self.explorer_dock.isVisible():
+                self.explorer_dock.setVisible(False)
+            self._refresh_sessions_sidebar()
+            self.chat_panel.input.setFocus()
         elif key == "models":
+            self.workspace_stack.setCurrentWidget(self.models_page)
+            if self.explorer_dock.isVisible():
+                self.explorer_dock.setVisible(False)
             self.local_models_panel.refresh()
-        elif key == "spatial":
-            self._refresh_spatial_map()
+        elif key == "history":
+            self.workspace_stack.setCurrentWidget(self.history_page)
+            if self.explorer_dock.isVisible():
+                self.explorer_dock.setVisible(False)
+            self._refresh_sessions_sidebar()
+        else:
+            self.workspace_stack.setCurrentWidget(self.editor_tabs)
+            # Qoder: the sidebar belongs to the editor context; restore it
+            # when leaving the full-screen agent page.
+            if not self.explorer_dock.isVisible():
+                self.explorer_dock.setVisible(True)
+            if key == "editor":
+                self.editor_tabs.setFocus()
+            elif key == "repository":
+                self._focus_explorer_tab(TAB_FILES)
+            elif key == "git":
+                self._focus_explorer_tab(TAB_GIT)
 
         for name, button in self._rail_buttons.items():
             button.setChecked(name == key)
@@ -350,28 +422,22 @@ class MainWindow(QMainWindow):
         if self._current_workspace != "settings":
             self._settings_return_workspace = self._current_workspace
             docks = (
-                self.context_dock,
                 self.explorer_dock,
-                self.search_dock,
-                self.terminal_dock,
-                self.output_dock,
-                self.git_dock,
-                self.chat_dock,
-                self.timeline_dock,
-                self.preview_dock,
-                self.changes_dock,
-                self.models_dock,
-                self.automation_dock,
             )
             self._settings_dock_visibility = {dock: not dock.isHidden() for dock in docks}
         self.settings_workspace.load_config(self.state.config_service.config)
         self._current_workspace = "settings"
-        self.workspace_stack.setCurrentWidget(self.settings_workspace)
+        self.workspace_stack.setCurrentWidget(self.settings_page)
         for dock in self._settings_dock_visibility or {}:
             dock.hide()
 
     def _leave_settings(self) -> None:
-        self.workspace_stack.setCurrentWidget(self.editor_tabs)
+        target = {
+            "agent": self.agent_page,
+            "models": self.models_page,
+            "history": self.history_page,
+        }.get(self._settings_return_workspace, self.editor_tabs)
+        self.workspace_stack.setCurrentWidget(target)
         for dock, visible in (self._settings_dock_visibility or {}).items():
             dock.setVisible(visible)
         self._settings_dock_visibility = None
@@ -382,24 +448,157 @@ class MainWindow(QMainWindow):
         self.state.config_service.config.approval.mode = mode
         self.state.config_service.save()
         self.state.agent_runtime.set_permission_mode(mode)
-        self.header.set_permission_mode(mode)
+        self.chat_panel.set_permission_mode(mode)
         self.statusBar().showMessage(f"Permission mode: {MODE_LABELS[mode]}", 3000)
 
+    # -- agent sessions sidebar -------------------------------------------
+    def _refresh_sessions_sidebar(self) -> None:
+        root = self.state.workspace.root
+        session = getattr(self.chat_panel, "session", None)
+        active_id = str(getattr(session, "id", "") or "")
+        self.sessions_sidebar.refresh(self.state.storage, str(root) if root else "")
+        self.history_page.refresh(self.state.storage, str(root) if root else "", active_id)
+
+    def _on_history_session_open(self, session_id: str) -> None:
+        if self.chat_panel.load_session(session_id):
+            self.sessions_sidebar.set_active(session_id)
+            self._select_workspace("agent")
+        else:
+            self.statusBar().showMessage("Could not load that session", 4000)
+
+    def _on_session_selected(self, session_id: str) -> None:
+        if self.chat_panel.load_session(session_id):
+            self.sessions_sidebar.set_active(session_id)
+            self.history_page.refresh(
+                self.state.storage,
+                str(self.state.workspace.root or ""),
+                session_id,
+            )
+        else:
+            self.statusBar().showMessage("Could not load that session", 4000)
+
+    def _on_new_session(self) -> None:
+        self.chat_panel.clear_chat()
+        self.sessions_sidebar.set_active("")
+        self._refresh_sessions_sidebar()
+        self.chat_panel.input.setFocus()
+
+    # -- rail utility actions ---------------------------------------------
     def _cycle_theme(self) -> None:
-        order = ["dark", "cyber", "light", "system"]
-        current = self.state.config_service.config.theme
-        nxt = order[(order.index(current) + 1) % len(order)] if current in order else "dark"
-        self.set_theme(nxt)
-        self.statusBar().showMessage(f"Theme: {nxt}", 2000)
+        """Web parity: cycle dark -> light -> system -> cyber -> dark."""
+        order = ("dark", "light", "system", "cyber")
+        cfg = self.state.config_service.config
+        try:
+            nxt = order[(order.index(cfg.theme) + 1) % len(order)]
+        except ValueError:
+            nxt = "dark"
+        cfg.theme = nxt
+        self.state.config_service.save()
+        self._apply_theme()
+        self.statusBar().showMessage(f"Theme: {nxt}", 3000)
+
+    def _toggle_privacy_mode(self) -> None:
+        """Web parity: toggle local-only routing for all AI requests."""
+        cfg = self.state.config_service.config
+        cfg.ai.local_only = not cfg.ai.local_only
+        self.state.config_service.save()
+        self._update_privacy_button()
+        if self.state.agent_runtime is not None:
+            try:
+                self.state.agent_runtime.set_local_only(cfg.ai.local_only)
+            except AttributeError:
+                pass
+        state = "Local-Only Privacy" if cfg.ai.local_only else "Standard Routing"
+        self.statusBar().showMessage(f"Privacy: {state}", 4000)
+
+    def _update_privacy_button(self) -> None:
+        local_only = bool(self.state.config_service.config.ai.local_only)
+        self.privacy_button.setChecked(local_only)
+        tip = (
+            "Privacy: Local-Only (click for Standard)"
+            if local_only
+            else "Privacy: Standard (click for Local-Only)"
+        )
+        self.privacy_button.setToolTip(tip)
+        self._update_privacy_label()
+
+    def _update_privacy_label(self) -> None:
+        if not hasattr(self, "privacy_label"):
+            return
+        local_only = bool(self.state.config_service.config.ai.local_only)
+        self.privacy_label.setText("Local-Only Privacy" if local_only else "Standard Routing")
+
+    def _update_branch_label(self) -> None:
+        """Web footer parity: show the real Git branch and change count."""
+        if not hasattr(self, "branch_label"):
+            return
+        root = str(self.state.workspace.root) if self.state.workspace.root else ""
+        if not root:
+            self.branch_label.setText("No Git")
+            return
+        try:
+            from aura.integrations.git import GitAdapter
+
+            adapter = GitAdapter(root)
+            if not adapter.is_repo():
+                self.branch_label.setText("No Git")
+                return
+            status = adapter.status()
+            branch = status.branch or "HEAD"
+            count = len(status.entries)
+            self.branch_label.setText(f"{branch} ({count})" if count else branch)
+        except Exception:
+            self.branch_label.setText("No Git")
+
+    # -- dock rail ---------------------------------------------------------
+    def _focus_explorer_tab(self, tab: str) -> None:
+        """Show the Explorer dock with the given tab raised (files/git/search)."""
+        self.explorer_dock.setVisible(True)
+        self.explorer_dock.raise_()
+        self.explorer_panel.switch_tab(tab)
+        self._sync_dock_rail()
+
+    def _toggle_dock_panel(self) -> None:
+        """Show or hide the whole right dock column (web dock-strip parity)."""
+        visible = self.explorer_dock.isVisible()
+        self.explorer_dock.setVisible(not visible)
+        self._sync_dock_rail()
+
+    def _sync_dock_rail(self) -> None:
+        """Reflect dock visibility and active tab onto the right rail checks."""
+        if not hasattr(self, "explorer_rail_button"):
+            return
+        self.docks_toggle_button.setChecked(self.explorer_dock.isVisible())
+        current = self.explorer_panel.current_tab()
+        self.explorer_rail_button.setChecked(
+            self.explorer_dock.isVisible() and current != TAB_GIT
+        )
+        self.git_rail_button.setChecked(
+            self.explorer_dock.isVisible() and current == TAB_GIT
+        )
+
+    def _set_context_visible(self, visible: bool) -> None:
+        """Show or hide the sidebar dock without flipping its current state."""
+        if self.explorer_dock.isVisible() != visible:
+            self.explorer_dock.setVisible(visible)
+        self._refresh_context()
 
     def _show_agent(self) -> None:
         self._select_workspace("agent")
 
-    def _show_preview(self) -> None:
-        self._select_workspace("preview")
-
-    def _show_spatial(self) -> None:
-        self._select_workspace("spatial")
+    def _show_spatial_map_dialog(self) -> None:
+        """Open the 3D workspace map in a dialog (chat pill: graph icon)."""
+        self._refresh_spatial_map()
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Workspace Map")
+        dlg.setModal(False)
+        dlg.resize(960, 640)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.spatial_widget)
+        dlg.exec()
+        # Reparent back so the dialog can be garbage-collected safely.
+        self.spatial_widget.setParent(self)
 
     def _refresh_spatial_map(self) -> None:
         root = str(self.state.workspace.root) if self.state.workspace.root else ""
@@ -417,22 +616,15 @@ class MainWindow(QMainWindow):
         self.spatial_widget.set_workspace(root, git_modified_paths=git_modified, model_text=model_text)
 
     def _toggle_explorer(self) -> None:
-        self._toggle_dock(self.explorer_dock)
-        if self.explorer_dock.isVisible():
-            self._select_workspace("repository")
-
-    def _toggle_terminal(self) -> None:
-        self._toggle_dock(self.terminal_dock)
-        if self.terminal_dock.isVisible():
-            self._select_workspace("terminal")
+        self._focus_explorer_tab(TAB_FILES)
 
     def _toggle_git(self) -> None:
-        self._toggle_dock(self.git_dock)
-        if self.git_dock.isVisible():
-            self._select_workspace("git")
+        self._focus_explorer_tab(TAB_GIT)
 
     def _toggle_context(self) -> None:
-        self.context_dock.setVisible(not self.context_dock.isVisible())
+        """Toggle the dock column (Ctrl+B hides the explorer)."""
+        self.explorer_dock.setVisible(not self.explorer_dock.isVisible())
+        self._sync_dock_rail()
 
     def _context_payload(
         self, key: str
@@ -458,6 +650,28 @@ class MainWindow(QMainWindow):
                 ("Current task", task or "No task started in this session"),
                 ("Project memory", f"{memory_count} facts indexed" if root else "No project"),
             ]
+            files: list[str] = []
+            if root:
+                stats = self._workspace_index(root)
+                if stats.file_count:
+                    rows.append(
+                        (
+                            "Workspace index",
+                            f"{stats.file_count} files · {stats.dir_count} dirs"
+                            f" · {format_bytes(stats.total_bytes)}",
+                        )
+                    )
+                    if stats.top_languages:
+                        langs = ", ".join(
+                            f"{name} ({count})" for name, count in stats.top_languages[:3]
+                        )
+                        rows.append(("Top languages", langs))
+                    if stats.truncated:
+                        rows.append(("Index note", f"Scan capped at {MAX_INDEX_FILES} files"))
+                    files = [
+                        entry if Path(entry).is_absolute() else str(Path(root) / entry)
+                        for entry in stats.entrypoints
+                    ]
             actions = [
                 ("New task", "agent.new"),
                 ("Clear conversation", "agent.clear"),
@@ -465,7 +679,7 @@ class MainWindow(QMainWindow):
             if root:
                 actions.append(("Reindex project", "memory.refresh"))
             note = "" if root else "Open a project so the agent has a workspace."
-            return ("Agent", rows, actions, [], note, "Kilo Code task workspace")
+            return ("Agent", rows, actions, files, note, "Kilo Code task workspace")
 
         if key == "editor":
             files = self.editor_tabs.open_paths()
@@ -586,13 +800,13 @@ class MainWindow(QMainWindow):
         elif action_id == "editor.open":
             self.open_file_dialog()
         elif action_id == "repo.explorer":
-            self._focus_dock(self.explorer_dock)
+            self._focus_explorer_tab(TAB_FILES)
         elif action_id == "repo.git":
-            self._focus_dock(self.git_dock)
+            self._focus_explorer_tab(TAB_GIT)
         elif action_id == "terminal.open":
-            self._focus_dock(self.terminal_dock)
+            self.statusBar().showMessage("The agent runs terminal commands on this device", 3000)
         elif action_id == "preview.open":
-            self._focus_dock(self.preview_dock)
+            self.preview_panel.open_external()
         elif action_id == "settings.open":
             self.open_settings()
         elif action_id == "automation.open":
@@ -694,7 +908,6 @@ class MainWindow(QMainWindow):
             self.output_panel.log(f"Could not refresh the agent runtime: {exc}", "Error")
         self.settings_workspace.load_config(self.state.config_service.config)
         self.model_label.setText(self._model_status_text())
-        self.header.set_model(self._model_status_text())
         self.statusBar().showMessage(f"Local model selected: {model_name}", 5000)
 
     def _on_local_models_status(self, message: str) -> None:
@@ -715,7 +928,6 @@ class MainWindow(QMainWindow):
         self.chat_panel.session = self.state.agent_runtime.create_session()
         self.chat_panel.refresh_runtime_state()
         self.settings_workspace.load_config(cfg)
-        self.header.set_model(self._model_status_text())
         self.statusBar().showMessage(f"Ollama URL updated: {base_url}", 4000)
         self._check_provider_health()
 
@@ -769,13 +981,66 @@ class MainWindow(QMainWindow):
         self.budget_label.setObjectName("budgetIndicator")
         self.budget_label.setVisible(False)
 
+        # Qoder-style status indicators: agent state and provider health live
+        # in the status bar instead of a header.
+        self.agent_label = QLabel("")
+        self.agent_label.setObjectName("agentIndicator")
+        self.agent_label.setToolTip("Agent status")
+
+        self.health_chip = QLabel("◌")
+        self.health_chip.setObjectName("healthChip")
+        self.health_chip.setProperty("state", "checking")
+        self.health_chip.setToolTip("Provider connection unknown\nClick to re-check")
+        self.health_chip.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.health_chip.mousePressEvent = (  # type: ignore[method-assign]
+            lambda _event: self._check_provider_health()
+        )
+
         bar = self.statusBar()
+        # Web footer parity: git branch and privacy state on the left.
+        self.branch_label = QLabel("No Git")
+        self.branch_label.setObjectName("branchIndicator")
+        self.branch_label.setToolTip("Current Git branch — click to open the Git panel")
+        self.branch_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.branch_label.mousePressEvent = (  # type: ignore[method-assign]
+            lambda _event: self._select_workspace("git")
+        )
+        self.privacy_label = QLabel("")
+        self.privacy_label.setObjectName("privacyIndicator")
+        self.privacy_label.setToolTip("Privacy routing — click to toggle local-only mode")
+        self.privacy_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.privacy_label.mousePressEvent = (  # type: ignore[method-assign]
+            lambda _event: self._toggle_privacy_mode()
+        )
+        self._update_privacy_label()
+        bar.addPermanentWidget(self.branch_label)
+        bar.addPermanentWidget(self.privacy_label)
         bar.addPermanentWidget(self.project_label)
+        bar.addPermanentWidget(self.agent_label)
         bar.addPermanentWidget(self.model_label)
         bar.addPermanentWidget(self.budget_label)
         bar.addPermanentWidget(self.usage_label)
         bar.addPermanentWidget(self.cost_label)
+        bar.addPermanentWidget(self.health_chip)
         self.refresh_usage_indicator()
+
+    def _set_health_chip_checking(self) -> None:
+        self._set_health_chip_state("checking", "◌", "Checking provider connection...")
+
+    def _set_health_chip(self, healthy: bool, detail: str = "") -> None:
+        state = "healthy" if healthy else "unhealthy"
+        tooltip = detail or ("Provider connected" if healthy else "Provider unreachable")
+        self._set_health_chip_state(state, "●", tooltip)
+
+    def _set_health_chip_state(self, state: str, glyph: str, tooltip: str) -> None:
+        self.health_chip.setText(glyph)
+        self.health_chip.setProperty("state", state)
+        self.health_chip.setToolTip(f"{tooltip}\nClick to re-check")
+        self.health_chip.style().unpolish(self.health_chip)
+        self.health_chip.style().polish(self.health_chip)
+
+    def _set_agent_status(self, text: str) -> None:
+        self.agent_label.setText(text)
 
     def _model_status_text(self) -> str:
         ai = self.state.config_service.config.ai
@@ -796,13 +1061,13 @@ class MainWindow(QMainWindow):
         worker = _ProviderHealthWorker(model_manager.list_models)
         self._provider_health_worker = worker
         worker.signals.completed.connect(self._on_provider_health_result)
-        self.header.set_provider_health_checking()
+        self._set_health_chip_checking()
         self.statusBar().showMessage("Checking provider connection...", 3000)
         QThreadPool.globalInstance().start(worker)
 
     def _on_provider_health_result(self, healthy: bool, detail: str) -> None:
         self._provider_health_worker = None
-        self.header.set_provider_health(healthy, detail)
+        self._set_health_chip(healthy, detail)
         status = "Provider connected" if healthy else "Provider unreachable"
         self.statusBar().showMessage(f"{status}: {detail}", 5000)
 
@@ -845,117 +1110,91 @@ class MainWindow(QMainWindow):
         self.budget_label.style().polish(self.budget_label)
 
     def _build_docks(self) -> None:
-        self.context_dock = QDockWidget("Context", self)
-        self.context_dock.setWidget(self.context_sidebar)
-        self.context_dock.setObjectName("dock_context")
-        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.context_dock)
+        """Web DevDocks parity: right-side dock column + 36px dock rail.
 
+        A single Explorer dock hosts the Kilo-style Files / Search / Git
+        segmented panel, with a slim vertical rail of buttons on the far
+        right mirroring the web IDE's dock strip: a show/hide toggle, Files
+        and Git tab switches, and an overflow menu for Terminal and
+        Settings. The terminal is a bottom dock, matching the web terminal
+        dock.
+        """
         self.explorer_dock = QDockWidget("Explorer", self)
-        self.explorer_dock.setWidget(self.explorer)
+        self.explorer_dock.setWidget(self.explorer_panel)
         self.explorer_dock.setObjectName("dock_explorer")
-        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.explorer_dock)
-
-        self.search_dock = QDockWidget("Search", self)
-        self.search_dock.setWidget(self.search_panel)
-        self.search_dock.setObjectName("dock_search")
-        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.search_dock)
-        self.tabifyDockWidget(self.explorer_dock, self.search_dock)
-        self.explorer_dock.raise_()
+        self.explorer_dock.setTitleBarWidget(QWidget())
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.explorer_dock)
+        self.explorer_panel.collapse_requested.connect(
+            lambda: self.explorer_dock.setVisible(False)
+        )
 
         self.terminal_dock = QDockWidget("Terminal", self)
         self.terminal_dock.setWidget(self.terminal)
         self.terminal_dock.setObjectName("dock_terminal")
+        self.terminal_dock.setTitleBarWidget(QWidget())
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.terminal_dock)
+        self.terminal_dock.hide()
 
-        self.output_dock = QDockWidget("Output / Problems", self)
-        self.output_dock.setWidget(self.output_panel)
-        self.output_dock.setObjectName("dock_output")
-        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.output_dock)
-
-        self.git_dock = QDockWidget("Git", self)
-        self.git_dock.setWidget(self.git_panel)
-        self.git_dock.setObjectName("dock_git")
-        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.git_dock)
-        self.tabifyDockWidget(self.terminal_dock, self.git_dock)
-        self.tabifyDockWidget(self.terminal_dock, self.output_dock)
-        self.terminal_dock.raise_()
-
-        self.chat_dock = QDockWidget("KALI Code Agent", self)
-        self.chat_dock.setWidget(self.chat_panel)
-        self.chat_dock.setObjectName("dock_chat")
-        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.chat_dock)
-
-        self.timeline_dock = QDockWidget("Live Execution Timeline", self)
-        self.timeline_dock.setWidget(self.activity_panel)
-        self.timeline_dock.setObjectName("dock_timeline")
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.timeline_dock)
-
-        self.preview_dock = QDockWidget("Web Preview", self)
-        self.preview_dock.setWidget(self.preview_panel)
-        self.preview_dock.setObjectName("dock_preview")
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.preview_dock)
-
-        self.changes_dock = QDockWidget("Agent Changes", self)
-        self.changes_dock.setWidget(self.changes_panel)
-        self.changes_dock.setObjectName("dock_changes")
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.changes_dock)
-
-        self.spatial_dock = QDockWidget("Spatial Architecture", self)
-        self.spatial_dock.setWidget(self.spatial_widget)
-        self.spatial_dock.setObjectName("dock_spatial")
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.spatial_dock)
-
-        self.automation_dock = QDockWidget("Automation", self)
-        self.automation_dock.setWidget(self.automation_panel)
-        self.automation_dock.setObjectName("dock_automation")
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.automation_dock)
-        self.tabifyDockWidget(self.timeline_dock, self.changes_dock)
-        self.tabifyDockWidget(self.timeline_dock, self.automation_dock)
-        self.tabifyDockWidget(self.timeline_dock, self.spatial_dock)
-        self.timeline_dock.raise_()
-
-        self.models_dock = QDockWidget("Local Models", self)
-        self.models_dock.setWidget(self.local_models_panel)
-        self.models_dock.setObjectName("dock_models")
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.models_dock)
-        self.tabifyDockWidget(self.timeline_dock, self.models_dock)
-        self.splitDockWidget(self.timeline_dock, self.preview_dock, Qt.Orientation.Horizontal)
-
-        # Agent column on the left: repository/search stack below it.
-        self.splitDockWidget(self.chat_dock, self.explorer_dock, Qt.Orientation.Vertical)
-        self.tabifyDockWidget(self.chat_dock, self.search_dock)
-
-        # Shell dimensions come from the PANEL tokens, never from literals.
-        # Bound the agent rail to its token width so Qt cannot absorb the editor.
-        self.context_dock.setMinimumWidth(PANEL["sidebar"])
-        self.chat_dock.setMinimumWidth(PANEL["agent"])
-        self.chat_dock.setMaximumWidth(PANEL["agent"])
-        self.timeline_dock.setMinimumWidth(PANEL["timeline"])
-        self.splitDockWidget(self.context_dock, self.chat_dock, Qt.Orientation.Horizontal)
+        # Sidebar width comes from the PANEL tokens, never from literals.
+        self.explorer.setMinimumWidth(PANEL["sidebar"])
+        self.git_panel.setMinimumWidth(PANEL["sidebar"])
+        self.explorer_dock.setMinimumWidth(PANEL["sidebar"])
         self.resizeDocks(
-            [self.context_dock, self.chat_dock],
-            [PANEL["sidebar"], PANEL["agent"]],
+            [self.explorer_dock],
+            [PANEL["sidebar"]],
             Qt.Orientation.Horizontal,
         )
-        self.resizeDocks([self.timeline_dock], [PANEL["timeline"]], Qt.Orientation.Horizontal)
-        self.resizeDocks([self.explorer_dock], [PANEL["explorer"]], Qt.Orientation.Vertical)
-        self.resizeDocks([self.preview_dock], [PANEL["preview"]], Qt.Orientation.Horizontal)
-        self.resizeDocks([self.terminal_dock], [PANEL["statusbar"] * 7], Qt.Orientation.Vertical)
 
-        # Agent-first default: repository, terminal, git and output stay hidden
-        # until they are needed. Toggle them from View or with shortcuts.
-        for dock in (
-            self.explorer_dock,
-            self.search_dock,
-            self.terminal_dock,
-            self.output_dock,
-            self.git_dock,
-            self.preview_dock,
-            self.changes_dock,
-            self.automation_dock,
-            self.models_dock,
-        ):
-            dock.setVisible(False)
+        # -- dock rail (web DevDocks strip) --------------------------------
+        dock_rail = QToolBar("Docks", self)
+        dock_rail.setObjectName("dockRail")
+        dock_rail.setMovable(False)
+        dock_rail.setFloatable(False)
+        dock_rail.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        dock_rail.setFixedWidth(36)
+        self.addToolBar(Qt.ToolBarArea.RightToolBarArea, dock_rail)
+        self.dock_rail = dock_rail
+
+        def dock_button(label: str, glyph: str, tip: str, callback, checkable: bool = False) -> QToolButton:
+            btn = QToolButton()
+            btn.setObjectName("dockRailButton")
+            btn.setText(glyph)
+            btn.setToolTip(tip)
+            btn.setAccessibleName(tip)
+            btn.setFixedSize(30, 30)
+            btn.setCheckable(checkable)
+            btn.clicked.connect(callback)
+            dock_rail.addWidget(btn)
+            return btn
+
+        pad = QWidget()
+        pad.setObjectName("dockRailPad")
+        pad.setFixedWidth(30)
+        dock_rail.addWidget(pad)
+        self.docks_toggle_button = dock_button(
+            "", "◧", "Toggle dock panel", self._toggle_dock_panel, checkable=True
+        )
+        self.docks_toggle_button.setChecked(True)
+        self.explorer_rail_button = dock_button(
+            "", "▣", "Explorer files", self._toggle_explorer, checkable=True
+        )
+        self.explorer_rail_button.setChecked(True)
+        self.git_rail_button = dock_button(
+            "", "⑂", "Git changes", self._toggle_git, checkable=True
+        )
+        more_btn = QToolButton()
+        more_btn.setObjectName("dockRailButton")
+        more_btn.setText("…")
+        more_btn.setToolTip("More tools")
+        more_btn.setAccessibleName("More tools")
+        more_btn.setFixedSize(30, 30)
+        more_menu = QMenu(more_btn)
+        more_menu.addAction(self.terminal_dock.toggleViewAction())
+        more_menu.addSeparator()
+        more_menu.addAction("Settings", self.open_settings)
+        more_btn.setMenu(more_menu)
+        more_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        dock_rail.addWidget(more_btn)
 
     def _build_menu(self) -> None:
         menubar = self.menuBar()
@@ -1014,29 +1253,26 @@ class MainWindow(QMainWindow):
         repo_action.triggered.connect(lambda: self._select_workspace("repository"))
         view_menu.addAction(repo_action)
 
-        context_action = QAction("Context Sidebar", self)
-        context_action.setShortcut(QKeySequence("Ctrl+B"))
-        context_action.setCheckable(True)
-        context_action.setChecked(True)
-        context_action.triggered.connect(self._toggle_context)
-        self.context_dock.toggleViewAction().changed.connect(
-            lambda: context_action.setChecked(self.context_dock.isVisible())
-        )
-        view_menu.addAction(context_action)
+        models_action = QAction("Ollama & Kilo Models", self)
+        models_action.triggered.connect(lambda: self._select_workspace("models"))
+        view_menu.addAction(models_action)
 
-        terminal_action = QAction("Terminal", self)
-        terminal_action.setShortcut(QKeySequence("Ctrl+`"))
-        terminal_action.triggered.connect(lambda: self._toggle_dock(self.terminal_dock))
-        view_menu.addAction(terminal_action)
+        history_action = QAction("Session History", self)
+        history_action.triggered.connect(lambda: self._select_workspace("history"))
+        view_menu.addAction(history_action)
+
+        sidebar_action = QAction("Toggle Sidebar", self)
+        sidebar_action.setShortcut(QKeySequence("Ctrl+B"))
+        sidebar_action.setCheckable(True)
+        sidebar_action.setChecked(True)
+        sidebar_action.triggered.connect(self._toggle_context)
+        self.explorer_dock.toggleViewAction().changed.connect(
+            lambda: sidebar_action.setChecked(self.explorer_dock.isVisible())
+        )
+        view_menu.addAction(sidebar_action)
         view_menu.addSeparator()
         view_menu.addAction(self.explorer_dock.toggleViewAction())
-        view_menu.addAction(self.search_dock.toggleViewAction())
-        view_menu.addAction(self.output_dock.toggleViewAction())
-        view_menu.addAction(self.git_dock.toggleViewAction())
-        view_menu.addAction(self.chat_dock.toggleViewAction())
-        view_menu.addAction(self.spatial_dock.toggleViewAction())
-        view_menu.addAction(self.spatial_dock.toggleViewAction())
-        view_menu.addAction(self.models_dock.toggleViewAction())
+        view_menu.addAction(self.terminal_dock.toggleViewAction())
         view_menu.addSeparator()
 
         theme_menu = view_menu.addMenu("Theme")
@@ -1055,6 +1291,12 @@ class MainWindow(QMainWindow):
         command_palette_action.setShortcut(QKeySequence("Ctrl+Shift+P"))
         command_palette_action.triggered.connect(self.show_command_palette)
         tools_menu.addAction(command_palette_action)
+
+        # Web parity: Ctrl+K also opens the command palette.
+        palette_k_action = QAction("Command Palette (Ctrl+K)", self)
+        palette_k_action.setShortcut(QKeySequence("Ctrl+K"))
+        palette_k_action.triggered.connect(self.show_command_palette)
+        tools_menu.addAction(palette_k_action)
 
         quick_open_action = QAction("Quick Open File...", self)
         quick_open_action.setShortcut(QKeySequence("Ctrl+P"))
@@ -1078,8 +1320,13 @@ class MainWindow(QMainWindow):
 
     def _connect_events(self) -> None:
         self.explorer.file_open_requested.connect(self.editor_tabs.open_file)
+        self.explorer.file_open_requested.connect(lambda path: self.explorer.reveal_path(path))
         self.explorer.file_renamed.connect(self._on_file_renamed)
         self.explorer.file_deleted.connect(self.editor_tabs.handle_external_delete)
+        self.explorer.project_open_requested.connect(self.open_folder_dialog)
+        self.explorer.project_create_requested.connect(self._create_project_dialog)
+        self.explorer.file_context_requested.connect(self._attach_file_to_agent_chat)
+        self.explorer.open_in_terminal_requested.connect(self._open_terminal_at)
         self.search_panel.file_open_requested.connect(self._open_file_at_line)
         self.editor_tabs.cursor_position_changed.connect(self._update_cursor_status)
         self.editor_tabs.file_saved.connect(lambda p: self.statusBar().showMessage(f"Saved: {p}", 3000))
@@ -1087,11 +1334,15 @@ class MainWindow(QMainWindow):
         self.state.events.status_message.connect(self.statusBar().showMessage)
         self.chat_panel.run_finished.connect(self.refresh_usage_indicator)
         self.chat_panel.run_finished.connect(self.git_panel.refresh)
+        self.chat_panel.run_finished.connect(self.explorer_panel.refresh_git)
         self.chat_panel.run_finished.connect(self._refresh_open_editors)
         self.chat_panel.activity.connect(self._on_agent_activity)
-        self.chat_panel.status_changed.connect(self.header.set_agent_status)
+        self.chat_panel.status_changed.connect(self._set_agent_status)
         self.chat_panel.status_changed.connect(lambda _text: self._refresh_context())
         self.chat_panel.run_finished.connect(self._refresh_context)
+        self.chat_panel.run_finished.connect(self._refresh_sessions_sidebar)
+        self.chat_panel.run_finished.connect(self._update_branch_label)
+        self.sessions_sidebar.sessions_changed.connect(self._refresh_sessions_sidebar)
         self.chat_panel.agent_changes_updated.connect(self.changes_panel.refresh)
         self.chat_panel.agent_changes_updated.connect(self._show_changes_dock)
         self.chat_panel.agent_files_changed.connect(self._refresh_agent_files)
@@ -1108,9 +1359,13 @@ class MainWindow(QMainWindow):
         self.chat_panel.code_insert_requested.connect(self._insert_code_into_editor)
         self.chat_panel.context_requested.connect(self._attach_workspace_context)
         self.chat_panel.model_selected.connect(self._on_local_model_selected)
+        self.chat_panel.run_checks_requested.connect(self._on_chat_run_checks)
+        self.chat_panel.spatial_map_requested.connect(self._show_spatial_map_dialog)
         self.context_sidebar.action_requested.connect(self._on_context_action)
         self.context_sidebar.file_activated.connect(self.editor_tabs.open_file)
         self.git_panel.review_requested_signal.connect(self._on_git_ai_review)
+        self.checks_panel.file_open_requested.connect(self._open_file_at_line)
+        self.checks_panel.fix_requested.connect(self._on_checks_fix_requested)
 
     def _insert_code_into_editor(self, code: str) -> None:
         editor = self.editor_tabs.current_editor() or self.editor_tabs.new_untitled()
@@ -1216,6 +1471,24 @@ class MainWindow(QMainWindow):
         )
         self.statusBar().showMessage("Sent working-tree diff for AI review", 3000)
 
+    def _on_chat_run_checks(self) -> None:
+        """Run the default check preset internally from the chat follow-up chip."""
+        if not self.checks_panel.run_command("npx tsc --noEmit"):
+            self.statusBar().showMessage("No workspace open for checks", 3000)
+        else:
+            self.statusBar().showMessage("Checks running", 3000)
+
+    def _on_checks_fix_requested(self, diagnostics_text: str) -> None:
+        self._select_workspace("agent")
+        self.chat_panel.attach_context("Diagnostics", diagnostics_text[:16000])
+        self.chat_panel.set_prefilled_prompt(
+            "Fix the diagnostics attached from the last check run. Address each "
+            "reported error with minimal, targeted changes and keep existing "
+            "behavior intact.",
+            auto_send=True,
+        )
+        self.statusBar().showMessage("Sent diagnostics for AI fix", 3000)
+
     def _on_editor_ai_action(self, action: str, file_path: str, code: str) -> None:
         self._select_workspace("agent")
         label = Path(file_path).name if file_path else "Selection"
@@ -1246,7 +1519,7 @@ class MainWindow(QMainWindow):
             self.activity_panel.start_task(title)
         else:
             self.activity_panel.add(title, detail, phase)
-        self.header.set_agent_status(self.chat_panel.status_label.text())
+        self._set_agent_status(self.chat_panel.status_label.text())
 
     def _refresh_open_editors(self) -> None:
         """Reload clean tabs after an agent may have changed files externally."""
@@ -1254,8 +1527,8 @@ class MainWindow(QMainWindow):
             self.editor_tabs.handle_external_change(path)
 
     def _show_changes_dock(self) -> None:
-        self.changes_dock.setVisible(True)
-        self.changes_dock.raise_()
+        """Agent changes run internally; surfaces a lightweight status note."""
+        self.statusBar().showMessage("Agent changes recorded - see Git for the working tree", 4000)
 
     def _refresh_agent_files(self, records: object) -> None:
         if not isinstance(records, list):
@@ -1271,17 +1544,6 @@ class MainWindow(QMainWindow):
                 self.editor_tabs.handle_external_change(path)
 
     # -- layout helpers ------------------------------------------------
-    def _focus_dock(self, dock: QDockWidget) -> None:
-        dock.setVisible(True)
-        dock.raise_()
-        dock.widget().setFocus()
-
-    def _toggle_dock(self, dock: QDockWidget) -> None:
-        if dock.isVisible():
-            dock.setVisible(False)
-        else:
-            self._focus_dock(dock)
-
     def set_theme(self, theme: str) -> None:
         """Persist and apply a theme preference (dark, light, cyber, system)."""
         self.state.config_service.config.theme = theme
@@ -1291,7 +1553,6 @@ class MainWindow(QMainWindow):
             action.setChecked(labels.get(action.text()) == theme)
         self._apply_theme()
         self._refresh_spatial_map()
-        self.header.set_theme(theme)
 
     def _apply_theme(self) -> None:
         raw_theme = self.state.config_service.config.theme
@@ -1300,11 +1561,11 @@ class MainWindow(QMainWindow):
         if app is not None:
             app.setStyleSheet(build_qss(name))
         tokens = tokens_for(name)
-        self.header.set_theme(raw_theme)
         self.editor_tabs.set_theme(tokens)
         self.terminal.apply_theme(tokens)
         self.chat_panel.apply_theme(tokens)
         self.git_panel.apply_theme(tokens)
+        self.explorer.apply_theme(tokens)
         self.activity_panel.apply_theme(tokens)
         if hasattr(self.preview_panel, "apply_theme"):
             self.preview_panel.apply_theme(tokens)
@@ -1336,6 +1597,48 @@ class MainWindow(QMainWindow):
         if path:
             self.open_workspace(path)
 
+    def _create_project_dialog(self) -> None:
+        """Create a new project folder (with git init) and open it."""
+        name, ok = QInputDialog.getText(self, "New Project", "Project name:")
+        if not ok or not name.strip():
+            return
+        name = name.strip()
+        base = QFileDialog.getExistingDirectory(self, "Parent Folder for New Project", str(Path.home()))
+        if not base:
+            return
+        target = Path(base) / name
+        if target.exists():
+            QMessageBox.warning(self, "Already exists", f"{target} already exists.")
+            return
+        try:
+            target.mkdir(parents=True)
+            import subprocess
+
+            subprocess.run(
+                ["git", "init"], cwd=str(target), check=True, capture_output=True
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Project Error", str(exc))
+            return
+        self.open_workspace(str(target))
+
+    def _attach_file_to_agent_chat(self, path: str) -> None:
+        """Attach an explorer file's contents as chat context."""
+        target = Path(path)
+        try:
+            text = target.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            QMessageBox.critical(self, "Read Error", str(exc))
+            return
+        self.chat_panel.attach_context(f"File: {target.name}", text[:16000])
+        self._select_workspace("agent")
+
+    def _open_terminal_at(self, path: str) -> None:
+        """Open (and raise) the terminal dock rooted at an explorer folder."""
+        self.terminal.set_cwd(path)
+        self.terminal_dock.show()
+        self.terminal_dock.raise_()
+
     def open_workspace(self, path: str) -> None:
         try:
             root = self.state.workspace.open(path)
@@ -1343,10 +1646,13 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Workspace Error", str(exc))
             return
         self.explorer.set_root(str(root))
+        self.explorer_panel.set_root(str(root))
         self.search_panel.set_root(str(root))
         self.terminal.set_cwd(str(root))
         self.git_panel.set_cwd(str(root))
+        self.checks_panel.set_cwd(str(root))
         self.changes_panel.set_project_root(str(root))
+        self._workspace_index_cache.clear()
         try:
             modified_paths: set[str] = set()
             from aura.integrations.git import GitAdapter
@@ -1370,14 +1676,26 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{APP_DISPLAY_NAME} — {root.name}")
         self.project_label.setText(root.name)
         self.project_label.setToolTip(str(root))
-        self.header.set_project(root.name, self.state.config_service.config.recent_workspaces)
+        self.project_label.setText(root.name)
         self.output_panel.log(f"Opened workspace: {root}", "Output")
         self.statusBar().showMessage(f"Workspace: {root}", 5000)
+        self._refresh_sessions_sidebar()
+        self._update_branch_label()
         self._reindex_project(quiet=True)
         self._refresh_context()
 
+    def _workspace_index(self, root) -> WorkspaceIndex:
+        """Cached workspace index stats for the context sidebar."""
+        key = str(root)
+        cached = self._workspace_index_cache.get(key)
+        if cached is None:
+            cached = workspace_index_stats(root)
+            self._workspace_index_cache[key] = cached
+        return cached
+
     def _reindex_project(self, quiet: bool = False) -> int:
         """Scan the open project into local memory."""
+        self._workspace_index_cache.clear()
         try:
             count = self.state.refresh_project_memory()
         except Exception as exc:
@@ -1432,14 +1750,17 @@ class MainWindow(QMainWindow):
         palette.add_command("save", "File: Save", lambda: self.editor_tabs.save_editor())
         palette.add_command("save_all", "File: Save All", self.editor_tabs.save_all)
         palette.add_command("toggle_find", "Edit: Find / Replace", self._toggle_find)
-        palette.add_command("show_explorer", "View: Explorer", self.explorer_dock.raise_)
-        palette.add_command("show_search", "View: Search", self.search_dock.raise_)
+        palette.add_command("show_explorer", "View: Explorer", lambda: self._focus_explorer_tab(TAB_FILES))
+        palette.add_command("show_search", "View: Search", lambda: self._focus_explorer_tab(TAB_SEARCH))
+        palette.add_command("show_git", "View: Git", lambda: self._focus_explorer_tab(TAB_GIT))
+        palette.add_command("show_chat", "View: KALI Agent", lambda: self._select_workspace("agent"))
+        palette.add_command("show_editor", "View: Full Editor", lambda: self._select_workspace("editor"))
+        palette.add_command("show_models", "View: Ollama & Kilo Models", lambda: self._select_workspace("models"))
+        palette.add_command("show_history", "View: Session History", lambda: self._select_workspace("history"))
+        palette.add_command("new_session", "Agent: New Chat Session", self._on_new_session)
+        palette.add_command("cycle_theme", "View: Cycle Theme", self._cycle_theme)
+        palette.add_command("toggle_privacy", "View: Toggle Local-Only Privacy", self._toggle_privacy_mode)
         palette.add_command("show_terminal", "View: Terminal", self.terminal_dock.raise_)
-        palette.add_command("show_git", "View: Git", self.git_dock.raise_)
-        palette.add_command("show_output", "View: Output", self.output_dock.raise_)
-        palette.add_command("show_chat", "View: KALI Agent", self.chat_dock.raise_)
-        palette.add_command("show_models", "View: Local Models", lambda: self._select_workspace("models"))
-        palette.add_command("show_automation", "View: Automations", lambda: self._select_workspace("automation"))
         palette.add_command("ai_model", "Tools: AI Model", self.open_model_dialog)
         palette.add_command("settings", "Tools: Settings", self.open_settings)
         palette.add_command("quick_open", "Go: Quick Open", self.show_quick_open)
@@ -1505,7 +1826,7 @@ class MainWindow(QMainWindow):
             self.state.agent_runtime.set_permission_mode(cfg.approval.mode)
         if self.state.usage_tracker is not None:
             self.state.usage_tracker.budget_usd = cfg.ai.session_budget_usd
-        self.header.set_permission_mode(cfg.approval.mode)
+        self.chat_panel.set_permission_mode(cfg.approval.mode)
         self.model_label.setText(self._model_status_text())
         theme_labels = {"dark": "Dark", "cyber": "Cyber", "light": "Light", "system": "System"}
         for action in self.theme_group.actions():
@@ -1534,7 +1855,6 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self.output_panel.log(f"Could not refresh the agent runtime: {exc}", "Error")
         self.model_label.setText(self._model_status_text())
-        self.header.set_model(self._model_status_text())
         self.settings_workspace.load_config(current)
         self.statusBar().showMessage("Settings saved", 3000)
 

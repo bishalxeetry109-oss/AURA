@@ -64,6 +64,17 @@ def test_rail_buttons_track_workspace(qapp, tmp_path: Path) -> None:
     win.close()
 
 
+def test_rail_buttons_are_icon_only_with_tooltips(qapp, tmp_path: Path) -> None:
+    win = _window(tmp_path)
+    for name, btn in win._rail_buttons.items():
+        text = btn.text()
+        assert "\n" not in text, f"rail button {name} must be icon-only"
+        assert text.strip(), f"rail button {name} lost its glyph"
+        assert btn.toolTip(), f"rail button {name} must keep a tooltip"
+        assert btn.width() == 40 and btn.height() == 40
+    win.close()
+
+
 def test_context_sidebar_shows_real_project_and_files(qapp, tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()

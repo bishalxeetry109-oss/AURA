@@ -281,7 +281,7 @@ PANEL = {
     "explorer": 240,
     "toolbar": 48,
     "statusbar": 26,
-    "rail_button": 44,
+    "rail_button": 40,
 }
 LAYOUT = {"min_window_width": 1280, "min_window_height": 760}
 BREAKPOINTS = {"compact": 680, "tablet": 900, "laptop": 1280, "desktop": 1600}
@@ -1798,13 +1798,13 @@ QToolButton#railButton {{
     color: {t["text_faint"]};
     border: none;
     border-radius: {RADIUS["sm"]}px;
-    padding: 6px 2px;
-    font-size: 7pt;
+    padding: 0px;
+    font-size: 12pt;
     font-weight: 500;
-    min-width: 44px;
-    max-width: 44px;
-    min-height: 44px;
-    max-height: 44px;
+    min-width: 40px;
+    max-width: 40px;
+    min-height: 40px;
+    max-height: 40px;
 }}
 QToolButton#railButton:hover {{
     background: {t["surface_alt"]};
