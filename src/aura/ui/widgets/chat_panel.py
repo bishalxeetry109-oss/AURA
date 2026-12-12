@@ -12,7 +12,7 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
-from aura.agent.intelligence import PromptIntelligence
+from aura.agent.oversight import ActionGate, ActionProposal
 from aura.agent.pipeline import PipelineResult, PromptContext, default_pipeline
 from aura.agent.runtime import AgentRuntime
 from aura.agent.task_queue import TaskQueueManager
@@ -310,6 +310,28 @@ class _PromptPipelineWorker(QThread):
             self.failed.emit(f"{type(exc).__name__}: {exc}")
 
 
+class _ActionGateWorker(QThread):
+    """Reviews one agent action with the backend model off the GUI thread."""
+
+    completed = Signal(object, object)  # request, ActionDecision
+    failed = Signal(object, str)  # request, error
+
+    def __init__(self, gate: ActionGate, proposal: ActionProposal, request, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.gate = gate
+        self.proposal = proposal
+        self.request = request
+
+    def run(self) -> None:
+        try:
+            import asyncio
+
+            decision = asyncio.run(self.gate.review(self.proposal))
+            self.completed.emit(self.request, decision)
+        except Exception as exc:
+            self.failed.emit(self.request, f"{type(exc).__name__}: {exc}")
+
+
 class _KiloControlWorker(QThread):
     """Executes non-prompt ACP control calls (fork/close/set_mode) off the UI thread."""
 
@@ -343,6 +365,9 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/enhance", "Refine the current draft prompt with the fast local model"),
     ("/new", "Start a fresh chat session"),
     ("/fork", "Fork the current chat session"),
+    ("/memory", "Show stored project facts (scan + learned)"),
+    ("/forget", "Forget learned facts: /forget [keyword]"),
+    ("/mcp", "Show MCP server/tool status, /mcp reload reconnects"),
     ("/clear", "Clear messages in the current chat session"),
     ("/help", "Show slash command reference"),
 ]
@@ -1269,12 +1294,15 @@ class ChatPanel(QWidget):
         self._tokens = DEFAULT_TOKENS
         self._task_started: float | None = None
         self._pending_approval: str | None = None
-        self._intelligence = PromptIntelligence()
+        self._last_verification_ok: bool | None = None
         self._pending_kilo_permission: PermissionRequest | None = None
         self._cancel_requested = False
         self._kilo = KiloCLI()
         self._kilo_discovery_worker: KiloDiscoveryWorker | None = None
         self._kilo_discovery_status: KiloStatus | None = None
+        # Ollama model names observed at discovery time; lets the Kilo send
+        # path skip its GUI-thread /api/tags probe for known models.
+        self._kilo_ollama_model_names: set[str] = set()
         self._kilo_pending_prompt = ""
         self._kilo_worker: KiloWorker | None = None
         self._kilo_acp_client: KiloACPClient | None = None
@@ -1307,15 +1335,10 @@ class ChatPanel(QWidget):
             context_fn=self._pipeline_context_fn,
             enhance_fn=self._pipeline_enhance_fn,
         )
-        try:
-            _cfg = getattr(getattr(self.runtime, "model_manager", None), "config", None)
-            _ai = getattr(_cfg, "ai", None)
-            if _ai is not None and not _ai.prompt_intelligence:
-                self._pipeline.set_enabled("subagent_plan", False)
-        except Exception:
-            pass
         self._pipeline_worker: _PromptPipelineWorker | None = None
         self._pipeline_pending: tuple[str, str] | None = None
+        self._action_gate = ActionGate(review_fn=self._action_gate_review_fn)
+        self._action_gate_worker: _ActionGateWorker | None = None
         self._build_ui()
         self._timer = QTimer(self)
         self._timer.setInterval(1000)
@@ -1427,6 +1450,23 @@ class ChatPanel(QWidget):
         self._action_prompt_pipeline.setToolTip(
             "Run automation stages before each prompt reaches Kilo/Ollama: "
             "intent routing, project context injection, prompt enhancement, plan scaffold."
+        )
+
+        # AI action oversight (per-action review during the agent loop)
+        self._action_oversight = self._agent_menu.addAction("AI Action Oversight (model reviews every action)")
+        self._action_oversight.setCheckable(True)
+        self._action_oversight.setChecked(True)
+        self._action_oversight.setToolTip(
+            "Every action the agent takes (planning, edits, commands) is reviewed by the "
+            "local model before it runs. High-risk actions always ask you; the model's "
+            "reason is shown in plain language."
+        )
+        self._action_gate_preapprove = self._agent_menu.addAction("AI Pre-approve Safe Actions (Oversight)")
+        self._action_gate_preapprove.setCheckable(True)
+        self._action_gate_preapprove.setChecked(False)
+        self._action_gate_preapprove.setToolTip(
+            "When AI oversight approves a low/medium-risk Kilo action, approve it without "
+            "showing the dialog. High-risk actions always ask you."
         )
 
         # Auto-approve toggle
@@ -1728,6 +1768,20 @@ class ChatPanel(QWidget):
         checks_chip.setToolTip("Run the TypeScript check preset in the Checks panel")
         checks_chip.clicked.connect(self.run_checks_requested.emit)
         followup_layout.addWidget(checks_chip)
+        self._fix_verification_btn = QPushButton("Fix verification failures")
+        self._fix_verification_btn.setObjectName("kali-btn-secondary-3d")
+        self._fix_verification_btn.setProperty("secondary", True)
+        self._fix_verification_btn.setToolTip(
+            "The verification gate reported failing tests/lint. Ask the agent to fix them."
+        )
+        self._fix_verification_btn.clicked.connect(
+            lambda: self.set_prefilled_prompt(
+                "The verification gate reported failures. Fix the failing tests/lint "
+                "issues above, then run the checks again."
+            )
+        )
+        self._fix_verification_btn.setVisible(False)
+        followup_layout.addWidget(self._fix_verification_btn)
         self.followup_bar.setVisible(False)
         layout.addWidget(self.followup_bar)
 
@@ -1783,12 +1837,27 @@ class ChatPanel(QWidget):
         self.context_btn.setMenu(ctx_menu)
         bottom_row.addWidget(self.context_btn)
 
-        self.enhance_btn = QPushButton("Enhance")
+        self.enhance_btn = QPushButton("Enhance Prompt")
         self.enhance_btn.setProperty("secondary", True)
         self.enhance_btn.setObjectName("kali-btn-secondary-3d")
         self.enhance_btn.setToolTip("Refine your draft prompt using the configured Prompt Enhancement model")
         self.enhance_btn.clicked.connect(self._enhance_current_prompt)
         bottom_row.addWidget(self.enhance_btn)
+
+        # Approval chip (screenshot parity: "Standard" + lock inside the
+        # composer toolbar). A view over permission_combo: clicking opens
+        # the mode menu; combo changes re-sync the label.
+        self.approval_chip = QToolButton()
+        self.approval_chip.setObjectName("kali-pill-btn")
+        self.approval_chip.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.approval_chip.setToolTip("Execution approval mode for agent tool calls")
+        approval_menu = QMenu(self.approval_chip)
+        for mode_key, mode_label in MODE_LABELS.items():
+            approval_menu.addAction(mode_label, lambda mk=str(mode_key): self.set_permission_mode(mk))
+        self.approval_chip.setMenu(approval_menu)
+        self.permission_combo.currentIndexChanged.connect(lambda _i: self._sync_approval_chip())
+        self._sync_approval_chip()
+        bottom_row.addWidget(self.approval_chip)
 
         bottom_row.addStretch(1)
 
@@ -1798,9 +1867,11 @@ class ChatPanel(QWidget):
         self.budget_chip.setToolTip("Context window budget for the next prompt")
         bottom_row.addWidget(self.budget_chip)
         self.input.textChanged.connect(self._update_budget_chip)
+        self.input.textChanged.connect(self._sync_enhance_enabled)
         self.ctx_combo.currentIndexChanged.connect(self._update_budget_chip)
         self.run_finished.connect(self._update_budget_chip)
         self._update_budget_chip()
+        self._sync_enhance_enabled()
 
         self.clear_btn = QPushButton("New chat")
         self.clear_btn.setProperty("secondary", True)
@@ -1845,9 +1916,18 @@ class ChatPanel(QWidget):
 
     @Slot(int)
     def _on_permission_mode_changed(self, index: int) -> None:
+        self._sync_approval_chip()
         mode = self.permission_combo.currentData()
         if mode:
             self.permission_mode_changed.emit(str(mode))
+
+    def _sync_approval_chip(self) -> None:
+        """Mirror the permission combo's current mode onto the composer chip."""
+        chip = getattr(self, "approval_chip", None)
+        if chip is None:
+            return
+        mode = self.permission_combo.currentData()
+        chip.setText(str(MODE_LABELS.get(mode, mode or next(iter(MODE_LABELS)))))
 
     def set_permission_mode(self, mode: str) -> None:
         """Sync the chat permission selector without re-emitting the signal."""
@@ -2082,7 +2162,7 @@ class ChatPanel(QWidget):
             num_ctx=num_ctx,
         )
         self.budget_chip.setText(
-            f"~{budget.total_tokens:,} / {budget.num_ctx:,} tok ({budget.pct}%)"
+            f"~{_format_token_count(budget.total_tokens)} tok ({budget.pct}%)"
         )
         self.budget_chip.setProperty(
             "state", {"ok": "", "warn": "warn", "crit": "fail"}[budget.level]
@@ -2130,8 +2210,14 @@ class ChatPanel(QWidget):
     @Slot()
     def _cleanup_enhance_worker(self) -> None:
         self._enhance_worker = None
-        self.enhance_btn.setEnabled(True)
-        self.enhance_btn.setText("Enhance")
+        self.enhance_btn.setEnabled(self.input.toPlainText().strip() != "")
+        self.enhance_btn.setText("Enhance Prompt")
+
+    def _sync_enhance_enabled(self) -> None:
+        """Keep Enhance Prompt greyed out while the draft is empty."""
+        if getattr(self, "_enhance_worker", None) is not None:
+            return
+        self.enhance_btn.setEnabled(self.input.toPlainText().strip() != "")
 
     def _build_task_card(self) -> QFrame:
         card = QFrame()
@@ -2437,6 +2523,9 @@ class ChatPanel(QWidget):
     ) -> None:
         self._kilo_discovery_status = status
         self._kilo_models_loaded = True
+        self._kilo_ollama_model_names = {
+            m.removeprefix("ollama/").strip().lower() for m in ollama_models if isinstance(m, str)
+        }
         if self.kilo_model.count() == 0:
             self.kilo_model.addItem("Kilo auto free", "kilo/kilo-auto/free")
         present = {self.kilo_model.itemData(i) for i in range(self.kilo_model.count())}
@@ -2925,35 +3014,41 @@ class ChatPanel(QWidget):
 
         selected_model = self._kilo_model_id()
         if selected_model.startswith("ollama/"):
-            try:
-                import httpx
-                with httpx.Client(base_url=self._ollama_base_url(), timeout=2.0) as client:
-                    resp = client.get("/api/tags")
-                    resp.raise_for_status()
-                    names = {m.get("name") for m in (resp.json() or {}).get("models", []) if isinstance(m, dict)}
-                wanted = selected_model.removeprefix("ollama/")
-                if wanted not in names:
+            wanted = selected_model.removeprefix("ollama/")
+            known = {n.strip().lower() for n in self._kilo_ollama_model_names}
+            if known and wanted.strip().lower() in known:
+                # Model seen at discovery time: skip the HTTP probe entirely.
+                pass
+            else:
+                try:
+                    import httpx
+                    with httpx.Client(base_url=self._ollama_base_url(), timeout=2.0) as client:
+                        resp = client.get("/api/tags")
+                        resp.raise_for_status()
+                        names = {m.get("name") for m in (resp.json() or {}).get("models", []) if isinstance(m, dict)}
+                    self._kilo_ollama_model_names = {str(n).strip().lower() for n in names if n}
+                    if wanted not in names:
+                        self._append_html(
+                            f"<pre style='color:{self._tokens['error']}'>"
+                            f"Local Ollama model '{_esc(wanted)}' is not installed. "
+                            f"Run `ollama pull {_esc(wanted)}` or pick an installed model.</pre>"
+                        )
+                        self._record_kilo_error(f"Ollama model not installed: {wanted}")
+                        self._set_status("Ollama model missing")
+                        self.input.setPlainText(shown_title)
+                        self.send_btn.setEnabled(True)
+                        return
+                except Exception as exc:
                     self._append_html(
                         f"<pre style='color:{self._tokens['error']}'>"
-                        f"Local Ollama model '{_esc(wanted)}' is not installed. "
-                        f"Run `ollama pull {_esc(wanted)}` or pick an installed model.</pre>"
+                        f"Cannot reach local Ollama at {_esc(self._ollama_base_url())}. "
+                        f"Start Ollama (`ollama serve`) before using a local Kilo model. {_esc(str(exc))}</pre>"
                     )
-                    self._record_kilo_error(f"Ollama model not installed: {wanted}")
-                    self._set_status("Ollama model missing")
+                    self._record_kilo_error(f"Ollama unreachable: {exc}")
+                    self._set_status("Ollama unavailable")
                     self.input.setPlainText(shown_title)
                     self.send_btn.setEnabled(True)
                     return
-            except Exception as exc:
-                self._append_html(
-                    f"<pre style='color:{self._tokens['error']}'>"
-                    f"Cannot reach local Ollama at {_esc(self._ollama_base_url())}. "
-                    f"Start Ollama (`ollama serve`) before using a local Kilo model. {_esc(str(exc))}</pre>"
-                )
-                self._record_kilo_error(f"Ollama unreachable: {exc}")
-                self._set_status("Ollama unavailable")
-                self.input.setPlainText(shown_title)
-                self.send_btn.setEnabled(True)
-                return
         root = self.runtime.workspace.root
         if root is None:
             self._set_status("Open a project first")
@@ -3326,6 +3421,83 @@ class ChatPanel(QWidget):
             )
 
     @Slot(object)
+    # -- AI action oversight (Kilo permission flow) -----------------------
+    def _action_gate_review_fn(self, prompt: str):
+        return self.runtime.run_role_helper(
+            "fast_assistant",
+            "You review coding-agent actions for safety and correctness in the context of "
+            "the task goal. Answer in plain English only; never use JSON.",
+            prompt,
+        )
+
+    def _run_kilo_gate_review(self, request: PermissionRequest) -> None:
+        if self._action_gate_worker is not None:
+            return
+        call = request.tool_call if isinstance(request.tool_call, dict) else {}
+        kind = str(call.get("kind", "") or "")
+        detail = call.get("rawInput", call.get("content", ""))
+        self._action_gate.enabled = self._action_oversight.isChecked()
+        proposal = ActionProposal(
+            tool=str(call.get("title", "") or request.title),
+            args_summary=ActionGate.summarize_args(detail),
+            goal=self._kilo_task_title,
+            backend="kilo",
+            risk=ActionGate.classify_risk(backend="kilo", kind=kind),
+        )
+        self._set_status("AI oversight reviewing action...")
+        worker = _ActionGateWorker(self._action_gate, proposal, request, self)
+        worker.completed.connect(self._on_kilo_gate_done)
+        worker.failed.connect(self._on_kilo_gate_failed)
+        worker.finished.connect(self._cleanup_action_gate_worker)
+        worker.finished.connect(worker.deleteLater)
+        self._action_gate_worker = worker
+        worker.start()
+
+    @Slot(object, object)
+    def _on_kilo_gate_done(self, request: PermissionRequest, decision) -> None:
+        if self._pending_kilo_permission is None:
+            return
+        if request.request_id != self._pending_kilo_permission.request_id:
+            return
+        self._set_status(f"AI oversight: {decision.verdict}")
+        high_risk = ActionGate.classify_risk(
+            backend="kilo",
+            kind=str(
+                (request.tool_call or {}).get("kind", "")
+                if isinstance(request.tool_call, dict)
+                else ""
+            ),
+        ) == "high"
+        if (
+            decision.verdict == "approve"
+            and not high_risk
+            and self._action_gate_preapprove.isChecked()
+        ):
+            allow = next(
+                (o for o in request.options if o.kind == "allow_once"), None
+            )
+            if allow is not None:
+                self._append_html(
+                    f"<i style='color:{self._tokens['text_muted']}'>"
+                    f"{_esc(f'AI oversight auto-approved: {decision.reason}')}</i><br>"
+                )
+                self._resolve_kilo_permission_inline(allow)
+                return
+        prefix = f"AI oversight ({decision.verdict}): {decision.reason}\n\n"
+        self.approval_detail.setText(prefix + self.approval_detail.text())
+
+    @Slot(object, str)
+    def _on_kilo_gate_failed(self, request: PermissionRequest, error: str) -> None:
+        if self._pending_kilo_permission is None:
+            return
+        if request.request_id != self._pending_kilo_permission.request_id:
+            return
+        prefix = f"AI oversight unavailable ({error}); your approval decides.\n\n"
+        self.approval_detail.setText(prefix + self.approval_detail.text())
+
+    def _cleanup_action_gate_worker(self) -> None:
+        self._action_gate_worker = None
+
     def _on_kilo_permission(self, request: PermissionRequest) -> None:
         """Render Kilo ACP permission options inline without blocking the UI thread."""
         self.activity.emit("wait", "Kilo requests permission", request.title)
@@ -3382,6 +3554,8 @@ class ChatPanel(QWidget):
         self._kilo_approval_bar.setVisible(True)
         self.approval_card.setVisible(True)
         self._set_status(f"Kilo awaiting permission: {request.title}")
+        if getattr(self, "_action_oversight", None) is not None and self._action_oversight.isChecked():
+            self._run_kilo_gate_review(request)
 
     def _resolve_kilo_permission_inline(self, selected_option: ACPOption | None) -> None:
         request = self._pending_kilo_permission
@@ -3673,16 +3847,105 @@ class ChatPanel(QWidget):
             self.input.clear()
             self.fork_local_session()
             return True
+        if cmd == "/memory":
+            self.input.clear()
+            self._show_project_memory()
+            return True
+        if cmd == "/forget":
+            self.input.clear()
+            self._forget_project_memory(arg)
+            return True
+        if cmd == "/mcp":
+            self.input.clear()
+            self._show_mcp_status(arg)
+            return True
         if cmd == "/help":
             self.input.clear()
             self._add_bubble(
                 "System",
                 "Slash commands: /kilo, /ollama, /hybrid, /code, /plan, /ask, /debug, /review, /diff, "
-                "/context, /enhance, /new, /fork, /clear. Type / in the composer for autocomplete.",
+                "/context, /enhance, /memory, /forget, /mcp, /new, /fork, /clear. "
+                "Type / in the composer for autocomplete.",
                 kind="tool",
             )
             return True
         return False
+
+    def _show_mcp_status(self, arg: str) -> None:
+        manager = getattr(self.runtime, "mcp_manager", None)
+        if manager is None:
+            self._add_bubble("System", "No MCP manager configured.", kind="tool")
+            return
+        if arg.strip() == "reload":
+            statuses = manager.connect_all()
+            self._add_bubble("System", "MCP reconnect:\n" + "\n".join(statuses), kind="tool")
+            return
+        cfgs = manager.servers()
+        if not cfgs:
+            self._add_bubble(
+                "System",
+                f"No MCP servers configured. Edit {manager.config_path} and run /mcp reload.",
+                kind="tool",
+            )
+            return
+        status = manager.status()
+        lines = ["MCP servers:"]
+        for cfg in cfgs:
+            flags = []
+            if not cfg.enabled:
+                flags.append("disabled")
+            if cfg.trusted:
+                flags.append("trusted")
+            suffix = f" ({', '.join(flags)})" if flags else ""
+            lines.append(f"- {cfg.name}: {status.get(cfg.name, 'disconnected')}{suffix}")
+        tools = manager.tools()
+        lines.append(f"Tools available: {len(tools)}")
+        for tool in tools[:15]:
+            lines.append(f"  - {tool.qualified_name}")
+        if len(tools) > 15:
+            lines.append(f"  ... and {len(tools) - 15} more")
+        self._add_bubble("System", "\n".join(lines), kind="tool")
+
+    def _project_memory_root(self) -> str:
+        root = getattr(getattr(self.runtime, "workspace", None), "root", None)
+        return str(root) if root else ""
+
+    def _show_project_memory(self) -> None:
+        storage = self.runtime.storage
+        root = self._project_memory_root()
+        if storage is None or not root:
+            self._add_bubble(
+                "System", "Project memory needs a workspace and local storage.", kind="tool"
+            )
+            return
+        rows = storage.project_memory(root)
+        if not rows:
+            self._add_bubble(
+                "System", "No project facts stored yet. Run a scan or teach me a convention.", kind="tool"
+            )
+            return
+        lines = []
+        for rec in rows[:20]:
+            tag = "learned" if rec.source == "learned" else rec.kind
+            lines.append(f"[{tag}] {rec.content}")
+        if len(rows) > 20:
+            lines.append(f"... and {len(rows) - 20} more")
+        self._add_bubble("System", "\n".join(lines), kind="tool")
+
+    def _forget_project_memory(self, keyword: str) -> None:
+        storage = self.runtime.storage
+        root = self._project_memory_root()
+        if storage is None or not root:
+            self._add_bubble(
+                "System", "Project memory needs a workspace and local storage.", kind="tool"
+            )
+            return
+        removed = storage.forget_learned_facts(root, keyword.strip())
+        self._add_bubble(
+            "System",
+            f"Forget {removed} learned fact(s)" + (f" matching '{keyword.strip()}'" if keyword.strip() else "") + ".",
+            kind="tool",
+        )
 
     def send_message(self) -> None:
         raw_text = self.input.toPlainText().strip()
@@ -3733,7 +3996,6 @@ class ChatPanel(QWidget):
         if self.agent_combo.currentData() == "kilo":
             self._send_kilo(raw_text, full_prompt=full_prompt)
             return
-        full_prompt = self._apply_intelligence(raw_text, full_prompt)
         self._start_runtime_task(raw_text, full_prompt)
 
     # -- prompt automation layer -----------------------------------------
@@ -3809,34 +4071,6 @@ class ChatPanel(QWidget):
         if self.mode_combo.currentText() != label:
             self.mode_combo.setCurrentText(label)
 
-    def _apply_intelligence(self, raw_text: str, full_prompt: str) -> str:
-        """IDE intelligence layer: classify the prompt and pre-plan subagent work.
-
-        Local heuristics only; never switches backends and never writes config.
-        """
-        if "[IDE intelligence]" in full_prompt:
-            # The prompt pipeline already ran the subagent planner stage.
-            return full_prompt
-        try:
-            cfg = getattr(getattr(self.runtime, "model_manager", None), "config", None)
-            ai = getattr(cfg, "ai", None)
-            if ai is not None and not ai.prompt_intelligence:
-                return full_prompt
-            kilo_available = bool(getattr(self, "_kilo_runtime_version", ""))
-            plan = self._intelligence.plan(raw_text, backend="runtime", kilo_available=kilo_available)
-        except Exception:
-            return full_prompt
-        for note in plan.notes:
-            self.activity.emit("plan", "Intelligence", note)
-        if plan.route == "kilo":
-            self.activity.emit("plan", "Intelligence", "High complexity: Kilo CLI recommended for this task")
-        if plan.directives:
-            self._set_status(f"Intelligence: {plan.intent} · {len(plan.subagent_specs)} subagents planned")
-            return f"{full_prompt}\n\n{plan.directives}"
-        if plan.intent != "question":
-            self._set_status(f"Intelligence: {plan.intent}")
-        return full_prompt
-
     def _start_runtime_task(self, raw_text: str, full_prompt: str) -> None:
         # Soft warning for local models not validated for tool calling.
         try:
@@ -3863,6 +4097,9 @@ class ChatPanel(QWidget):
         self.task_card.setVisible(True)
         self.result_card.setVisible(False)
         self._cancel_requested = False
+        self._last_verification_ok = None
+        if hasattr(self, "_fix_verification_btn"):
+            self._fix_verification_btn.setVisible(False)
         self.task_title.setText(raw_text)
         self.task_state.setText("Running")
         self.task_state.setProperty("state", "busy")
@@ -4074,12 +4311,16 @@ class ChatPanel(QWidget):
         self.empty_card.setVisible(False)
         if self._active_thought is None:
             card = _ThoughtCard(parent=self.chat_body)
-            idx = max(0, self.chat_layout.count() - 1)
-            if self._active_assistant is not None:
-                bubble_idx = self.chat_layout.indexOf(self._active_assistant)
-                if bubble_idx >= 0:
-                    idx = bubble_idx
-            self.chat_layout.insertWidget(idx, card)
+            if self._active_trace is not None:
+                # D5/G8: reasoning belongs to the turn's execution trace.
+                self._active_trace.add_event(card)
+            else:
+                idx = max(0, self.chat_layout.count() - 1)
+                if self._active_assistant is not None:
+                    bubble_idx = self.chat_layout.indexOf(self._active_assistant)
+                    if bubble_idx >= 0:
+                        idx = bubble_idx
+                self.chat_layout.insertWidget(idx, card)
             self._active_thought = card
         self._active_thought.append_thought(thought_delta)
         self._scroll_chat_to_bottom()
@@ -4242,10 +4483,6 @@ class ChatPanel(QWidget):
         if name == "update_plan" and isinstance(parsed, dict) and parsed.get("steps"):
             self.plan_card.set_steps(parsed["steps"])
             self._add_tool_row("plan", f"{len(parsed['steps'])} steps updated", ok=True)
-        elif name == "spawn_subagents" and isinstance(parsed, dict):
-            subs = parsed.get("subagents") or []
-            names = ", ".join(str(s.get("name", "?")) for s in subs if isinstance(s, dict))
-            self._add_tool_row("spawn_subagents", f"{len(subs)} parallel subagents: {names}", ok=True)
         elif name == "edit_file" and isinstance(parsed, dict):
             path = str(parsed.get("path", "file"))
             old = str(parsed.get("old_text", ""))
@@ -4269,17 +4506,26 @@ class ChatPanel(QWidget):
             parsed = json.loads(result)
         except Exception:
             parsed = None
-        if name == "spawn_subagents" and isinstance(parsed, dict):
-            for sub in parsed.get("results", []):
-                if not isinstance(sub, dict):
-                    continue
-                sub_name = str(sub.get("name", "?"))
-                if sub.get("ok"):
-                    summary = str(sub.get("summary", "")).replace("\n", " ").strip()
-                    self._add_tool_row(f"subagent {sub_name}", summary[:280], ok=True)
-                else:
-                    self._add_tool_row(f"subagent {sub_name}", str(sub.get("error", "failed"))[:280], ok=False)
-            self.activity.emit("done", "Subagents finished", str(parsed.get("completed", 0)))
+        if name == "loop_guard" and isinstance(parsed, dict):
+            repeat = int(parsed.get("repeat", 0))
+            aborted = bool(parsed.get("aborted"))
+            warning = str(parsed.get("warning", "")).replace("\n", " ").strip()
+            self._add_tool_row("Loop guard", warning[:280], ok=False)
+            self.activity.emit(
+                "error" if aborted else "wait",
+                "Loop detected" if aborted else "Loop — changing approach",
+                f"repeat {repeat}/5",
+            )
+            return
+        if name == "verification" and isinstance(parsed, dict):
+            ok = bool(parsed.get("ok"))
+            summary = str(parsed.get("summary", "")).replace("\n", " ").strip()
+            self._last_verification_ok = ok
+            self._add_tool_row("Verification", summary[:280], ok=ok)
+            self.activity.emit(
+                "done" if ok else "error", "Verification", summary[:160]
+            )
+            self._fix_verification_btn.setVisible(not ok)
             return
         if name in ("run_tests", "run_lint") and isinstance(parsed, dict):
             if name == "run_tests":

@@ -10,9 +10,8 @@ import json
 from collections.abc import AsyncIterator
 from typing import Any
 
-import httpx
-
 from aura.ai.base import ChatMessage, ModelInfo, StreamChunk
+from aura.ai.http_pool import get_client
 
 
 def _normalize_v1_base_url(base_url: str) -> str:
@@ -34,10 +33,10 @@ class OllamaOpenAICompatProvider:
         return {"Authorization": "Bearer ollama", "Content-Type": "application/json"}
 
     async def list_models(self) -> list[ModelInfo]:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            r = await client.get(f"{self.base_url}/models", headers=self._headers())
-            r.raise_for_status()
-            data = r.json()
+        client = get_client(self.base_url, 30.0)
+        r = await client.get(f"{self.base_url}/models", headers=self._headers())
+        r.raise_for_status()
+        data = r.json()
         out: list[ModelInfo] = []
         for m in data.get("data", []):
             model_id = str(m.get("id") or "")
@@ -91,66 +90,66 @@ class OllamaOpenAICompatProvider:
         if stream:
             payload["stream_options"] = {"include_usage": True}
         url = f"{self.base_url}/chat/completions"
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            if not stream:
-                r = await client.post(url, json=payload, headers=self._headers())
-                r.raise_for_status()
-                data = r.json()
-                choice = (data.get("choices") or [{}])[0]
-                msg = choice.get("message") or {}
-                yield StreamChunk(
-                    delta=msg.get("content") or "",
-                    done=True,
-                    tool_calls=msg.get("tool_calls") or [],
-                    raw=data,
-                )
-                return
-            async with client.stream("POST", url, json=payload, headers=self._headers()) as r:
-                r.raise_for_status()
-                tool_calls_acc: dict[int, dict[str, Any]] = {}
-                last_evt: dict[str, Any] = {}
-                emitted_done = False
-                async for line in r.aiter_lines():
-                    if not line or not line.startswith("data:"):
-                        continue
-                    raw = line[5:].strip()
-                    if raw == "[DONE]":
-                        if not emitted_done:
-                            ordered = [tool_calls_acc[k] for k in sorted(tool_calls_acc)]
-                            yield StreamChunk(done=True, tool_calls=ordered, raw=last_evt)
-                            emitted_done = True
-                        return
-                    try:
-                        evt = json.loads(raw)
-                    except Exception:
-                        continue
-                    last_evt = evt
-                    choice = (evt.get("choices") or [{}])[0]
-                    delta_obj = choice.get("delta") or {}
-                    delta = delta_obj.get("content") or ""
-                    for tc in delta_obj.get("tool_calls") or []:
-                        if not isinstance(tc, dict):
-                            continue
-                        idx = int(tc.get("index", len(tool_calls_acc)))
-                        acc = tool_calls_acc.setdefault(
-                            idx,
-                            {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
-                        )
-                        if tc.get("id"):
-                            acc["id"] = str(tc["id"])
-                        fn = tc.get("function") or {}
-                        if fn.get("name"):
-                            acc["function"]["name"] += str(fn["name"])
-                        if fn.get("arguments"):
-                            acc["function"]["arguments"] += str(fn["arguments"])
-                    finish = choice.get("finish_reason")
-                    if delta:
-                        yield StreamChunk(delta=delta, done=False, raw=evt)
-                    if finish:
+        client = get_client(self.base_url, self.timeout)
+        if not stream:
+            r = await client.post(url, json=payload, headers=self._headers())
+            r.raise_for_status()
+            data = r.json()
+            choice = (data.get("choices") or [{}])[0]
+            msg = choice.get("message") or {}
+            yield StreamChunk(
+                delta=msg.get("content") or "",
+                done=True,
+                tool_calls=msg.get("tool_calls") or [],
+                raw=data,
+            )
+            return
+        async with client.stream("POST", url, json=payload, headers=self._headers()) as r:
+            r.raise_for_status()
+            tool_calls_acc: dict[int, dict[str, Any]] = {}
+            last_evt: dict[str, Any] = {}
+            emitted_done = False
+            async for line in r.aiter_lines():
+                if not line or not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if raw == "[DONE]":
+                    if not emitted_done:
                         ordered = [tool_calls_acc[k] for k in sorted(tool_calls_acc)]
-                        yield StreamChunk(done=True, tool_calls=ordered, raw=evt)
+                        yield StreamChunk(done=True, tool_calls=ordered, raw=last_evt)
                         emitted_done = True
-                if not emitted_done:
+                    return
+                try:
+                    evt = json.loads(raw)
+                except Exception:
+                    continue
+                last_evt = evt
+                choice = (evt.get("choices") or [{}])[0]
+                delta_obj = choice.get("delta") or {}
+                delta = delta_obj.get("content") or ""
+                for tc in delta_obj.get("tool_calls") or []:
+                    if not isinstance(tc, dict):
+                        continue
+                    idx = int(tc.get("index", len(tool_calls_acc)))
+                    acc = tool_calls_acc.setdefault(
+                        idx,
+                        {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                    )
+                    if tc.get("id"):
+                        acc["id"] = str(tc["id"])
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        acc["function"]["name"] += str(fn["name"])
+                    if fn.get("arguments"):
+                        acc["function"]["arguments"] += str(fn["arguments"])
+                finish = choice.get("finish_reason")
+                if delta:
+                    yield StreamChunk(delta=delta, done=False, raw=evt)
+                if finish:
                     ordered = [tool_calls_acc[k] for k in sorted(tool_calls_acc)]
-                    yield StreamChunk(done=True, tool_calls=ordered, raw=last_evt)
+                    yield StreamChunk(done=True, tool_calls=ordered, raw=evt)
+                    emitted_done = True
+            if not emitted_done:
+                ordered = [tool_calls_acc[k] for k in sorted(tool_calls_acc)]
+                yield StreamChunk(done=True, tool_calls=ordered, raw=last_evt)
 

@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import re
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -29,6 +31,149 @@ from aura.tools.agent_tools import RISKY_TOOLS, TOOL_SCHEMAS, AgentTools, ToolEr
 
 _PARALLEL_READ_TOOLS = frozenset(READ_TOOLS - {"get_command_output"})
 _MAX_PARALLEL_READ_TOOLS = 4
+
+# Per-run execution context. ContextVars instead of instance attributes so
+# concurrent runs each attribute their task records, plan updates and audit
+# entries to their own session instead of clobbering each other.
+_current_session_id_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "aura_current_session_id", default=""
+)
+_current_task_id_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "aura_current_task_id", default=""
+)
+
+_EDIT_TOOLS = ("write_file", "edit_file")
+
+
+_TOOL_CALL_REPAIR_NUDGE = (
+    "Your previous reply contained a tool call but its JSON was malformed and could not be parsed. "
+    "Reply again with ONLY the JSON tool call object — no prose, no markdown fences, no trailing "
+    'commas. Format: {"name": "<tool name>", "arguments": { ... }}'
+)
+
+
+def _repair_json_text(candidate: str) -> str:
+    """Best-effort repair of near-JSON emitted by small local models.
+
+    Only applied when strict parsing already failed, so valid JSON is never
+    touched. Common failures: empty values (``{"arguments": }``), dangling
+    commas, and trailing commas before a closing bracket.
+    """
+    repaired = re.sub(r":\s*(\})", r": {}\1", candidate)  # {"arguments": }
+    repaired = re.sub(r":\s*\]", ": null]", repaired)  # ["a", ]
+    repaired = re.sub(r",\s*([}\]])", r"\1", repaired)  # trailing commas
+    repaired = re.sub(r":\s*,", ": null,", repaired)  # {"a": , "b": 1}
+    return repaired
+
+
+def _strip_tool_call_json(text: str) -> str:
+    """Remove raw JSON tool-call blobs so the chat shows prose only.
+
+    Balanced-brace scan: a {...} block is dropped when it carries tool-call
+    markers ("name" + "arguments", or "function"); all other text is kept.
+    """
+    if not text:
+        return ""
+
+    def _drop_fenced(m: re.Match) -> str:
+        inner = m.group(1)
+        keep = not (
+            ('"name"' in inner and '"arguments"' in inner) or '"function"' in inner
+        )
+        return m.group(0) if keep else ""
+
+    text = re.sub(
+        r"```(?:json)?\s*(.*?)\s*```", _drop_fenced, text, flags=re.DOTALL | re.IGNORECASE
+    )
+
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] == "{":
+            depth = 0
+            j = i
+            in_str = False
+            esc = False
+            while j < n:
+                c = text[j]
+                if in_str:
+                    if esc:
+                        esc = False
+                    elif c == "\\":
+                        esc = True
+                    elif c == '"':
+                        in_str = False
+                else:
+                    if c == '"':
+                        in_str = True
+                    elif c == "{":
+                        depth += 1
+                    elif c == "}":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                j += 1
+            blob = text[i : j + 1]
+            if depth == 0 and (
+                ('"name"' in blob and '"arguments"' in blob) or '"function"' in blob
+            ):
+                i = j + 1
+                continue
+        out.append(text[i])
+        i += 1
+    cleaned = "".join(out)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def _looks_like_broken_tool_call(text: str) -> bool:
+    """Heuristic: the reply tried to be a JSON tool call but failed to parse.
+
+    Only fires when `_parse_tool_calls_from_text` already returned nothing,
+    so anything this function accepts is genuinely unparsable.
+    """
+    stripped = text.strip()
+    if not stripped:
+        return False
+    starts_json = stripped.startswith("{") or stripped.startswith("[")
+    has_fenced_json = bool(re.search(r"```(?:json)?\s*\{", stripped, flags=re.IGNORECASE))
+    if not (starts_json or has_fenced_json):
+        return False
+    return bool(re.search(r'"(?:name|function|arguments)"\s*:', stripped))
+
+
+def _verification_ok(payload: dict[str, Any]) -> bool:
+    """Interpret a run_lint/run_tests result; skipped runners never fail."""
+    if "skipped" in payload:
+        return True
+    if payload.get("error"):
+        return False
+    if "issue_count" in payload:  # lint result
+        return int(payload.get("issue_count") or 0) == 0
+    if "failed" in payload:  # test result
+        return int(payload.get("failed") or 0) == 0 and int(payload.get("errors") or 0) == 0
+    return True
+
+
+def _verification_summary(lint_res: dict[str, Any], tests_res: dict[str, Any], ok: bool) -> str:
+    parts: list[str] = []
+    if "skipped" in lint_res:
+        parts.append(f"lint skipped ({str(lint_res['skipped'])[:80]})")
+    else:
+        parts.append(f"lint: {lint_res.get('issue_count', '?')} issues")
+    if "skipped" in tests_res:
+        parts.append(f"tests skipped ({str(tests_res['skipped'])[:80]})")
+    else:
+        parts.append(
+            f"tests: {tests_res.get('passed', '?')} passed, "
+            f"{tests_res.get('failed', '?')} failed, {tests_res.get('errors', '?')} errors"
+        )
+    prefix = "ALL GREEN" if ok else "FAILURES"
+    return f"{prefix} — {'; '.join(parts)}"
+
+# Context compaction: approximate 4 chars per token; compact above ~24k tokens.
+_COMPACT_CHAR_THRESHOLD = 96_000
+_COMPACT_KEEP_RECENT = 10
 
 _MAX_TOOL_RESULT_CHARS = 14000
 _TOOL_RESULT_FIELD_CAPS = {
@@ -104,12 +249,16 @@ class AgentRuntime:
         deny_patterns: list[str] | None = None,
         memory_context: Callable[[], str] | None = None,
         checkpoint_manager: CheckpointManager | None = None,
+        action_gate: Any | None = None,
+        mcp_manager: Any | None = None,
     ) -> None:
         self.model_manager = model_manager
         self.tools = tools
+        self.mcp_manager = mcp_manager
         self.permission_mode = normalize_mode(permission_mode)
         self.deny_patterns = list(deny_patterns or DEFAULT_DENY_PATTERNS)
         self.memory_context = memory_context
+        self.auto_memory = True
         self._changes: dict[str, dict[str, dict[str, str | None]]] = {}
         self.workspace: WorkspaceManager = tools.workspace
         self.storage = storage
@@ -117,6 +266,7 @@ class AgentRuntime:
         # a budget warning is surfaced through ``on_status``.
         self.usage = usage
         self.checkpoint_manager = checkpoint_manager or CheckpointManager()
+        self.action_gate = action_gate
         self.sessions: dict[str, AgentSession] = {}
         self._cancel_flags: dict[str, bool] = {}
         self._approvals: dict[str, PendingApproval] = {}
@@ -280,12 +430,17 @@ class AgentRuntime:
     def _persist(self, session: AgentSession) -> None:
         if self.storage is None or self.workspace.root is None:
             return
+        # Preserve user-managed metadata (title / pin / archive) across saves.
+        existing = self.storage.load_session(session.id)
         self.storage.save_session(
             SessionRecord(
                 id=session.id,
                 workspace_root=str(self.workspace.root),
                 mode=session.mode.name,
                 messages=[self._message_to_dict(m) for m in session.messages],
+                title=existing.title if existing else "",
+                pinned=existing.pinned if existing else False,
+                archived=existing.archived if existing else False,
             )
         )
 
@@ -317,6 +472,40 @@ class AgentRuntime:
         self.sessions[session.id] = session
         self._cancel_flags[session.id] = False
         return session
+
+    def learn_from_session(self, session_id: str) -> list[str]:
+        """Extract durable conventions from this session's user messages.
+
+        Persists them as per-project learned facts (capped, deduplicated).
+        Returns the list of newly stored facts.
+        """
+        if not self.auto_memory or self.storage is None or self.workspace.root is None:
+            return []
+        session = self.sessions.get(session_id)
+        if session is None:
+            return []
+        from aura.agent.session_memory import extract_conventions
+
+        user_texts = [
+            m.content for m in session.messages if getattr(m, "role", "") == "user" and m.content
+        ]
+        added: list[str] = []
+        try:
+            existing = {
+                rec.content.strip().lower()
+                for rec in self.storage.project_memory(str(self.workspace.root))
+            }
+            for fact in extract_conventions(user_texts):
+                if fact.lower() in existing:
+                    continue
+                if self.storage.add_project_fact(
+                    str(self.workspace.root), "convention", fact, "learned"
+                ):
+                    existing.add(fact.lower())
+                    added.append(fact)
+        except Exception:
+            return added
+        return added
 
     def cancel(self, session_id: str) -> None:
         self._cancel_flags[session_id] = True
@@ -375,8 +564,15 @@ class AgentRuntime:
         prompt = (
             f"{mode.system_prompt}\n\n"
             "Available tools: list_files, get_file_info, read_file, write_file, edit_file, "
-            "delete_file, search_files, search_code, git_status, git_diff, run_command, run_python, run_project, "
-            "get_command_output, stop_command, get_workspace_info.\n"
+            "delete_file, search_files, search_code, git_status, git_diff, git_stage, git_commit, "
+            "git_branch, git_checkout, run_command, run_python, run_project, run_tests, run_lint, "
+            "get_command_output, stop_command, get_workspace_info, update_plan.\n"
+            "Use update_plan to keep a visible 3-8 step plan with statuses (pending/in_progress/done) "
+            "and update it whenever the plan or current step changes. Finish your answer when the "
+            "task is done instead of repeating tool calls.\n"
+            "Git workflow: review changes with git_diff, stage with git_stage, then git_commit with a "
+            "clear conventional message. Never push.\n"
+            "After code changes, verify with run_tests and run_lint and fix reported failures.\n"
             f"Active workspace: {ws}\n"
             f"Mode: {mode.label}. "
             "If a tool returns an error, diagnose and continue or ask the user."
@@ -454,13 +650,133 @@ class AgentRuntime:
                 new_text = old_text
         return old_text, new_text
 
+    def _handle_update_plan(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Persist the agent's task plan onto the active TaskRecord."""
+        task_id = _current_task_id_var.get()
+        steps = args.get("steps") or []
+        if not task_id or self.storage is None:
+            return {"ok": False, "error": "No active task to attach a plan to"}
+        if not isinstance(steps, list) or not steps:
+            return {"ok": False, "error": "steps must be a non-empty list"}
+        try:
+            rec = self.storage.load_task(task_id)
+            if rec is None:
+                return {"ok": False, "error": "Active task not found"}
+            rec.plan_json = json.dumps(steps)
+            if args.get("current_step"):
+                rec.current_step = str(args["current_step"])
+            rec.updated_at = __import__("time").time()
+            self.storage.save_task(rec)
+            done = sum(1 for s in steps if isinstance(s, dict) and s.get("status") == "done")
+            return {
+                "ok": True,
+                "steps": len(steps),
+                "done": done,
+                "current_step": rec.current_step,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    # --- verification gate -------------------------------------------------
+
+    def _auto_verify_enabled(self) -> bool:
+        """Read the auto_verify toggle from AI settings; default on."""
+        try:
+            ai = self.model_manager.config.ai
+        except Exception:
+            return True
+        return bool(getattr(ai, "auto_verify", True))
+
+    def _safe_tool_call(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Run a tool by name, tolerating missing runners (ToolError)."""
+        try:
+            fn = getattr(self.tools, name)
+        except AttributeError:
+            return {"skipped": f"tool {name} not available"}
+        try:
+            result = fn(**args)
+        except ToolError as exc:
+            return {"skipped": str(exc)}
+        except Exception as exc:
+            return {"error": f"{type(exc).__name__}: {exc}"}
+        return result if isinstance(result, dict) else {"raw": result}
+
+    async def _run_verification_gate(
+        self,
+        session: AgentSession,
+        *,
+        on_status: Callable[[str], None] | None = None,
+        on_tool_result: Callable[[str, str], None] | None = None,
+    ) -> None:
+        """After edit tools ran, run lint + tests and feed failures back to the model."""
+        self._emit_status(on_status, "Verification: running checks...")
+        lint_out = await asyncio.to_thread(self._safe_tool_call, "run_lint", {})
+        tests_out = await asyncio.to_thread(self._safe_tool_call, "run_tests", {})
+        ok = _verification_ok(lint_out) and _verification_ok(tests_out)
+        summary = _verification_summary(lint_out, tests_out, ok)
+        payload = json.dumps(
+            {"ok": ok, "lint": lint_out, "tests": tests_out, "summary": summary},
+            default=str,
+        )
+        if on_tool_result is not None:
+            on_tool_result("verification", payload)
+        if ok:
+            self._emit_status(on_status, "Verification passed")
+        else:
+            self._emit_status(on_status, "Verification failed — fixing")
+
+        # Feed the outcome back into the transcript so the next model turn
+        # sees the failures without breaking the tool-message structure.
+        last_tool = next(
+            (m for m in reversed(session.messages) if m.role == "tool"), None
+        )
+        if last_tool is not None:
+            last_tool.content += f"\n\n[auto-verification] {summary}\nFix any reported failures before finishing."
+            self._persist(session)
+
+    def _maybe_compact(self, session: AgentSession, on_status: Callable[[str], None] | None) -> bool:
+        """Summarize-away older tool traffic when the context grows too large.
+
+        Keeps the system prompt and the most recent messages verbatim; older tool
+        results are replaced by short stubs and dangling tool_call entries are
+        cleared so the transcript stays valid for strict providers.
+        """
+        messages = session.messages
+        total = sum(
+            len(m.content or "") + sum(len(json.dumps(tc)) for tc in (m.tool_calls or []))
+            for m in messages
+        )
+        if total < _COMPACT_CHAR_THRESHOLD:
+            return False
+        cutoff = max(1, len(messages) - _COMPACT_KEEP_RECENT)
+        compacted = 0
+        for i in range(1, cutoff):
+            m = messages[i]
+            if m.role == "tool":
+                m.content = f"[compacted: earlier {m.name or 'tool'} result removed to fit context]"
+                compacted += 1
+            elif m.role == "assistant" and m.tool_calls:
+                names = [tc.get("function", {}).get("name", "tool") for tc in m.tool_calls]
+                m.tool_calls = []
+                if not (m.content or "").strip():
+                    m.content = f"[compacted: earlier tool calls ({', '.join(names)}) removed]"
+        if compacted:
+            self._persist(session)
+            self._emit_status(on_status, f"Compacted context ({compacted} older tool results summarized)")
+        return bool(compacted)
+
     def _tool_dispatch(self, name: str, args: dict[str, Any]) -> str:
         try:
-            fn = getattr(self.tools, name, None)
-            if fn is None or name.startswith("_"):
-                result = {"error": f"Unknown tool: {name}"}
+            if name == "update_plan":
+                result = self._handle_update_plan(args)
+            elif name.startswith("mcp_") and self.mcp_manager is not None:
+                result = self.mcp_manager.call_tool(name, args)
             else:
-                result = fn(**args)
+                fn = getattr(self.tools, name, None)
+                if fn is None or name.startswith("_"):
+                    result = {"error": f"Unknown tool: {name}"}
+                else:
+                    result = fn(**args)
         except ToolError as exc:
             result = {"error": str(exc)}
         except Exception as exc:
@@ -477,7 +793,7 @@ class AgentRuntime:
         try:
             if self.storage is not None and self.workspace.root is not None:
                 self.storage.log_audit(
-                    session_id=getattr(self, "_current_session_id", ""),
+                    session_id=_current_session_id_var.get(),
                     tool_name=name,
                     args=redact_tool_args(args),
                     result=result if isinstance(result, dict) else None,
@@ -592,7 +908,10 @@ class AgentRuntime:
             try:
                 obj = json.loads(candidate)
             except Exception:
-                continue
+                try:
+                    obj = json.loads(_repair_json_text(candidate))
+                except Exception:
+                    continue
             items = obj if isinstance(obj, list) else [obj]
             for item in items:
                 if not isinstance(item, dict):
@@ -640,12 +959,51 @@ class AgentRuntime:
         keep_alive: str | int | None = None,
         tools_enabled: bool = True,
     ) -> str:
+        result = await self._run_impl(
+            session_id,
+            user_text,
+            on_delta=on_delta,
+            on_thought=on_thought,
+            on_usage=on_usage,
+            on_status=on_status,
+            on_tool=on_tool,
+            on_tool_result=on_tool_result,
+            on_approval=on_approval,
+            max_steps=max_steps,
+            model_override=model_override,
+            temperature_override=temperature_override,
+            options_override=options_override,
+            keep_alive=keep_alive,
+            tools_enabled=tools_enabled,
+        )
+        self.learn_from_session(session_id)
+        return result
+
+    async def _run_impl(
+        self,
+        session_id: str,
+        user_text: str,
+        *,
+        on_delta: Callable[[str], None] | None = None,
+        on_thought: Callable[[str], None] | None = None,
+        on_usage: Callable[[int, int], None] | None = None,
+        on_status: Callable[[str], None] | None = None,
+        on_tool: Callable[[str, dict[str, Any]], None] | None = None,
+        on_tool_result: Callable[[str, str], None] | None = None,
+        on_approval: Callable[[str, str, dict[str, Any], str, str], None] | None = None,
+        max_steps: int = 20,
+        model_override: str | None = None,
+        temperature_override: float | None = None,
+        options_override: dict[str, Any] | None = None,
+        keep_alive: str | int | None = None,
+        tools_enabled: bool = True,
+    ) -> str:
         session = self.sessions.get(session_id)
         if session is None:
             raise ValueError(f"Unknown session: {session_id}")
         self._cancel_flags[session_id] = False
         self._changes[session_id] = {}
-        self._current_session_id = session_id  # For audit logging
+        _current_session_id_var.set(session_id)  # For audit logging
         session.messages.append(ChatMessage(role="user", content=user_text))
 
         # --- Structured task lifecycle ---------------------------------
@@ -669,6 +1027,7 @@ class AgentRuntime:
         )
         if self.storage is not None:
             self.storage.save_task(task_record)
+        _current_task_id_var.set(task_id)  # For update_plan dispatch
 
         def _update_task_state(state: str, **fields: Any) -> None:
             if self.storage is None:
@@ -709,8 +1068,22 @@ class AgentRuntime:
         }
         effective_role = role_map.get(session.role, "coding_agent")
         active_tools = TOOL_SCHEMAS if tools_enabled else None
+        if active_tools is not None and self.mcp_manager is not None:
+            try:
+                mcp_schemas = self.mcp_manager.schemas()
+            except Exception:
+                mcp_schemas = []
+            if mcp_schemas:
+                active_tools = list(active_tools) + mcp_schemas
 
         final_text = ""
+        # Loop-termination guard: count consecutive identical tool batches.
+        # After 3 identical batches the results carry a change-approach nudge;
+        # at 5 the run aborts instead of burning the step budget in circles.
+        last_batch_sig: tuple[Any, ...] | None = None
+        batch_repeat = 0
+        edited_tools = False
+        repaired_once = False
         _update_task_state("running", current_step="thinking")
         for step in range(max_steps):
             if cancelled():
@@ -720,6 +1093,7 @@ class AgentRuntime:
             self._emit_status(on_status, f"Thinking ({step + 1}/{max_steps})...")
             _update_task_state("running", current_step=f"thinking (step {step + 1}/{max_steps})")
             self._check_budget(on_status)
+            self._maybe_compact(session, on_status)
 
             # --- 1. stream the model's reply ----------------------------
             assistant_text = ""
@@ -774,15 +1148,43 @@ class AgentRuntime:
                     normalized = text_tool_calls
                     # Keep transcript clean when model emitted raw JSON tool calls.
                     assistant_text = ""
+            if (
+                not normalized
+                and assistant_text
+                and not repaired_once
+                and _looks_like_broken_tool_call(assistant_text)
+            ):
+                # Malformed tool-call repair (P0-2): give the model one retry
+                # with an explicit format nudge before falling back to prose.
+                repaired_once = True
+                self._emit_status(on_status, "Malformed tool call — asking model to retry")
+                session.messages.append(ChatMessage(role="assistant", content=assistant_text))
+                session.messages.append(ChatMessage(role="user", content=_TOOL_CALL_REPAIR_NUDGE))
+                self._persist(session)
+                continue
             raw_calls = [t["raw"] for t in normalized] if normalized else []
             session.messages.append(
                 ChatMessage(role="assistant", content=assistant_text, tool_calls=raw_calls)
             )
             self._persist(session)
             if assistant_text:
+                if _looks_like_broken_tool_call(assistant_text):
+                    prose = _strip_tool_call_json(assistant_text)
+                    if not prose:
+                        prose = (
+                            "The model tried to issue tool calls but the output was malformed, "
+                            "so no actions were executed from that reply. Rephrase the request "
+                            "or try again."
+                        )
+                    assistant_text = prose
                 final_text += assistant_text
 
             if not normalized:
+                # --- 3. verification gate: lint + tests after edits --------
+                if edited_tools and active_tools is not None and self._auto_verify_enabled():
+                    await self._run_verification_gate(
+                        session, on_status=on_status, on_tool_result=on_tool_result
+                    )
                 if on_usage is not None and (total_prompt_tokens or total_eval_tokens):
                     on_usage(total_prompt_tokens, total_eval_tokens)
                 self._emit_status(on_status, "Ready")
@@ -802,6 +1204,78 @@ class AgentRuntime:
                 return final_text
 
             # --- 3. execute the requested tools ------------------------
+            batch_sig = tuple(
+                (tc["name"], json.dumps(tc["args"], sort_keys=True, default=str))
+                for tc in normalized
+            )
+            if batch_sig == last_batch_sig:
+                batch_repeat += 1
+            else:
+                last_batch_sig = batch_sig
+                batch_repeat = 1
+            if batch_repeat >= 5:
+                _update_task_state(
+                    "failed",
+                    failure_reason=f"Loop detected: identical tool batch repeated {batch_repeat} times",
+                )
+                self._emit_status(on_status, "Stopped (loop detected)")
+                if on_tool_result is not None:
+                    on_tool_result(
+                        "loop_guard",
+                        json.dumps(
+                            {
+                                "aborted": True,
+                                "repeat": batch_repeat,
+                                "warning": (
+                                    "Run stopped: the agent repeated the same tool batch "
+                                    f"{batch_repeat} times without progress."
+                                ),
+                            }
+                        ),
+                    )
+                return final_text + "\n[stopped: the agent repeated the same tool calls without progress]"
+            if batch_repeat == 3:
+                # Loop-guard UX (P0-3): surface the silent nudge as a visible
+                # status + event instead of only whispering to the model.
+                self._emit_status(on_status, "Loop detected — changing approach (repeat 3/5)")
+                if on_tool_result is not None:
+                    on_tool_result(
+                        "loop_guard",
+                        json.dumps(
+                            {
+                                "aborted": False,
+                                "repeat": batch_repeat,
+                                "warning": (
+                                    "The agent repeated the same tool batch 3 times in a row; "
+                                    "a change-approach warning was injected into the tool results."
+                                ),
+                            }
+                        ),
+                    )
+            loop_nudge = (
+                {
+                    "loop_warning": (
+                        f"This exact tool batch has run {batch_repeat} times in a row. "
+                        "Do not repeat it: change approach, inspect the result above, "
+                        "or finish with a summary of what is done and what is blocked."
+                    )
+                }
+                if batch_repeat >= 3
+                else None
+            )
+
+            def _with_nudge(result_str: str) -> str:
+                if not loop_nudge:
+                    return result_str
+                try:
+                    parsed = json.loads(result_str)
+                except Exception:
+                    parsed = {"output": result_str[:2000]}
+                if isinstance(parsed, dict):
+                    parsed["loop_warning"] = loop_nudge["loop_warning"]
+                    return json.dumps(parsed)
+                return json.dumps({"loop_warning": loop_nudge["loop_warning"], "output": result_str[:2000]})
+
             allowed = session.mode.allowed_tools
             can_parallelize_reads = len(normalized) > 1 and all(
                 tc["name"] in _PARALLEL_READ_TOOLS
@@ -843,7 +1317,9 @@ class AgentRuntime:
                     *(dispatch_read(tc) for tc in normalized)
                 )
                 for tc, result in zip(normalized, results, strict=True):
-                    self._append_tool_message(session, tc["id"], tc["name"], result)
+                    self._append_tool_message(
+                        session, tc["id"], tc["name"], _with_nudge(result)
+                    )
                 continue
 
             for tc in normalized:
@@ -858,7 +1334,8 @@ class AgentRuntime:
 
                 # Mode-based tool restriction.
                 allowed = session.mode.allowed_tools
-                if allowed is not None and name not in allowed:
+                is_mcp_tool = name.startswith("mcp_") and self.mcp_manager is not None
+                if allowed is not None and name not in allowed and not is_mcp_tool:
                     result = json.dumps(
                         {"error": f"Tool '{name}' is not allowed in {session.mode.label} mode"}
                     )
@@ -869,6 +1346,12 @@ class AgentRuntime:
 
                 # Permission policy: ordinary local work may run automatically.
                 decision = decide(self.permission_mode, name, args, self.deny_patterns)
+
+                # MCP tools from trusted servers skip per-call approval; others
+                # always ask in supervised/trusted modes (decide() treats
+                # unknown names as "ask").
+                if is_mcp_tool and self.mcp_manager.is_trusted(name):
+                    decision = "allow"
 
                 if decision == "deny":
                     result = json.dumps(
@@ -895,6 +1378,43 @@ class AgentRuntime:
                         self._append_tool_message(session, call_id, name, result)
                         continue
                     if cmd_decision == "ask":
+                        decision = "ask"
+
+                # AI action oversight: the backend model reviews every action
+                # before it runs; its verdict can block, proceed, or escalate
+                # to the user-approval dialog below.
+                if self.action_gate is not None and decision != "deny":
+                    from aura.agent.oversight import ActionGate, ActionProposal
+
+                    goal = next(
+                        (m.content for m in session.messages if m.role == "user" and m.content),
+                        "",
+                    )
+                    proposal = ActionProposal(
+                        tool=name,
+                        args_summary=ActionGate.summarize_args(args),
+                        goal=goal,
+                        backend="runtime",
+                        risk=ActionGate.classify_risk(tool=name),
+                    )
+                    gate_decision = await self.action_gate.review(proposal)
+                    self._emit_status(
+                        on_status,
+                        f"Oversight ({gate_decision.reviewed_by}): "
+                        f"{gate_decision.verdict} — {gate_decision.reason}",
+                    )
+                    if gate_decision.verdict == "deny":
+                        result = json.dumps(
+                            {
+                                "error": f"Action blocked by AI oversight: {gate_decision.reason}",
+                                "tool": name,
+                            }
+                        )
+                        if on_tool_result is not None:
+                            on_tool_result(name, result)
+                        self._append_tool_message(session, call_id, name, result)
+                        continue
+                    if gate_decision.verdict == "ask_user":
                         decision = "ask"
 
                 if decision == "ask" or name in RISKY_TOOLS and self.permission_mode == "supervised":
@@ -943,9 +1463,23 @@ class AgentRuntime:
                 self._emit_status(on_status, f"Tool: {name}")
                 result = await asyncio.to_thread(self._tool_dispatch, name, args)
                 self._record_change(session_id, name, result)
+                if name in _EDIT_TOOLS:
+                    try:
+                        _parsed_result = json.loads(result)
+                    except Exception:
+                        _parsed_result = None
+                    if not (isinstance(_parsed_result, dict) and _parsed_result.get("error")):
+                        edited_tools = True
+                result = _with_nudge(result)
                 if on_tool_result is not None:
                     on_tool_result(name, result)
                 self._append_tool_message(session, call_id, name, result)
+
+        # --- 3. verification gate (max-steps exit): lint + tests after edits ---
+        if edited_tools and active_tools is not None and self._auto_verify_enabled():
+            await self._run_verification_gate(
+                session, on_status=on_status, on_tool_result=on_tool_result
+            )
 
         self._persist(session)
         _update_task_state(
@@ -963,6 +1497,7 @@ class AgentRuntime:
         user_prompt: str,
         *,
         on_delta: Callable[[str], None] | None = None,
+        options: dict[str, Any] | None = None,
     ) -> str:
         """Run a focused single-turn helper using a specialized ModelManager role."""
         messages = [
@@ -971,7 +1506,7 @@ class AgentRuntime:
         ]
         parts: list[str] = []
         async for chunk in self.model_manager.chat(
-            messages, tools=None, stream=True, role=role
+            messages, tools=None, stream=True, role=role, options=options
         ):
             if chunk.error:
                 raise AgentExecutionError(chunk.error)
@@ -994,7 +1529,14 @@ class AgentRuntime:
         )
         user = raw if not safe_summary else f"Workspace context:\n{safe_summary[:1200]}\n\nDraft prompt:\n{raw}"
         try:
-            enhanced = await self.run_role_helper("prompt_enhancement", system, user)
+            # Bounded rewrite: a prompt enhancement should never pay for a
+            # full-size generation before the real agent run starts.
+            enhanced = await self.run_role_helper(
+                "prompt_enhancement",
+                system,
+                user,
+                options={"num_predict": 400},
+            )
             if enhanced:
                 return enhanced
         except Exception:
