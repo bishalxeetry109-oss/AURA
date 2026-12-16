@@ -92,8 +92,6 @@ def test_context_sidebar_shows_real_project_and_files(qapp, tmp_path: Path) -> N
     assert "OPEN FILES" in texts
 
     win._select_workspace("agent")
-    assert win.chat_panel.agent_combo.count() == 2
-    assert win.chat_panel.agent_combo.itemData(0) == "kilo"
     texts = win.context_sidebar.label_texts()
     assert "AGENT STATUS" in texts
     assert "MODE" in texts

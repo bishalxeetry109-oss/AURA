@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import time
 import uuid
@@ -11,6 +12,9 @@ from pathlib import Path
 from typing import Any
 
 from aura.core.config import data_dir
+
+# Cap on auto-learned (source='learned') facts kept per project.
+_MAX_LEARNED_FACTS = 200
 
 # Migration 1 — original schema.
 _SCHEMA_V1 = """
@@ -158,6 +162,15 @@ CREATE INDEX IF NOT EXISTS idx_agent_changes_status
     ON agent_changes(status);
 """
 
+# Migration 7 — session organisation metadata (web parity: sessions manager).
+_SCHEMA_V7 = """
+ALTER TABLE sessions ADD COLUMN title TEXT NOT NULL DEFAULT '';
+ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_sessions_root_updated
+    ON sessions(workspace_root, updated_at DESC);
+"""
+
 MIGRATIONS: list[tuple[int, str]] = [
     (1, _SCHEMA_V1),
     (2, _SCHEMA_V2),
@@ -165,6 +178,7 @@ MIGRATIONS: list[tuple[int, str]] = [
     (4, _SCHEMA_V4),
     (5, _SCHEMA_V5),
     (6, _SCHEMA_V6),
+    (7, _SCHEMA_V7),
 ]
 LATEST_VERSION = MIGRATIONS[-1][0]
 
@@ -200,6 +214,9 @@ class SessionRecord:
     mode: str
     messages: list[dict[str, Any]] = field(default_factory=list)
     updated_at: float = 0.0
+    title: str = ""
+    pinned: bool = False
+    archived: bool = False
 
 
 @dataclass
@@ -318,12 +335,35 @@ class Storage:
                 try:
                     conn.execute("BEGIN")
                     for statement in _split_statements(script):
+                        if self._column_already_present(conn, statement):
+                            continue
                         conn.execute(statement)
                     conn.execute(f"PRAGMA user_version = {version}")
                     conn.commit()
                 except Exception:
                     conn.rollback()
                     raise
+
+    @staticmethod
+    def _column_already_present(conn: sqlite3.Connection, statement: str) -> bool:
+        """Skip ADD COLUMN statements whose column already exists.
+
+        Keeps migrations idempotent when user_version is rewound on a
+        database whose schema is already current (see test_storage).
+        """
+        match = re.match(
+            r"ALTER\s+TABLE\s+(\S+)\s+ADD\s+COLUMN\s+(\S+)",
+            statement,
+            re.IGNORECASE,
+        )
+        if not match:
+            return False
+        table, column = match.group(1), match.group(2).strip('"').strip("'")
+        existing = {
+            row[1]
+            for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        return column in existing
 
     @property
     def schema_version(self) -> int:
@@ -336,12 +376,18 @@ class Storage:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO sessions (id, workspace_root, mode, created_at, updated_at, messages_json)
-                VALUES (:id, :ws, :mode, :now, :now, :msgs)
+                INSERT INTO sessions (
+                    id, workspace_root, mode, created_at, updated_at, messages_json,
+                    title, pinned, archived
+                )
+                VALUES (:id, :ws, :mode, :now, :now, :msgs, :title, :pinned, :archived)
                 ON CONFLICT(id) DO UPDATE SET
                     mode = excluded.mode,
                     updated_at = excluded.updated_at,
-                    messages_json = excluded.messages_json
+                    messages_json = excluded.messages_json,
+                    title = excluded.title,
+                    pinned = excluded.pinned,
+                    archived = excluded.archived
                 """,
                 {
                     "id": record.id,
@@ -349,14 +395,17 @@ class Storage:
                     "mode": record.mode,
                     "now": time.time(),
                     "msgs": json.dumps(record.messages, ensure_ascii=False),
+                    "title": record.title,
+                    "pinned": int(record.pinned),
+                    "archived": int(record.archived),
                 },
             )
 
     def load_session(self, session_id: str) -> SessionRecord | None:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT id, workspace_root, mode, messages_json, updated_at "
-                "FROM sessions WHERE id = ?",
+                "SELECT id, workspace_root, mode, messages_json, updated_at, "
+                "title, pinned, archived FROM sessions WHERE id = ?",
                 (session_id,),
             ).fetchone()
         if row is None:
@@ -367,12 +416,16 @@ class Storage:
             mode=row[2],
             messages=json.loads(row[3] or "[]"),
             updated_at=row[4],
+            title=row[5] if len(row) > 5 else "",
+            pinned=bool(row[6]) if len(row) > 6 else False,
+            archived=bool(row[7]) if len(row) > 7 else False,
         )
 
     def list_sessions(self, workspace_root: str) -> list[SessionRecord]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, workspace_root, mode, messages_json, updated_at FROM sessions "
+                "SELECT id, workspace_root, mode, messages_json, updated_at, "
+                "title, pinned, archived FROM sessions "
                 "WHERE workspace_root = ? ORDER BY updated_at DESC",
                 (workspace_root,),
             ).fetchall()
@@ -383,9 +436,30 @@ class Storage:
                 mode=r[2],
                 messages=json.loads(r[3] or "[]"),
                 updated_at=r[4],
+                title=r[5] if len(r) > 5 else "",
+                pinned=bool(r[6]) if len(r) > 6 else False,
+                archived=bool(r[7]) if len(r) > 7 else False,
             )
             for r in rows
         ]
+
+    def set_session_pinned(self, session_id: str, pinned: bool) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE sessions SET pinned = ? WHERE id = ?", (int(pinned), session_id)
+            )
+
+    def set_session_archived(self, session_id: str, archived: bool) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE sessions SET archived = ? WHERE id = ?", (int(archived), session_id)
+            )
+
+    def rename_session(self, session_id: str, title: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE sessions SET title = ? WHERE id = ?", (title.strip(), session_id)
+            )
 
     def delete_session(self, session_id: str) -> None:
         with self._connect() as conn:
@@ -741,6 +815,61 @@ class Storage:
     def clear_project_memory(self, project_root: str) -> int:
         with self._connect() as conn:
             cur = conn.execute("DELETE FROM project_memory WHERE project_root = ?", (project_root,))
+        return int(cur.rowcount or 0)
+
+    def add_project_fact(self, project_root: str, kind: str, content: str, source: str) -> bool:
+        """Insert one fact unless an identical fact already exists for the project.
+
+        Returns True when a new row was written. Learned facts are capped per
+        project; once the cap is reached the oldest learned fact is replaced.
+        """
+        import time
+        import uuid
+
+        content = (content or "").strip()
+        if not content:
+            return False
+        with self._connect() as conn:
+            dup = conn.execute(
+                "SELECT 1 FROM project_memory WHERE project_root = ? AND lower(content) = lower(?)",
+                (project_root, content),
+            ).fetchone()
+            if dup is not None:
+                return False
+            learned_count = conn.execute(
+                "SELECT COUNT(*) FROM project_memory WHERE project_root = ? AND source = 'learned'",
+                (project_root,),
+            ).fetchone()[0]
+            if source == "learned" and learned_count >= _MAX_LEARNED_FACTS:
+                conn.execute(
+                    "DELETE FROM project_memory WHERE id IN ("
+                    "SELECT id FROM project_memory WHERE project_root = ? AND source = 'learned' "
+                    "ORDER BY created_at LIMIT ?)",
+                    (project_root, learned_count - _MAX_LEARNED_FACTS + 1),
+                )
+            conn.execute(
+                "INSERT INTO project_memory "
+                "(id, project_root, kind, content, source, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (uuid.uuid4().hex, project_root, kind, content, source, time.time(), time.time()),
+            )
+        return True
+
+    def forget_learned_facts(self, project_root: str, keyword: str = "") -> int:
+        """Delete learned facts for a project, optionally filtered by keyword."""
+        if keyword:
+            with self._connect() as conn:
+                cur = conn.execute(
+                    "DELETE FROM project_memory WHERE project_root = ? AND source = 'learned' "
+                    "AND content LIKE ?",
+                    (project_root, f"%{keyword}%"),
+                )
+        else:
+            with self._connect() as conn:
+                cur = conn.execute(
+                    "DELETE FROM project_memory WHERE project_root = ? AND source = 'learned'",
+                    (project_root,),
+                )
         return int(cur.rowcount or 0)
 
     # -- tasks ----------------------------------------------------------

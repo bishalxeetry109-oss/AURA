@@ -34,6 +34,31 @@ def test_output_panel(qapp):
     panel.close()
 
 
+def test_checks_panel_parses_and_emits(qapp, tmp_path):
+    from aura.ui.widgets.checks_panel import ChecksPanel
+
+    panel = ChecksPanel()
+    panel.set_cwd(str(tmp_path))
+    panel._on_check_finished("git status --short", 0, 0.01, "src/a.py:3:1: error: boom\n")
+    assert "boom" in panel.result_view.toPlainText()
+    assert panel.diagnostics_tree.topLevelItemCount() == 1
+    assert panel.fix_btn.isEnabled()
+
+    opened: list[tuple[str, int]] = []
+    panel.file_open_requested.connect(lambda p, ln: opened.append((p, ln)))
+    panel._open_diagnostic(panel.diagnostics_tree.topLevelItem(0), 0)
+    assert opened == [("src/a.py", 3)]
+
+    fixes: list[str] = []
+    panel.fix_requested.connect(lambda text: fixes.append(text))
+    panel._request_fix()
+    assert fixes and "boom" in fixes[0]
+
+    # A non-allowlisted binary is refused without spawning a process.
+    assert panel.run_command("rm -rf /") is False
+    panel.close()
+
+
 def test_search_panel(qapp, tmp_path):
     (tmp_path / "a.txt").write_text("needle here\n", encoding="utf-8")
     panel = SearchPanel()

@@ -5,10 +5,12 @@ keeps only Kilo's legacy text-streaming path for versions without ACP.
 """
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -19,6 +21,43 @@ from aura.integrations.kilo_process import (
 )
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+# Every probe here spawns the Node CLI (0.5-3s each); settings screens would
+# otherwise pay 2-4 cold starts per refresh. Results are cached per resolved
+# binary until the TTL expires or the binary's mtime changes (Kilo upgrade).
+_DISCOVERY_TTL_SECONDS = 300.0
+_status_cache: dict[str, tuple[float, float, KiloStatus]] = {}
+_models_cache: dict[str, tuple[float, float, list[str]]] = {}
+_cache_lock = threading.Lock()
+
+
+def _binary_mtime(path: str) -> float:
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
+
+
+def _cache_get(cache: dict, path: str):
+    now = time.monotonic()
+    with _cache_lock:
+        entry = cache.get(path)
+        if entry is None:
+            return None
+        deadline, mtime, value = entry
+        if now > deadline or _binary_mtime(path) != mtime:
+            cache.pop(path, None)
+            return None
+        return value
+
+
+def _cache_put(cache: dict, path: str, value) -> None:
+    with _cache_lock:
+        cache[path] = (
+            time.monotonic() + _DISCOVERY_TTL_SECONDS,
+            _binary_mtime(path),
+            value,
+        )
 
 
 def strip_ansi(text: str) -> str:
@@ -49,6 +88,15 @@ class KiloCLI:
         path = shutil.which(self.binary)
         if not path:
             return KiloStatus(False, error="kilo command not found in PATH")
+        cached = _cache_get(_status_cache, path)
+        if cached is not None:
+            return cached
+        result = self._status_uncached(path, timeout)
+        if result.available:
+            _cache_put(_status_cache, path, result)
+        return result
+
+    def _status_uncached(self, path: str, timeout: float) -> KiloStatus:
         try:
             proc = subprocess.run(
                 [*self._command(path), "--version"],
@@ -90,6 +138,15 @@ class KiloCLI:
         path = shutil.which(self.binary)
         if not path:
             return []
+        cached = _cache_get(_models_cache, path)
+        if cached is not None:
+            return cached
+        result = self._available_models_uncached(path, timeout)
+        if result:
+            _cache_put(_models_cache, path, result)
+        return result
+
+    def _available_models_uncached(self, path: str, timeout: float) -> list[str]:
         try:
             proc = subprocess.run(
                 [*self._command(path), "models"],

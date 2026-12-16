@@ -1,7 +1,6 @@
 """Unit tests for Kali IDE Master Upgrade (Kilo skills discovery, prompt redaction, runtime integration)."""
 from __future__ import annotations
 
-import asyncio
 import sys
 import tempfile
 import types
@@ -72,18 +71,7 @@ except ModuleNotFoundError:
     _kr_stub.delete_password = lambda *a, **kw: None  # type: ignore[attr-defined]
     sys.modules["keyring"] = _kr_stub
 
-from aura.agent.modes import get_mode
-from aura.agent.runtime import AgentRuntime
-from aura.ai.base import StreamChunk
-from aura.core.workspace import WorkspaceManager
 from aura.integrations.kilo_config import discover_skills
-from aura.tools.agent_tools import AgentTools
-
-
-class _OfflineManager:
-    async def chat(self, messages, **kwargs):
-        raise RuntimeError("offline")
-        yield StreamChunk(delta="")  # pragma: no cover
 
 
 class MasterUpgradePythonTests(unittest.TestCase):
@@ -118,49 +106,6 @@ class MasterUpgradePythonTests(unittest.TestCase):
             self.assertIn(("project", "refactor-guard", "Verify module contracts before editing"), names)
             self.assertIn(("project", "quick-lint", "Run fast lint pass on changed files."), names)
             self.assertIn(("global", "global-audit", "Global security checklist"), names)
-
-    def test_default_system_includes_skills_and_redacts_secrets(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / ".kilorules").write_text("Always use API_KEY=sk-1234567890abcdef12345678\n", encoding="utf-8")
-            skill_md = root / ".kilocode" / "skills" / "secure-patch" / "SKILL.md"
-            skill_md.parent.mkdir(parents=True, exist_ok=True)
-            skill_md.write_text(
-                "---\nname: secure-patch\ndescription: Never leak Bearer secret-token-abcdef1234\n---\n",
-                encoding="utf-8",
-            )
-
-            ws = WorkspaceManager()
-            ws.open(root)
-            rt = AgentRuntime(
-                _OfflineManager(),
-                AgentTools(ws),
-                memory_context=lambda: "ghp_abcdefghijklmnopqrstuvwxyz123456 found in notes",
-            )
-            with patch("pathlib.Path.home", return_value=root / "home"):
-                prompt = rt._default_system(get_mode("code"))
-
-            self.assertIn("Workspace instruction files detected:", prompt)
-            self.assertIn("Workspace Kilo skills available:", prompt)
-            self.assertIn("secure-patch", prompt)
-            self.assertNotIn("sk-1234567890abcdef12345678", prompt)
-            self.assertNotIn("secret-token-abcdef1234", prompt)
-            self.assertNotIn("ghp_abcdefghijklmnopqrstuvwxyz123456", prompt)
-
-    def test_enhance_prompt_fallback_redacts_secrets_in_context(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            ws = WorkspaceManager()
-            ws.open(Path(tmp))
-            rt = AgentRuntime(_OfflineManager(), AgentTools(ws))
-            enhanced = asyncio.run(
-                rt.enhance_prompt(
-                    "Audit workspace helper",
-                    "Bearer super_secret_token_99887766 in config",
-                )
-            )
-            self.assertIn("Goal:\nAudit workspace helper", enhanced)
-            self.assertNotIn("super_secret_token_99887766", enhanced)
-
 
 if __name__ == "__main__":
     unittest.main()

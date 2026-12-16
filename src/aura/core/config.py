@@ -64,12 +64,19 @@ class AISettings(BaseModel):
     # Local Ollama/Kilo model limits (used when writing Kilo config).
     ollama_context_tokens: int = 32768
     ollama_output_tokens: int = 8192
+    # How long Ollama keeps the model in VRAM/RAM after the last request.
+    # Reloading a model costs tens of seconds; "30m" keeps it warm across
+    # agent steps, verification gates and subagent bursts. "0" unloads fast.
+    ollama_keep_alive: str = "30m"
     # Optional role assignments (model IDs/names). Empty means use active model.
     role_coding_agent: str = ""
     role_fast_assistant: str = ""
     role_code_review: str = ""
     role_prompt_enhancement: str = ""
     role_documentation: str = ""
+    # Verification gate: after the agent edits files, automatically run lint
+    # and tests and feed failures back to the model so it fixes them.
+    auto_verify: bool = True
 
 
 class ApprovalSettings(BaseModel):

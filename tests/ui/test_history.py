@@ -1,6 +1,7 @@
 """UI tests for loading a stored session and the history dialog."""
 from __future__ import annotations
 
+import json
 import threading
 import time
 from pathlib import Path
@@ -13,8 +14,6 @@ try:
 except Exception:
     pytest.skip("No Qt binding available", allow_module_level=True)
 
-from aura.agent.runtime import AgentRuntime
-from aura.core.workspace import WorkspaceManager
 from aura.integrations.kilo_acp import (
     ACPOption,
     AgentMessageDelta,
@@ -24,21 +23,9 @@ from aura.integrations.kilo_acp import (
 )
 from aura.integrations.kilo_cli import KiloCLI
 from aura.storage.db import KiloSessionRecord, SessionRecord, Storage
-from aura.tools.agent_tools import AgentTools
 from aura.ui.dialogs.history_dialog import HistoryDialog, session_title
 from aura.ui.qt import QTimer
 from aura.ui.widgets.chat_panel import ChatPanel, KiloWorker
-
-
-class _NoModel:
-    async def chat(self, *args, **kwargs):
-        raise AssertionError("model must not be called")
-
-
-def _runtime(tmp_path: Path, storage: Storage) -> AgentRuntime:
-    workspace = WorkspaceManager()
-    workspace.open(tmp_path)
-    return AgentRuntime(_NoModel(), AgentTools(workspace), storage=storage)
 
 
 def _saved(storage: Storage, root: Path, session_id: str = "h1") -> SessionRecord:
@@ -57,23 +44,8 @@ def _saved(storage: Storage, root: Path, session_id: str = "h1") -> SessionRecor
     return record
 
 
-def test_chat_panel_loads_saved_transcript(qapp, tmp_path: Path) -> None:
-    storage = Storage(tmp_path / "state.db")
-    runtime = _runtime(tmp_path, storage)
-    record = _saved(storage, tmp_path)
-    panel = ChatPanel(runtime)
-    assert panel.load_session(record.id)
-    text = panel.transcript.toPlainText()
-    assert "Fix the login bug" in text
-    assert "I patched it." in text
-    assert panel.session.id == record.id
-    assert panel.mode_combo.currentText() == "Code"
-    panel.close()
-
-
-def test_chat_panel_renders_kilo_acp_messages_and_tool_results(qapp, tmp_path: Path) -> None:
-    runtime = _runtime(tmp_path, Storage(tmp_path / "state.db"))
-    panel = ChatPanel(runtime)
+def test_chat_panel_renders_kilo_acp_messages_and_tool_results(qapp, app_state) -> None:
+    panel = ChatPanel(app_state)
 
     panel._on_kilo_event(
         AgentMessageDelta("kilo-session", "I will run the focused test.")
@@ -102,9 +74,8 @@ def test_chat_panel_renders_kilo_acp_messages_and_tool_results(qapp, tmp_path: P
     panel.close()
 
 
-def test_chat_panel_lists_and_selects_saved_kilo_sessions(qapp, tmp_path: Path) -> None:
-    storage = Storage(tmp_path / "state.db")
-    runtime = _runtime(tmp_path, storage)
+def test_chat_panel_lists_and_selects_saved_kilo_sessions(qapp, app_state, tmp_path: Path) -> None:
+    storage = app_state.storage
     project_id = storage.get_or_create_project_id(str(tmp_path))
     storage.save_kilo_session(
         KiloSessionRecord(
@@ -115,7 +86,7 @@ def test_chat_panel_lists_and_selects_saved_kilo_sessions(qapp, tmp_path: Path) 
             status="completed",
         )
     )
-    panel = ChatPanel(runtime)
+    panel = ChatPanel(app_state)
 
     panel._refresh_kilo_session_choices()
     panel.kilo_session_combo.setCurrentIndex(1)
@@ -127,11 +98,10 @@ def test_chat_panel_lists_and_selects_saved_kilo_sessions(qapp, tmp_path: Path) 
 
 
 def test_kilo_permission_audit_does_not_store_raw_tool_input(
-    qapp, tmp_path: Path
+    qapp, app_state
 ) -> None:
-    storage = Storage(tmp_path / "state.db")
-    runtime = _runtime(tmp_path, storage)
-    panel = ChatPanel(runtime)
+    storage = app_state.storage
+    panel = ChatPanel(app_state)
     request = PermissionRequest(
         request_id="permission-1",
         session_id="kilo-s1",
@@ -177,10 +147,10 @@ def test_kilo_worker_keeps_qt_event_loop_responsive(qapp) -> None:
         def get_auth_status(self):
             raise AssertionError("unsupported auth status must not be queried")
 
-        def create_session(self, _cwd):
+        def create_session(self, _cwd, **_kwargs):
             return {"sessionId": "kilo-s1"}
 
-        def set_model(self, _session_id, _model):
+        def set_model(self, _session_id, _model, **_kwargs):
             return {"sessionId": "kilo-s1"}
 
         def send_prompt(self, session_id, _prompt):
@@ -240,4 +210,161 @@ def test_history_dialog_empty_without_project(qapp, tmp_path: Path) -> None:
     dialog = HistoryDialog(Storage(tmp_path / "state.db"), "")
     assert dialog.table.rowCount() == 0
     assert "Open a project" in dialog.note.text()
+    dialog.close()
+
+
+def test_budget_chip_tracks_attachments_history_and_thresholds(qapp, app_state) -> None:
+    panel = ChatPanel(app_state)
+    assert hasattr(panel, "budget_chip")
+    # Empty session, empty draft: zero tokens, no state colour.
+    assert panel.budget_chip.text() == "~0 tok (0%)"
+    assert panel.budget_chip.property("state") == ""
+
+    # Attachments are capped at 16k chars each: 40k chars -> 4,000 tokens (12%).
+    panel.attach_context("File: big.py", "x" * 40_000)
+    assert "4k" in panel.budget_chip.text()
+    assert panel.budget_chip.property("state") == ""
+
+    # Shrink the window to 16k and pile up attachments: 12k of 16k = 73% -> warn.
+    panel.ctx_combo.setCurrentIndex(1)
+    panel.attach_context("File: mid.py", "y" * 40_000)
+    panel.attach_context("File: more.py", "z" * 40_000)
+    assert panel.budget_chip.text().startswith("~12")
+    assert panel.budget_chip.property("state") == "warn"
+
+    # Draft text counts too: 400 chars -> 100 tokens (12k + 100 -> "12.1k").
+    panel.input.setPlainText("w" * 400)
+    assert "12.1k" in panel.budget_chip.text()
+    panel.close()
+
+
+def test_permission_combo_emits_and_syncs_without_loop(qapp, app_state) -> None:
+    panel = ChatPanel(app_state)
+    assert panel.permission_combo.count() == 3
+    assert panel.permission_combo.itemData(0) == "supervised"
+
+    received: list[str] = []
+    panel.permission_mode_changed.connect(received.append)
+    panel.permission_combo.setCurrentIndex(2)  # user picks "Advanced"
+    assert received == ["advanced"]
+
+    # Programmatic sync must not re-emit.
+    panel.set_permission_mode("trusted")
+    assert panel.permission_combo.currentData() == "trusted"
+    assert received == ["advanced"]
+    panel.close()
+
+
+def test_followup_bar_shows_after_completion_and_prefills(qapp, app_state) -> None:
+    panel = ChatPanel(app_state)
+    panel.show()
+    qapp.processEvents()
+    assert not panel.followup_bar.isVisible()
+
+    panel._finish_task("Completed")
+    assert panel.followup_bar.isVisible()
+
+    # Clicking the "Add unit tests" chip prefills the composer.
+    from aura.ui.qt import QPushButton
+
+    chips = [
+        b for b in panel.followup_bar.findChildren(QPushButton) if b.text() == "Add unit tests"
+    ]
+    assert len(chips) == 1
+    chips[0].click()
+    assert "unit tests" in panel.input.toPlainText()
+
+    # A stopped turn and a new chat both hide the bar again.
+    panel._finish_task("Failed")
+    assert not panel.followup_bar.isVisible()
+    panel._finish_task("Completed")
+    panel.clear_chat()
+    assert not panel.followup_bar.isVisible()
+    panel.close()
+
+
+def test_history_dialog_pin_archive_rename_fork(qapp, tmp_path: Path) -> None:
+    storage = Storage(tmp_path / "state.db")
+    _saved(storage, tmp_path, "h1")
+    dialog = HistoryDialog(storage, str(tmp_path))
+    assert dialog.table.rowCount() == 1
+    dialog.table.selectRow(0)
+
+    # Pin → title gets the pin marker and the button flips to "Unpin".
+    dialog.pin_btn.click()
+    assert storage.load_session("h1").pinned  # type: ignore[union-attr]
+    assert dialog.pin_btn.text() == "Unpin"
+    assert dialog.table.item(0, 0).text().startswith("◆")
+
+    # Archive hides the row unless "Show archived" is checked.
+    dialog.archive_btn.click()
+    assert storage.load_session("h1").archived  # type: ignore[union-attr]
+    assert dialog.table.rowCount() == 0
+    dialog.show_archived.setChecked(True)
+    assert dialog.table.rowCount() == 1
+    assert "(archived)" in dialog.table.item(0, 0).text()
+    dialog.table.selectRow(0)  # reload clears the selection
+    assert dialog.archive_btn.text() == "Unarchive"
+
+    # Fork copies the messages into a new session.
+    dialog.fork_btn.click()
+    sessions = storage.list_sessions(str(tmp_path))
+    assert len(sessions) == 2
+    fork = next(s for s in sessions if s.id != "h1")
+    assert fork.title.startswith("Fork of ")
+    dialog.close()
+
+
+def test_history_dialog_export_and_import_round_trip(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage = Storage(tmp_path / "state.db")
+    _saved(storage, tmp_path, "h1")
+    dialog = HistoryDialog(storage, str(tmp_path))
+    dialog.table.selectRow(0)
+
+    export_path = tmp_path / "export.json"
+    monkeypatch.setattr(
+        "aura.ui.dialogs.history_dialog.QFileDialog.getSaveFileName",
+        staticmethod(lambda *a, **k: (str(export_path), "JSON (*.json)")),
+    )
+    dialog.export_btn.click()
+    payload = json.loads(export_path.read_text(encoding="utf-8"))
+    assert payload["format"] == "kali-session"
+    assert payload["session"]["messages"][1]["content"] == "Fix the login bug"
+
+    storage.delete_session("h1")
+    monkeypatch.setattr(
+        "aura.ui.dialogs.history_dialog.QFileDialog.getOpenFileName",
+        staticmethod(lambda *a, **k: (str(export_path), "JSON (*.json)")),
+    )
+    dialog.import_btn.click()
+    sessions = storage.list_sessions(str(tmp_path))
+    assert len(sessions) == 1
+    imported = sessions[0]
+    assert imported.title == "Fix the login bug"
+    assert imported.workspace_root == str(tmp_path)
+    assert imported.id != "h1"  # import always allocates a fresh id
+    assert dialog.table.rowCount() == 1
+    dialog.close()
+
+
+def test_history_dialog_import_rejects_non_session_json(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage = Storage(tmp_path / "state.db")
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"hello": "world"}), encoding="utf-8")
+    dialog = HistoryDialog(storage, str(tmp_path))
+    monkeypatch.setattr(
+        "aura.ui.dialogs.history_dialog.QFileDialog.getOpenFileName",
+        staticmethod(lambda *a, **k: (str(bad), "JSON (*.json)")),
+    )
+    # The rejection path opens a modal warning box; stub it so the click returns.
+    monkeypatch.setattr(
+        "aura.ui.dialogs.history_dialog.QMessageBox.warning",
+        staticmethod(lambda *a, **k: None),
+    )
+    dialog.import_btn.click()
+    assert storage.list_sessions(str(tmp_path)) == []
     dialog.close()

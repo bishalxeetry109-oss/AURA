@@ -22,6 +22,16 @@ from aura.core.config import data_dir
 
 DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 
+# Server-wide defaults for a Kali-managed `ollama serve`. Kilo (via /v1) and
+# Kali's own providers (via /api) share this server; OLLAMA_KEEP_ALIVE keeps
+# the model resident across idle gaps so neither engine pays a reload, and
+# OLLAMA_NUM_PARALLEL=2 lets the two engines' requests overlap on small local
+# models instead of strictly queueing. User-set env vars always win.
+MANAGED_OLLAMA_ENV = {
+    "OLLAMA_KEEP_ALIVE": "1h",
+    "OLLAMA_NUM_PARALLEL": "2",
+}
+
 
 def _now() -> float:
     return time.time()
@@ -139,12 +149,15 @@ class OllamaRuntimeManager:
             current.error = "Ollama is not installed or not in PATH."
             return current
 
+        env = os.environ.copy()
+        for key, value in MANAGED_OLLAMA_ENV.items():
+            env.setdefault(key, value)
         proc = subprocess.Popen(
             [current.executable, "serve"],
             cwd=str(Path.home()),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            env=os.environ.copy(),
+            env=env,
             creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0,
             start_new_session=os.name != "nt",
         )
@@ -250,12 +263,13 @@ class OllamaRuntimeManager:
         self,
         name: str,
         *,
-        keep_alive: str = "10m",
+        keep_alive: str = "-1",
         num_ctx: int | None = None,
     ) -> dict[str, Any]:
         """Ask Ollama to load a model into memory (may consume RAM/VRAM).
 
-        Uses an empty prompt; caller must confirm before invoking.
+        Defaults to ``keep_alive=-1`` (stay resident) so both engines share one
+        warm runner; pass a shorter TTL explicitly to opt out.
         """
         payload: dict[str, Any] = {"model": name, "prompt": "", "keep_alive": keep_alive}
         if isinstance(num_ctx, int) and num_ctx > 0:
@@ -268,6 +282,12 @@ class OllamaRuntimeManager:
             "/api/generate",
             {"model": name, "prompt": prompt, "stream": False, "options": {"num_predict": 16}},
         )
+
+    def capability_probe(self, name: str) -> Any:
+        """Run the 5-point capability matrix (chat/stream/json/tool/loop)."""
+        from aura.core.capability_probe import run_capability_probe
+
+        return run_capability_probe(name, self._post_json)
 
     @staticmethod
     def format_running_models(running_models: list[dict[str, Any]]) -> str:

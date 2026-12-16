@@ -1,14 +1,10 @@
 """Tests for local project memory: scan, storage and prompt context."""
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
 from pathlib import Path
 
-from aura.agent.runtime import AgentRuntime
 from aura.core.project_index import ProjectMemoryService, rank_facts, scan_project
-from aura.core.workspace import WorkspaceManager
 from aura.storage.db import Storage
-from aura.tools.agent_tools import AgentTools
 
 
 def _project(tmp_path: Path) -> Path:
@@ -93,34 +89,6 @@ def test_context_lists_facts_with_source(tmp_path: Path) -> None:
     facts = service.facts(root)
     ranked = rank_facts(facts, "python")
     assert ranked and "Python" in ranked[0].content
-
-
-def test_runtime_prompt_contains_memory(tmp_path: Path) -> None:
-    service = ProjectMemoryService(Storage(tmp_path / "state.db"))
-    service.refresh(_project(tmp_path))
-    ws = WorkspaceManager()
-    ws.open(tmp_path / "demo")
-
-    class FakeModel:
-        async def chat(self, messages, tools=None, stream=True) -> AsyncIterator:
-            yield type("Chunk", (), {"delta": "ok", "done": True, "tool_calls": []})()
-
-    runtime = AgentRuntime(
-        FakeModel(),
-        AgentTools(ws),
-        storage=Storage(tmp_path / "rt.db"),
-        memory_context=lambda: service.context_for(ws.root, limit=5),
-    )
-    session = runtime.create_session()
-    system = session.messages[0].content
-    assert "Project facts from a local scan" in system
-    assert "Python: 2 files" in system
-
-    # Reindexing refreshes the prompt for the open session.
-    service.refresh(ws.root)
-    runtime.memory_context = lambda: "- [language] Rust: 1 files (scan)"
-    assert runtime.refresh_system(session)
-    assert "Rust: 1 files" in session.messages[0].content
 
 
 def test_context_for_none_root_is_empty(tmp_path: Path) -> None:

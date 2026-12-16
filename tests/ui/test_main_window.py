@@ -62,7 +62,7 @@ def test_provider_health_check_does_not_block_ui(qapp, tmp_path: Path) -> None:
     elapsed = time.monotonic() - started
 
     assert elapsed < 0.1
-    assert win.header.health_chip.property("state") == "checking"
+    assert win.health_chip.property("state") == "checking"
 
     deadline = time.monotonic() + 2
     while win._provider_health_worker is not None and time.monotonic() < deadline:
@@ -70,8 +70,8 @@ def test_provider_health_check_does_not_block_ui(qapp, tmp_path: Path) -> None:
         time.sleep(0.01)
 
     assert win._provider_health_worker is None
-    assert win.header.health_chip.property("state") == "healthy"
-    assert "1 models available" in win.header.health_chip.toolTip()
+    assert win.health_chip.property("state") == "healthy"
+    assert "1 models available" in win.health_chip.toolTip()
     win.close()
 
 
@@ -81,7 +81,7 @@ def test_settings_workspace_saves_and_applies_preferences(qapp, tmp_path: Path) 
     state = _isolated_state(tmp_path)
     win = MainWindow(state)
     win._select_workspace("settings")
-    assert win.workspace_stack.currentWidget() is win.settings_workspace
+    assert win.workspace_stack.currentWidget() is win.settings_page
 
     win.settings_workspace.editor_font_size.setValue(15)
     win.settings_workspace.terminal_shell.setText("custom-shell")
@@ -92,7 +92,8 @@ def test_settings_workspace_saves_and_applies_preferences(qapp, tmp_path: Path) 
 
     assert state.config_service.config.editor.font_size == 15
     assert state.config_service.config.terminal.shell == "custom-shell"
-    assert state.agent_runtime.permission_mode == "supervised"
+    assert state.config_service.config.approval.mode == "supervised"
+    assert win.chat_panel.permission_combo.currentData() == "supervised"
     assert win.terminal._default_shell() == "custom-shell"
     assert ConfigService(state.config_service.path).load().editor.font_size == 15
 
@@ -144,14 +145,12 @@ def test_kilo_auto_controls_are_opt_in(qapp, tmp_path: Path, monkeypatch) -> Non
         ),
     )
     monkeypatch.setattr(KiloCLI, "free_models", lambda self, timeout=30: [])
+    monkeypatch.setattr(KiloCLI, "available_models", lambda self, timeout=30: [])
     win = MainWindow(_isolated_state(tmp_path))
-    win.chat_panel.agent_combo.setCurrentIndex(
-        win.chat_panel.agent_combo.findData("kilo")
-    )
 
     assert not win.chat_panel.kilo_auto_approve.isHidden()
     assert not win.chat_panel.kilo_auto_approve.isChecked()
-    assert win.chat_panel.mode_combo.isHidden()
+    assert win.chat_panel.kilo_mode_combo.isHidden()
     discovery = win.chat_panel._kilo_discovery_worker
     assert discovery is not None
     assert discovery.wait(2000)
@@ -222,7 +221,7 @@ def test_kilo_failed_changes_keep_failed_task_state(qapp, tmp_path: Path, monkey
     win.open_workspace(str(tmp_path))
     task = TaskRecord(
         id="failed-kilo-task",
-        session_id=win.chat_panel.session.id,
+        session_id=win.chat_panel._ensure_ide_session(tmp_path),
         workspace_root=str(tmp_path),
         title="Fail this task",
         state="running",
@@ -248,10 +247,8 @@ def test_kilo_failed_changes_keep_failed_task_state(qapp, tmp_path: Path, monkey
 def test_agent_error_marks_timeline_failed_not_completed(qapp, tmp_path: Path) -> None:
     win = MainWindow(_isolated_state(tmp_path))
     panel = win.chat_panel
-    panel._stream_buffer = ""
-    panel._current_response_start = panel.transcript.toHtml()
 
-    panel._on_failed("AgentExecutionError: Cannot connect to Ollama")
+    panel._on_kilo_failed("KiloACPError: Cannot connect to Ollama")
 
     assert panel.task_state.text() == "Failed"
     assert win.activity_panel._rows[-1][1] == "fail"

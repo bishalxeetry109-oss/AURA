@@ -15,6 +15,7 @@ from aura.ui.qt import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMenu,
@@ -97,6 +98,13 @@ class SessionsSidebar(QWidget):
         self.new_button.clicked.connect(self.new_session_requested.emit)
         layout.addWidget(self.new_button)
 
+        self.search_edit = QLineEdit()
+        self.search_edit.setObjectName("sessionsSearch")
+        self.search_edit.setPlaceholderText("Search sessions…")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.textChanged.connect(self._apply_filter)
+        layout.addWidget(self.search_edit)
+
         recent_label = QLabel("Recent")
         recent_label.setObjectName("sessionsRecentLabel")
         layout.addWidget(recent_label)
@@ -133,6 +141,12 @@ class SessionsSidebar(QWidget):
         if session_id:
             self._active_id = session_id
             self.session_selected.emit(session_id)
+
+    def _apply_filter(self, text: str) -> None:
+        needle = text.strip().lower()
+        for row in range(self.list.count()):
+            item = self.list.item(row)
+            item.setHidden(bool(needle) and needle not in item.text().lower())
 
     def set_active(self, session_id: str) -> None:
         self._active_id = session_id

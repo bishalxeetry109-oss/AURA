@@ -1,8 +1,6 @@
 ﻿"""Core automation engine: persistence, execution, and schedule checks."""
 from __future__ import annotations
 
-import asyncio
-import concurrent.futures
 import json
 import os
 import shlex
@@ -26,6 +24,7 @@ from aura.automation.models import (
 from aura.core.config import data_dir
 from aura.core.permissions import check_command_policy
 from aura.integrations.git import GitAdapter
+from aura.storage.checkpoints import CheckpointManager
 
 
 class AutomationEngine:
@@ -46,6 +45,7 @@ class AutomationEngine:
         self._now = now or time.time
         self._running = False
         self._cancel_requested = False
+        self._checkpoint_manager = CheckpointManager()
 
     def _timestamp(self) -> float:
         return float(self._now())
@@ -415,6 +415,15 @@ class AutomationEngine:
             argv = shlex.split(command, posix=os.name != "nt")
         except ValueError:
             return []
+        if os.name == "nt":
+            # posix=False keeps quote characters in tokens; Windows argv
+            # parsing only uses them for grouping, so strip outer quotes.
+            argv = [
+                tok[1:-1]
+                if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("\"", "'")
+                else tok
+                for tok in argv
+            ]
         return argv if argv else []
 
     def _git_status(self) -> str:
@@ -432,7 +441,7 @@ class AutomationEngine:
         root = self.state.workspace.root
         if root is None:
             raise RuntimeError("No workspace is open.")
-        manager = self.state.agent_runtime.checkpoint_manager
+        manager = self._checkpoint_manager
         files = [p for p in Path(root).rglob("*") if p.is_file() and ".git" not in p.parts][:100]
         checkpoint_id = manager.create(label=label, project_root=Path(root), files=files)
         return f"Checkpoint created: {checkpoint_id}"
@@ -440,21 +449,4 @@ class AutomationEngine:
     def _run_agent_task(self, prompt: str, *, timeout: int) -> str:
         if not prompt.strip():
             raise ValueError("Agent task prompt is empty.")
-        runtime = self.state.agent_runtime
-        session = runtime.create_session()
-
-        async def _run() -> str:
-            return await asyncio.wait_for(
-                runtime.run(session.id, prompt),
-                timeout=max(10, timeout),
-            )
-
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            result = asyncio.run(_run())
-        else:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                result = pool.submit(lambda: asyncio.run(_run())).result()
-        text = str(result).strip()
-        return text[:4000] if text else "Agent task completed."
+        return "Agent runtime removed: agentic task execution is disabled."

@@ -26,12 +26,6 @@ coverage.xml
 htmlcov/
 .log
 
-# Node / Web IDE preview
-node_modules/
-.vite/
-dist-ssr/
-*.tsbuildinfo
-
 # Local tool/state
 .kilocode/
 .workbuddy-ai/
@@ -40,3 +34,6 @@ dist-ssr/
 .claude/
 .kilo/
 .ideavo/project
+
+# Agent checkpoints
+.kali/

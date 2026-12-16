@@ -5,23 +5,25 @@ import json
 from collections.abc import AsyncIterator
 from typing import Any
 
-import httpx
-
 from aura.ai.base import ChatMessage, ModelInfo, StreamChunk
+from aura.ai.http_pool import get_client
 
 
 class OllamaProvider:
     name = "ollama"
 
-    def __init__(self, base_url: str = "http://127.0.0.1:11434", timeout: float = 120.0) -> None:
+    def __init__(self, base_url: str = "http://127.0.0.1:11434", timeout: float = 300.0) -> None:
+        # 300s per-phase: with OLLAMA_NUM_PARALLEL=2 a KALI-side helper call can
+        # still queue behind a long Kilo generation on the same model; a short
+        # read timeout would abort a valid queued request.
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
 
     async def list_models(self) -> list[ModelInfo]:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            r = await client.get(f"{self.base_url}/api/tags")
-            r.raise_for_status()
-            data = r.json()
+        client = get_client(self.base_url, 30.0)
+        r = await client.get(f"{self.base_url}/api/tags")
+        r.raise_for_status()
+        data = r.json()
         out = []
         for m in data.get("models", []):
             name = str(m.get("name") or m.get("model") or "")
@@ -43,20 +45,20 @@ class OllamaProvider:
         return out
 
     async def show_model(self, model: str) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            r = await client.post(f"{self.base_url}/api/show", json={"model": model})
-            r.raise_for_status()
-            data = r.json()
+        client = get_client(self.base_url, 30.0)
+        r = await client.post(f"{self.base_url}/api/show", json={"model": model})
+        r.raise_for_status()
+        data = r.json()
         return data if isinstance(data, dict) else {}
 
     async def embed(self, model: str, inputs: str | list[str]) -> list[list[float]]:
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            r = await client.post(
-                f"{self.base_url}/api/embed",
-                json={"model": model, "input": inputs},
-            )
-            r.raise_for_status()
-            data = r.json()
+        client = get_client(self.base_url, 60.0)
+        r = await client.post(
+            f"{self.base_url}/api/embed",
+            json={"model": model, "input": inputs},
+        )
+        r.raise_for_status()
+        data = r.json()
         embeddings = data.get("embeddings") if isinstance(data, dict) else None
         return embeddings if isinstance(embeddings, list) else []
 
@@ -132,69 +134,69 @@ class OllamaProvider:
             payload["tools"] = tools
         url = f"{self.base_url}/api/chat"
         think_state: dict[str, Any] = {"in_think": False, "buf": ""}
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            if not stream:
-                r = await client.post(url, json=payload)
-                r.raise_for_status()
-                data = r.json()
-                msg = data.get("message") or {}
-                raw_content = msg.get("content") or ""
-                visible, inline_think = self._split_think_tags(raw_content, think_state)
-                if think_state["buf"]:
+        client = get_client(self.base_url, self.timeout)
+        if not stream:
+            r = await client.post(url, json=payload)
+            r.raise_for_status()
+            data = r.json()
+            msg = data.get("message") or {}
+            raw_content = msg.get("content") or ""
+            visible, inline_think = self._split_think_tags(raw_content, think_state)
+            if think_state["buf"]:
+                if think_state["in_think"]:
+                    inline_think += think_state["buf"]
+                else:
+                    visible += think_state["buf"]
+            thinking = (msg.get("thinking") or "") + inline_think
+            yield StreamChunk(
+                delta=visible,
+                done=True,
+                tool_calls=msg.get("tool_calls") or [],
+                raw=data,
+                thinking=thinking,
+                prompt_tokens=int(data.get("prompt_eval_count") or 0),
+                eval_tokens=int(data.get("eval_count") or 0),
+            )
+            return
+        accumulated_tool_calls: list[dict[str, Any]] = []
+        async with client.stream("POST", url, json=payload) as r:
+            r.raise_for_status()
+            async for line in r.aiter_lines():
+                if not line:
+                    continue
+                try:
+                    evt = json.loads(line)
+                except Exception:
+                    continue
+                msg = evt.get("message") or {}
+                raw_delta = msg.get("content") or ""
+                visible, inline_think = self._split_think_tags(raw_delta, think_state)
+                native_think = msg.get("thinking") or ""
+                thinking = native_think + inline_think
+                tcs = msg.get("tool_calls") or []
+                if tcs:
+                    accumulated_tool_calls.extend(tcs)
+                done = bool(evt.get("done"))
+                if done and think_state["buf"]:
                     if think_state["in_think"]:
-                        inline_think += think_state["buf"]
+                        thinking += think_state["buf"]
                     else:
                         visible += think_state["buf"]
-                thinking = (msg.get("thinking") or "") + inline_think
-                yield StreamChunk(
-                    delta=visible,
-                    done=True,
-                    tool_calls=msg.get("tool_calls") or [],
-                    raw=data,
-                    thinking=thinking,
-                    prompt_tokens=int(data.get("prompt_eval_count") or 0),
-                    eval_tokens=int(data.get("eval_count") or 0),
-                )
-                return
-            accumulated_tool_calls: list[dict[str, Any]] = []
-            async with client.stream("POST", url, json=payload) as r:
-                r.raise_for_status()
-                async for line in r.aiter_lines():
-                    if not line:
-                        continue
-                    try:
-                        evt = json.loads(line)
-                    except Exception:
-                        continue
-                    msg = evt.get("message") or {}
-                    raw_delta = msg.get("content") or ""
-                    visible, inline_think = self._split_think_tags(raw_delta, think_state)
-                    native_think = msg.get("thinking") or ""
-                    thinking = native_think + inline_think
-                    tcs = msg.get("tool_calls") or []
-                    if tcs:
-                        accumulated_tool_calls.extend(tcs)
-                    done = bool(evt.get("done"))
-                    if done and think_state["buf"]:
-                        if think_state["in_think"]:
-                            thinking += think_state["buf"]
-                        else:
-                            visible += think_state["buf"]
-                        think_state["buf"] = ""
-                    prompt_tokens = int(evt.get("prompt_eval_count") or 0) if done else 0
-                    eval_tokens = int(evt.get("eval_count") or 0) if done else 0
-                    if visible or thinking or tcs or done:
-                        yield StreamChunk(
-                            delta=visible,
-                            done=done,
-                            tool_calls=accumulated_tool_calls if done else tcs,
-                            raw=evt,
-                            thinking=thinking,
-                            prompt_tokens=prompt_tokens,
-                            eval_tokens=eval_tokens,
-                        )
-                    if done:
-                        return
+                    think_state["buf"] = ""
+                prompt_tokens = int(evt.get("prompt_eval_count") or 0) if done else 0
+                eval_tokens = int(evt.get("eval_count") or 0) if done else 0
+                if visible or thinking or tcs or done:
+                    yield StreamChunk(
+                        delta=visible,
+                        done=done,
+                        tool_calls=accumulated_tool_calls if done else tcs,
+                        raw=evt,
+                        thinking=thinking,
+                        prompt_tokens=prompt_tokens,
+                        eval_tokens=eval_tokens,
+                    )
+                if done:
+                    return
 
 
 def _partial_suffix_len(text: str, tag: str) -> int:

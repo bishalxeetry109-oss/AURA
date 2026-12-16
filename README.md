@@ -2,14 +2,13 @@
 
 **Your AI. Your Code. Your Control.**
 
-A local-first autonomous AI coding environment with **Ollama** and **Kilo Code CLI / ACP** integration, pairing a **Python (PySide6) Desktop IDE** with an interactive **Web IDE & Three.js 3D Spatial Preview** (`client/` + `server.ts`).
+A local-first autonomous AI coding environment with **Ollama** and **Kilo Code CLI / ACP** integration, pairing a **Python (PySide6) Desktop IDE**.
 
 ---
 
 ## Highlights
 
 - **KALI Desktop IDE (`src/aura/`)**: PySide6 workspace with Dark / Light / Cyber / System themes, beveled 3D surface chrome, Pygments code highlighting, syntax-colored Git unified diff view, KALI Code Agent & Kilo ACP streaming, local Ollama runtime management, and a native **3D Isometric Spatial Architecture Map** inside the Preview panel.
-- **KALI Web IDE & 3D Preview (`client/` + `server.ts`)**: Browser workspace with real workspace file explorer, dual-layer syntax-highlighted code editor, Git diff & source control, agentic chat (Ollama + Kilo), model catalog/Modelfile creator, Kilo MCP/Rules manager, and interactive Three.js 3D architectural canvas (`Slate`, `Platinum`, and `Blueprint` finishes, explode slider, camera presets, and click-to-open module nodes).
 
 ---
 
@@ -36,24 +35,6 @@ python -m aura
 | Clean generated artifacts | `python scripts/clean.py` |
 
 Shortcuts: `Ctrl+Shift+A` agent, `Ctrl+E` editor, `Ctrl+Shift+E` repository, ``Ctrl+` `` terminal, `Ctrl+Shift+P` command palette, `Ctrl+P` quick open.
-
----
-
-## Quick start — Web IDE & 3D Preview
-
-```bash
-npm install
-npm run dev
-```
-
-Opens on `http://localhost:3000`.
-
-| Task | Command |
-|---|---|
-| Development server (Express + Vite) | `npm run dev` |
-| TypeScript check | `npm run lint` |
-| Production client build | `npm run build` |
-| Production server | `npm run start` |
 
 ---
 

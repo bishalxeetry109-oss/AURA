@@ -14,7 +14,11 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from aura.tools.agent_tools import IGNORE_DIRS
+IGNORE_DIRS = {
+    ".git", "__pycache__", "node_modules", ".venv", "venv", "dist", "build",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache", ".idea", ".vscode", ".next", ".cache",
+    ".aura",
+}
 
 MAX_FILE_BYTES = 300_000
 MAX_FILES = 2500

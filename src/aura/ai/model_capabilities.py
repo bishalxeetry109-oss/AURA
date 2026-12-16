@@ -21,6 +21,8 @@ class ModelCapabilityRecord:
     smoke_detail: str = ""
     tool_call_ok: bool | None = None
     tool_call_detail: str = ""
+    probe_passed: int | None = None
+    probe_detail: str = ""
     last_tested_at: str = ""
     notes: str = ""
 
@@ -71,6 +73,8 @@ class ModelCapabilityStore:
             smoke_detail=str(raw.get("smoke_detail") or ""),
             tool_call_ok=raw.get("tool_call_ok"),
             tool_call_detail=str(raw.get("tool_call_detail") or ""),
+            probe_passed=raw.get("probe_passed"),
+            probe_detail=str(raw.get("probe_detail") or ""),
             last_tested_at=str(raw.get("last_tested_at") or ""),
             notes=str(raw.get("notes") or ""),
         )

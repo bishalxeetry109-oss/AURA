@@ -1,134 +1,118 @@
-"""Tests for context budgeting."""
-from aura.ai.base import ChatMessage
-from aura.ai.context_budget import BudgetState, ContextBudgeter, apply_context_budget
+"""Tests for the context-window budget and workspace index stats."""
+from __future__ import annotations
+
+from pathlib import Path
+
+from aura.core.context_budget import (
+    DEFAULT_NUM_CTX,
+    budget_level,
+    budget_summary,
+    estimate_tokens,
+    format_bytes,
+    workspace_index_stats,
+)
 
 
-def test_estimate_tokens():
-    """Test token estimation."""
-    budgeter = ContextBudgeter()
+class TestTokenEstimates:
+    def test_estimate_tokens_rounds_up_to_ceil_chars_over_4(self) -> None:
+        assert estimate_tokens("") == 0
+        assert estimate_tokens("abcd") == 1
+        assert estimate_tokens("abcde") == 2
+        assert estimate_tokens("a" * 401) == 101
 
-    # Character-based estimation
-    assert budgeter.estimate_tokens("hello") == 1
-    assert budgeter.estimate_tokens("hello world") == 2
-    assert budgeter.estimate_tokens("a" * 100) == 25
-
-
-def test_estimate_message_tokens():
-    """Test message token estimation."""
-    budgeter = ContextBudgeter()
-
-    msg = ChatMessage(role="user", content="hello world")
-    tokens = budgeter.estimate_message_tokens(msg)
-    assert tokens > 0
+    def test_budget_level_thresholds_match_web(self) -> None:
+        assert budget_level(0) == "ok"
+        assert budget_level(64) == "ok"
+        assert budget_level(65) == "warn"
+        assert budget_level(84) == "warn"
+        assert budget_level(85) == "crit"
+        assert budget_level(100) == "crit"
 
 
-def test_calculate_current_tokens():
-    """Test calculating current token usage."""
-    budgeter = ContextBudgeter()
-    budgeter.set_system_prompt("You are a helpful assistant.")
+class TestBudgetSummary:
+    def test_summary_sums_attachments_history_and_draft(self) -> None:
+        budget = budget_summary(
+            attachments=["a" * 400],  # 100 tokens
+            history=["b" * 200, "c" * 100],  # 50 + 25
+            draft="d" * 8,  # 2 tokens
+            num_ctx=DEFAULT_NUM_CTX,
+        )
+        assert budget.attachment_tokens == 100
+        assert budget.history_tokens == 75
+        assert budget.draft_tokens == 2
+        assert budget.total_tokens == 177
+        assert budget.pct == 1
+        assert budget.level == "ok"
 
-    messages = [
-        ChatMessage(role="user", content="Hello"),
-        ChatMessage(role="assistant", content="Hi there"),
-    ]
+    def test_summary_warns_and_crits_at_thresholds(self) -> None:
+        warn = budget_summary(attachments=["x" * (DEFAULT_NUM_CTX * 3)], num_ctx=DEFAULT_NUM_CTX)
+        # 3 * 32768 / 4 = 24576 tokens = 75% -> warn
+        assert warn.pct == 75
+        assert warn.level == "warn"
 
-    budgeter._messages = messages
-    tokens = budgeter.calculate_current_tokens()
-    assert tokens > 0
+        crit = budget_summary(attachments=["x" * (DEFAULT_NUM_CTX * 4)], num_ctx=DEFAULT_NUM_CTX)
+        # 4 * 32768 / 4 = 32768 tokens = 100% -> crit (capped)
+        assert crit.pct == 100
+        assert crit.level == "crit"
 
-
-def test_trim_messages_no_budget_needed():
-    """Test that messages aren't trimmed when under budget."""
-    budgeter = ContextBudgeter(max_tokens=10000)
-    budgeter.set_system_prompt("System prompt")
-
-    messages = [
-        ChatMessage(role="user", content="Hello"),
-        ChatMessage(role="assistant", content="Hi"),
-    ]
-
-    trimmed, state = budgeter.trim_messages(messages)
-
-    assert len(trimmed) == 3  # system + 2 messages
-    assert state.over_budget is False
-    assert state.trimmed is False
-
-
-def test_trim_messages_over_budget():
-    """Test that messages are trimmed when over budget."""
-    budgeter = ContextBudgeter(max_tokens=50)
-    budgeter.set_system_prompt("System prompt")
-
-    # Create messages that will exceed the budget
-    long_text = "This is a long message that will consume many tokens. " * 10
-    messages = [
-        ChatMessage(role="user", content=long_text),
-        ChatMessage(role="assistant", content=long_text),
-        ChatMessage(role="user", content=long_text),
-        ChatMessage(role="assistant", content=long_text),
-        ChatMessage(role="user", content=long_text),
-        ChatMessage(role="assistant", content=long_text),
-    ]
-
-    trimmed, state = budgeter.trim_messages(messages, keep_last_n=2)
-
-    assert state.over_budget is False or len(trimmed) <= 3  # system + 2 recent
-    assert state.trimmed is True
+    def test_summary_never_divides_by_zero(self) -> None:
+        budget = budget_summary(draft="hi", num_ctx=0)
+        assert budget.num_ctx == 1
+        assert budget.pct == 100
 
 
-def test_apply_context_budget():
-    """Test the convenience function."""
-    messages = [
-        ChatMessage(role="user", content="Hello"),
-        ChatMessage(role="assistant", content="Hi"),
-    ]
-
-    trimmed, state = apply_context_budget(
-        messages,
-        max_tokens=10000,
-        system_prompt="You are helpful",
-    )
-
-    assert len(trimmed) == 3  # system + 2 messages
-    assert isinstance(state, BudgetState)
+class TestFormatBytes:
+    def test_format_bytes_matches_web_helper(self) -> None:
+        assert format_bytes(0) == "0 B"
+        assert format_bytes(512) == "512 B"
+        assert format_bytes(2048) == "2.0 KB"
+        assert format_bytes(5 * 1024 * 1024) == "5.0 MB"
 
 
-def test_keep_system_prompt():
-    """Test that system prompt is preserved."""
-    budgeter = ContextBudgeter(max_tokens=1000)
-    budgeter.set_system_prompt("Important system instructions")
+class TestWorkspaceIndex:
+    def test_stats_for_empty_root(self) -> None:
+        empty = workspace_index_stats(None)
+        assert empty.file_count == 0
+        assert workspace_index_stats(Path("Z:/definitely/not/a/dir")).file_count == 0
 
-    messages = [
-        ChatMessage(role="user", content="Hello"),
-    ]
+    def test_stats_skip_noise_dirs_and_count_languages(self, tmp_path: Path) -> None:
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "main.py").write_text("print('hi')\n")
+        (tmp_path / "src" / "util.py").write_text("x = 1\n")
+        (tmp_path / "src" / "app.ts").write_text("const x = 1;\n")
+        (tmp_path / "main.py").write_text("entry\n")
+        (tmp_path / "package.json").write_text("{}\n")
+        noise = tmp_path / "node_modules" / "pkg"
+        noise.mkdir(parents=True)
+        (noise / "index.js").write_text("noise\n")
+        cache = tmp_path / "__pycache__"
+        cache.mkdir()
+        (cache / "main.cpython-313.pyc").write_bytes(b"noise")
+        (tmp_path / ".hidden").write_text("nope\n")
 
-    trimmed, _ = budgeter.trim_messages(messages, keep_system=True)
+        stats = workspace_index_stats(tmp_path)
+        assert stats.file_count == 5
+        assert stats.dir_count == 1  # node_modules filtered before counting
+        counted = [
+            tmp_path / "src" / "main.py",
+            tmp_path / "src" / "util.py",
+            tmp_path / "src" / "app.ts",
+            tmp_path / "main.py",
+            tmp_path / "package.json",
+        ]
+        assert stats.total_bytes == sum(p.stat().st_size for p in counted)
+        assert not stats.truncated
+        assert stats.top_languages[0] == ("Python", 3)
+        assert ("TypeScript", 1) in stats.top_languages
+        assert "main.py" in stats.entrypoints
+        assert "package.json" in stats.entrypoints
+        assert all("node_modules" not in e for e in stats.entrypoints)
 
-    assert trimmed[0].role == "system"
-    assert trimmed[0].content == "Important system instructions"
+    def test_truncates_at_max_files(self, tmp_path: Path) -> None:
+        from aura.core.context_budget import MAX_INDEX_FILES
 
-
-def test_set_max_tokens():
-    """Test updating max tokens."""
-    budgeter = ContextBudgeter(max_tokens=1000)
-    assert budgeter.max_tokens == 1000
-
-    budgeter.set_max_tokens(2000)
-    assert budgeter.max_tokens == 2000
-
-
-def test_budget_state():
-    """Test BudgetState dataclass."""
-    state = BudgetState(
-        total_tokens=1000,
-        max_tokens=10000,
-        over_budget=False,
-        trimmed=False,
-        message_count=5,
-    )
-
-    assert state.total_tokens == 1000
-    assert state.max_tokens == 10000
-    assert state.over_budget is False
-    assert state.trimmed is False
-    assert state.message_count == 5
+        for i in range(MAX_INDEX_FILES + 10):
+            (tmp_path / f"f{i:05d}.txt").write_text("x")
+        stats = workspace_index_stats(tmp_path)
+        assert stats.file_count == MAX_INDEX_FILES
+        assert stats.truncated

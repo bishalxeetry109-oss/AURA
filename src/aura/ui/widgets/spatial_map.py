@@ -15,6 +15,7 @@ from aura.ui.qt import (
     QHBoxLayout,
     QLabel,
     QLinearGradient,
+    QLineEdit,
     QPainter,
     QPainterPath,
     QPen,
@@ -46,6 +47,14 @@ _SKIP_DIRS = {
     ".kilocode",
     ".workbuddy-ai",
     ".ideavo",
+}
+
+# Camera presets mirroring the web WorkspaceSpatialScene (yaw, pitch, zoom).
+CAMERA_PRESETS = {
+    "Overview": (0.68, 0.56, 1.0),
+    "Core": (0.68, 0.50, 1.9),
+    "Top": (0.0, 1.35, 1.15),
+    "Horizon": (0.95, 0.18, 1.1),
 }
 
 
@@ -229,6 +238,7 @@ class _SpatialCanvas(QWidget):
         self._pitch = 0.56
         self._zoom = 1.0
         self._explode = 0.0
+        self._filter = ""
         self._dragging = False
         self._press_pos = QPointF()
         self._last_pos = QPointF()
@@ -254,6 +264,24 @@ class _SpatialCanvas(QWidget):
         self._zoom = 1.0
         self._explode = 0.0
         self.update()
+
+    def set_camera_preset(self, preset: str) -> None:
+        """Glide-free preset jump, mirroring the web scene's camera presets."""
+        yaw, pitch, zoom = CAMERA_PRESETS.get(preset, CAMERA_PRESETS["Overview"])
+        self._yaw = yaw
+        self._pitch = pitch
+        self._zoom = zoom
+        self.update()
+
+    def set_filter(self, query: str) -> None:
+        self._filter = query.strip().lower()
+        self.update()
+
+    def _node_matches_filter(self, node: SpatialModuleNode) -> bool:
+        if not self._filter:
+            return True
+        hay = " ".join([node.label, node.path, node.entry_file, *node.children])
+        return self._filter in hay.lower()
 
     def set_workspace_data(
         self,
@@ -448,18 +476,21 @@ class _SpatialCanvas(QWidget):
             painter.drawLine(p_c, p_d)
 
         # Compute exploded coordinates and sort back-to-front
-        positioned: list[tuple[SpatialModuleNode, float, float, float, float]] = []
+        positioned: list[tuple[SpatialModuleNode, float, float, float, float, bool]] = []
         for node in self._nodes:
             spread = 1.0 + self._explode * 0.48
             nx = node.x * spread if node.kind != "core" else 0.0
             nz = node.z * spread if node.kind != "core" else 0.0
             ny = (0.35 * self._explode) if node.kind == "core" else 0.0
+            matched = self._node_matches_filter(node)
+            if self._filter and matched:
+                ny += 0.22
             _, depth = self._project(nx, ny, nz, cx, cy, scale)
-            positioned.append((node, nx, ny, nz, depth))
+            positioned.append((node, nx, ny, nz, depth, matched))
 
         # Draw curved optical conduits from Core to each module before boxes
         core_pos = self._project(0.0, 0.35 * self._explode + 0.18, 0.0, cx, cy, scale)[0]
-        for node, nx, ny, nz, _ in positioned:
+        for node, nx, ny, nz, _, matched in positioned:
             if node.kind == "core":
                 continue
             target_pos, _ = self._project(nx, ny + 0.14, nz, cx, cy, scale)
@@ -468,22 +499,25 @@ class _SpatialCanvas(QWidget):
             conduit_col.setAlpha(210 if is_active else 115)
             c_pen = QPen(conduit_col, 2.0 if is_active else 1.2)
             painter.setPen(c_pen)
+            painter.setOpacity(0.3 if self._filter and not matched else 1.0)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             path = QPainterPath(core_pos)
             mid_x = (core_pos.x() + target_pos.x()) * 0.5
             mid_y = min(core_pos.y(), target_pos.y()) - scale * 0.35
             path.quadTo(QPointF(mid_x, mid_y), target_pos)
             painter.drawPath(path)
+        painter.setOpacity(1.0)
 
         # Draw 3D module islands sorted back-to-front
         positioned.sort(key=lambda item: item[4])
         self._hit_regions = []
-        label_queue: list[tuple[QPointF, SpatialModuleNode, bool]] = []
+        label_queue: list[tuple[QPointF, SpatialModuleNode, bool, bool]] = []
 
-        for node, nx, ny, nz, _ in positioned:
+        for node, nx, ny, nz, _, matched in positioned:
             is_selected = node.key == self._selected_key
             is_hovered = node.key == self._hovered_key
             highlight = is_selected or is_hovered
+            painter.setOpacity(0.3 if self._filter and not matched else 1.0)
             if node.kind == "core":
                 # Base plinth
                 base_poly = self._draw_box(
@@ -525,7 +559,7 @@ class _SpatialCanvas(QWidget):
                 )
                 self._hit_regions.append((base_poly.united(top_poly), node))
                 anchor, _ = self._project(nx, ny + node.height + 0.55 + self._explode * 0.25, nz, cx, cy, scale)
-                label_queue.append((anchor, node, highlight))
+                label_queue.append((anchor, node, highlight, matched))
             else:
                 border_c = (
                     QColor(t["warning"])
@@ -574,12 +608,14 @@ class _SpatialCanvas(QWidget):
                 )
                 self._hit_regions.append((deck_poly.united(tower_poly), node))
                 anchor, _ = self._project(nx, ny + node.height + 0.36 + self._explode * 0.2, nz, cx, cy, scale)
-                label_queue.append((anchor, node, highlight))
+                label_queue.append((anchor, node, highlight, matched))
 
         # Draw crisp foreground labels after all geometry
-        title_font = QFont("Plus Jakarta Sans", 9, QFont.Weight.DemiBold)
+        painter.setOpacity(1.0)
+        title_font = QFont("Segoe UI", 9, QFont.Weight.DemiBold)
         sub_font = QFont("JetBrains Mono", 8)
-        for anchor, node, highlight in label_queue:
+        for anchor, node, highlight, matched in label_queue:
+            painter.setOpacity(0.3 if self._filter and not matched else 1.0)
             painter.setFont(title_font)
             metrics = painter.fontMetrics()
             text = node.label
@@ -695,6 +731,21 @@ class SpatialArchitectureWidget(QWidget):
         self.explode_slider.valueChanged.connect(lambda v: self.canvas.set_explode(v / 100.0))
         ctrl.addWidget(self.explode_slider)
 
+        ctrl.addWidget(QLabel("View"))
+        self.view_combo = QComboBox()
+        self.view_combo.setObjectName("headerPill")
+        self.view_combo.addItems(list(CAMERA_PRESETS))
+        self.view_combo.currentTextChanged.connect(self._on_view_changed)
+        ctrl.addWidget(self.view_combo)
+
+        ctrl.addWidget(QLabel("Highlight"))
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setObjectName("kali-input-3d")
+        self.filter_edit.setPlaceholderText("Highlight file...")
+        self.filter_edit.setClearButtonEnabled(True)
+        self.filter_edit.setFixedWidth(150)
+        ctrl.addWidget(self.filter_edit)
+
         ctrl.addStretch(1)
         reset_btn = QPushButton("Reset View")
         reset_btn.setObjectName("compactButton")
@@ -705,6 +756,7 @@ class SpatialArchitectureWidget(QWidget):
 
         self.canvas = _SpatialCanvas(self)
         self.canvas.node_selected.connect(self._on_node_selected)
+        self.filter_edit.textChanged.connect(self.canvas.set_filter)
         layout.addWidget(self.canvas, 1)
 
         # Bottom inspector strip
@@ -758,6 +810,9 @@ class SpatialArchitectureWidget(QWidget):
 
     def _on_finish_changed(self, text: str) -> None:
         self.canvas.set_finish(text)
+
+    def _on_view_changed(self, text: str) -> None:
+        self.canvas.set_camera_preset(text)
 
     def _reset_view(self) -> None:
         self.explode_slider.setValue(0)

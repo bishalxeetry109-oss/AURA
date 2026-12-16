@@ -423,13 +423,15 @@ class KiloACPClient:
             self.auth_status = "unauthenticated"
         return result
 
-    def create_session(self, cwd: str) -> dict[str, Any]:
+    def create_session(
+        self, cwd: str, *, mcp_servers: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
         self._require_initialized()
         working_directory = str(Path(cwd).resolve())
         started = time.perf_counter()
         result = self._request(
             "session/new",
-            {"cwd": working_directory, "mcpServers": []},
+            {"cwd": working_directory, "mcpServers": list(mcp_servers or [])},
         )
         state = self._register_session(result, working_directory)
         self.current_session_id = self._session_id(result)
@@ -437,7 +439,12 @@ class KiloACPClient:
         return dict(state.result)
 
     def load_session(
-        self, session_id: str, cwd: str, *, replay_events: bool = False
+        self,
+        session_id: str,
+        cwd: str,
+        *,
+        replay_events: bool = False,
+        mcp_servers: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         if not self.get_capabilities().load_session:
             raise ACPUnsupportedOperation("Kilo did not advertise session/load support")
@@ -455,7 +462,11 @@ class KiloACPClient:
         try:
             result = self._request(
                 "session/load",
-                {"sessionId": session_id, "cwd": working_directory, "mcpServers": []},
+                {
+                    "sessionId": session_id,
+                    "cwd": working_directory,
+                    "mcpServers": list(mcp_servers or []),
+                },
             )
         finally:
             with self._lock:

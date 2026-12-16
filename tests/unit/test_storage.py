@@ -17,7 +17,7 @@ def _storage(tmp_path: Path) -> Storage:
 def test_schema_created(tmp_path: Path) -> None:
     st = _storage(tmp_path)
     assert st.path.exists()
-    assert st.schema_version == 6
+    assert st.schema_version == db_module.LATEST_VERSION
     with st._connect() as conn:
         tables = {
             r[0]
@@ -36,7 +36,7 @@ def test_v3_database_upgrades_without_losing_sessions(tmp_path: Path) -> None:
 
     migrated = Storage(path)
 
-    assert migrated.schema_version == 6
+    assert migrated.schema_version == db_module.LATEST_VERSION
     assert migrated.load_session("existing") is not None
 
 

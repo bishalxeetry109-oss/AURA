@@ -222,7 +222,7 @@ class CheckpointManager:
         if checkpoint is None:
             return False
 
-        root = Path(checkpoint.project_root)
+        root = Path(checkpoint.project_root).resolve()
         file_path = Path(file_path)
         if not file_path.is_absolute():
             file_path = root / file_path
@@ -277,11 +277,16 @@ class CheckpointManager:
         if checkpoint is None:
             return False
 
-        root = Path(checkpoint.project_root)
+        root = Path(checkpoint.project_root).resolve()
         success = True
 
         for cf in checkpoint.files:
-            file_path = root / cf.path
+            file_path = (root / cf.path).resolve()
+            try:
+                file_path.relative_to(root)
+            except ValueError:
+                success = False
+                continue
             try:
                 if not cf.existed:
                     if file_path.exists():
@@ -313,7 +318,7 @@ class CheckpointManager:
         if checkpoint is None:
             return None
 
-        root = Path(checkpoint.project_root)
+        root = Path(checkpoint.project_root).resolve()
         file_path = Path(file_path)
         if not file_path.is_absolute():
             file_path = root / file_path

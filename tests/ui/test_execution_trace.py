@@ -16,6 +16,7 @@ except Exception:
 from PySide6.QtWidgets import QSpacerItem
 
 from aura.core.state import AppState
+from aura.integrations.kilo_acp import AgentMessageDelta
 from aura.ui.main_window import MainWindow
 from aura.ui.widgets.chat_panel import _ExecutionTrace
 
@@ -75,7 +76,6 @@ def test_streaming_indicator_lifecycle(qapp, tmp_path: Path) -> None:
     panel._show_streaming_indicator()
     assert panel._streaming_label is not None
     assert panel._streaming_label.text() == "Generating response…"
-    panel._stream_buffer = "text arrived"
-    panel._render_stream()
+    panel._on_kilo_event(AgentMessageDelta(session_id="s1", text="text arrived"))
     assert panel._streaming_label is None
     win.close()

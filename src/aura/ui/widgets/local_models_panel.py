@@ -53,7 +53,6 @@ from aura.ui.qt import (
     QScrollArea,
     QSpinBox,
     Qt,
-    QTimer,
     QVBoxLayout,
     QWidget,
     Signal,
@@ -79,6 +78,7 @@ class LocalModelsPanel(QWidget):
     _pull_progress = Signal(int, str)
     _pull_done = Signal(str, str, bool)  # name, error, cancelled
     _refresh_done = Signal(object, str)  # payload, error
+    _bg_done = Signal(object)  # zero-arg callable marshalled onto the GUI thread
 
     def __init__(self, parent: QWidget | None = None, *, capability_store: ModelCapabilityStore | None = None) -> None:
         super().__init__(parent)
@@ -90,6 +90,7 @@ class LocalModelsPanel(QWidget):
         self._workspace_root = ""
         self._build_ui()
         self._refresh_done.connect(self._on_refresh_done)
+        self._bg_done.connect(self._run_bg_done)
         self.refresh()
 
     def _build_ui(self) -> None:
@@ -220,6 +221,11 @@ class LocalModelsPanel(QWidget):
         self.smoke_btn.clicked.connect(self.smoke_test_selected)
         self.validate_btn = QPushButton("Validate tool calls")
         self.validate_btn.clicked.connect(self.validate_tool_calls_selected)
+        self.probe_btn = QPushButton("Capability probe")
+        self.probe_btn.setToolTip(
+            "Run the 5-point live capability matrix (Chat, Stream, JSON, Tool Call, Loop)"
+        )
+        self.probe_btn.clicked.connect(self.capability_probe_selected)
         self.load_btn = QPushButton("Load")
         self.load_btn.clicked.connect(self.load_selected)
         self.unload_btn = QPushButton("Unload")
@@ -232,6 +238,7 @@ class LocalModelsPanel(QWidget):
             self.inspect_btn,
             self.smoke_btn,
             self.validate_btn,
+            self.probe_btn,
             self.load_btn,
             self.unload_btn,
             self.delete_btn,
@@ -462,6 +469,11 @@ class LocalModelsPanel(QWidget):
         except Exception as exc:
             error = str(exc)
         self._refresh_done.emit(payload, error)
+
+    @Slot(object)
+    def _run_bg_done(self, fn) -> None:
+        """Invoke a worker's completion callback on the GUI thread."""
+        fn()
 
     @Slot(object, str)
     def _on_refresh_done(self, payload: dict, error: str) -> None:
@@ -899,13 +911,54 @@ class LocalModelsPanel(QWidget):
                 )
                 self.refresh()
 
-            try:
-                from aura.ui.qt import QTimer
-                QTimer.singleShot(0, done)
-            except Exception:
-                done()
+            self._bg_done.emit(done)
 
         threading.Thread(target=worker, daemon=True, name="ollama-smoke-test").start()
+
+    def capability_probe_selected(self) -> None:
+        """Run the 5-point capability matrix against the selected local model."""
+        name = self._selected_model_name()
+        if not name:
+            return
+        self.log_line(f"Capability probe started: {name}")
+        self.probe_btn.setEnabled(False)
+
+        def worker() -> None:
+            error = ""
+            summary = ""
+            try:
+                result = self._mgr.capability_probe(name)
+                summary = result.summary()
+            except Exception as exc:
+                error = str(exc)
+
+            def done() -> None:
+                self.probe_btn.setEnabled(True)
+                if error:
+                    self.log_line(f"Capability probe failed: {error}")
+                    QMessageBox.warning(self, "Capability probe failed", error)
+                    return
+                self._caps.update(
+                    name,
+                    "ollama",
+                    probe_passed=getattr(result, "passed", None),
+                    probe_detail=summary,
+                    last_tested_at=_now_iso(),
+                )
+                self.log_line(summary)
+                QMessageBox.information(
+                    self,
+                    "Capability probe",
+                    f"{summary}\n\n"
+                    f"Chat: {result.chat_ok} · Stream: {result.streaming_ok} · "
+                    f"JSON: {result.structured_output_ok} · Tool call: {result.tool_call_ok} · "
+                    f"Loop: {result.tool_continuation_ok}",
+                )
+                self.refresh()
+
+            self._bg_done.emit(done)
+
+        threading.Thread(target=worker, daemon=True, name="ollama-capability-probe").start()
 
     def validate_tool_calls_selected(self) -> None:
         name = self._selected_model_name()
@@ -990,11 +1043,7 @@ class LocalModelsPanel(QWidget):
                     )
                 self.refresh()
 
-            try:
-                from aura.ui.qt import QTimer
-                QTimer.singleShot(0, done)
-            except Exception:
-                done()
+            self._bg_done.emit(done)
 
         threading.Thread(target=worker, daemon=True, name="ollama-tool-validate").start()
 
@@ -1304,10 +1353,7 @@ class LocalModelsPanel(QWidget):
                     self.log_line(f"Copied model: {source} -> {dest}")
                 self.refresh()
 
-            try:
-                QTimer.singleShot(0, done)
-            except Exception:
-                done()
+            self._bg_done.emit(done)
 
         threading.Thread(target=worker, daemon=True, name="ollama-copy").start()
 
@@ -1374,10 +1420,7 @@ class LocalModelsPanel(QWidget):
                     self.log_line(f"Created model '{new_name}' from '{from_model}'.")
                 self.refresh()
 
-            try:
-                QTimer.singleShot(0, done)
-            except Exception:
-                done()
+            self._bg_done.emit(done)
 
         threading.Thread(target=worker, daemon=True, name="ollama-create").start()
 
@@ -1412,10 +1455,7 @@ class LocalModelsPanel(QWidget):
                 self.log_line(f"Embed test OK ({name}): {summary}")
                 QMessageBox.information(self, "Embed test OK", f"Model: {name}\nResult: {summary}")
 
-            try:
-                QTimer.singleShot(0, done)
-            except Exception:
-                done()
+            self._bg_done.emit(done)
 
         threading.Thread(target=worker, daemon=True, name="ollama-embed-test").start()
 

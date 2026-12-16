@@ -1,9 +1,11 @@
 """Provider factory and model manager."""
 from __future__ import annotations
 
+import ipaddress
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -209,8 +211,14 @@ class ModelManager:
                 merged_opts.update(options)
             if merged_opts:
                 kwargs["options"] = merged_opts
-            if keep_alive is not None:
-                kwargs["keep_alive"] = keep_alive
+            # Keep the model resident between agent steps: an unload/reload
+            # cycle costs far more than the request itself.
+            effective_keep_alive = keep_alive
+            if effective_keep_alive is None:
+                configured = str(getattr(self.config.ai, "ollama_keep_alive", "") or "").strip()
+                effective_keep_alive = configured or None
+            if effective_keep_alive is not None:
+                kwargs["keep_alive"] = effective_keep_alive
         try:
             async for chunk in provider.chat(messages, **kwargs):
                 yield chunk
@@ -243,17 +251,24 @@ class ModelManager:
             ) from exc
 
     @staticmethod
-    @staticmethod
     def _is_local_url(url: str) -> bool:
-        u = (url or "").lower()
-        return (
-            u.startswith("http://127.0.0.1")
-            or u.startswith("http://localhost")
-            or u.startswith("https://127.0.0.1")
-            or u.startswith("https://localhost")
-            or u.startswith("http://[::1]")
-            or u.startswith("https://[::1]")
-        )
+        raw = (url or "").strip()
+        if not raw:
+            return False
+        if "://" not in raw:
+            raw = f"http://{raw}"
+        try:
+            host = (urlparse(raw).hostname or "").lower().rstrip(".")
+        except ValueError:
+            return False
+        if not host:
+            return False
+        if host == "localhost":
+            return True
+        try:
+            return ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            return False
 
     @staticmethod
     def _http_error_detail(exc: httpx.HTTPStatusError) -> str:

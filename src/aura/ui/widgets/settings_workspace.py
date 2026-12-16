@@ -29,11 +29,19 @@ class SettingsWorkspace(QWidget):
     cancel_requested = Signal()
     model_requested = Signal()
 
-    def __init__(self, config: AppConfig, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        parent: QWidget | None = None,
+        mcp_manager=None,
+    ) -> None:
         super().__init__(parent)
         self._config = config.model_copy(deep=True)
+        self._mcp_manager = mcp_manager
         self._build_ui()
         self.load_config(config)
+        if mcp_manager is not None:
+            self.refresh_mcp_servers()
 
     def _build_ui(self) -> None:
         layout = QHBoxLayout(self)
@@ -57,6 +65,9 @@ class SettingsWorkspace(QWidget):
         self._build_terminal_page()
         self._build_ai_page()
         self._build_agent_page()
+        if self._mcp_manager is not None:
+            self._build_mcp_page()
+            self.navigation.addItem("MCP Servers")
 
         actions = QHBoxLayout()
         actions.setSpacing(8)
@@ -217,6 +228,162 @@ class SettingsWorkspace(QWidget):
         form.addRow("Execution mode", self.permission_mode)
         form.addRow("", self.permission_description)
         layout.addLayout(form)
+
+    def _build_mcp_page(self) -> None:
+        _, layout = self._add_page(
+            "MCP Servers",
+            "Connect external Model Context Protocol tool servers. Their tools are "
+            "offered to the agent as mcp_<server>_<tool>; untrusted servers ask for "
+            "approval before each call.",
+        )
+        self.mcp_server_list = QListWidget()
+        self.mcp_server_list.setObjectName("settingsNavigation")
+        self.mcp_server_list.currentRowChanged.connect(self._load_mcp_form)
+        layout.addWidget(self.mcp_server_list, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.mcp_add_btn = QPushButton("Add / update")
+        self.mcp_add_btn.setProperty("primary", True)
+        self.mcp_add_btn.setToolTip("Add a new server, or overwrite the selected one with the form values")
+        self.mcp_add_btn.clicked.connect(self._mcp_add_or_update)
+        btn_row.addWidget(self.mcp_add_btn)
+        self.mcp_remove_btn = QPushButton("Remove")
+        self.mcp_remove_btn.setProperty("secondary", True)
+        self.mcp_remove_btn.clicked.connect(self._mcp_remove)
+        btn_row.addWidget(self.mcp_remove_btn)
+        self.mcp_test_btn = QPushButton("Test connection")
+        self.mcp_test_btn.setProperty("secondary", True)
+        self.mcp_test_btn.clicked.connect(self._mcp_test)
+        btn_row.addWidget(self.mcp_test_btn)
+        self.mcp_refresh_btn = QPushButton("Reload list")
+        self.mcp_refresh_btn.setProperty("secondary", True)
+        self.mcp_refresh_btn.clicked.connect(self.refresh_mcp_servers)
+        btn_row.addWidget(self.mcp_refresh_btn)
+        btn_row.addStretch()
+        layout.addLayout(btn_row)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+        self.mcp_name = QLineEdit()
+        self.mcp_name.setPlaceholderText("my-server (used in tool names)")
+        self.mcp_command = QLineEdit()
+        self.mcp_command.setPlaceholderText("npx / python / path to executable")
+        self.mcp_args = QLineEdit()
+        self.mcp_args.setPlaceholderText("Arguments separated by spaces")
+        self.mcp_env = QLineEdit()
+        self.mcp_env.setPlaceholderText("KEY=VALUE, KEY2=VALUE2 (optional)")
+        self.mcp_enabled = QCheckBox("Enabled")
+        self.mcp_enabled.setChecked(True)
+        self.mcp_trusted = QCheckBox("Trusted (run its tools without per-call approval)")
+        form.addRow("Name", self.mcp_name)
+        form.addRow("Command", self.mcp_command)
+        form.addRow("Arguments", self.mcp_args)
+        form.addRow("Environment", self.mcp_env)
+        form.addRow("", self.mcp_enabled)
+        form.addRow("", self.mcp_trusted)
+        layout.addLayout(form)
+
+        self.mcp_status = QLabel()
+        self.mcp_status.setObjectName("mutedLabel")
+        self.mcp_status.setWordWrap(True)
+        layout.addWidget(self.mcp_status)
+
+    # -- MCP page actions ----------------------------------------------------
+    def refresh_mcp_servers(self) -> None:
+        if self._mcp_manager is None:
+            return
+        current = self._selected_mcp_name()
+        self.mcp_server_list.clear()
+        status = self._mcp_manager.status()
+        for cfg in self._mcp_manager.servers():
+            flags = []
+            if not cfg.enabled:
+                flags.append("disabled")
+            if cfg.trusted:
+                flags.append("trusted")
+            state = status.get(cfg.name, "disconnected")
+            flag_text = f" ({', '.join(flags)})" if flags else ""
+            self.mcp_server_list.addItem(f"{cfg.name} — {cfg.command} [{state}]{flag_text}")
+        if current:
+            for row in range(self.mcp_server_list.count()):
+                if self.mcp_server_list.item(row).text().split(" — ")[0] == current:
+                    self.mcp_server_list.setCurrentRow(row)
+                    break
+
+    def _selected_mcp_name(self) -> str:
+        item = self.mcp_server_list.currentItem()
+        if item is None:
+            return ""
+        return item.text().split(" — ")[0].strip()
+
+    def _form_config(self):
+        from aura.integrations.mcp_client import MCPServerConfig
+
+        env: dict[str, str] = {}
+        for pair in self.mcp_env.text().replace(",", " ").split():
+            if "=" in pair:
+                key, value = pair.split("=", 1)
+                env[key.strip()] = value.strip()
+        return MCPServerConfig(
+            name=self.mcp_name.text().strip(),
+            command=self.mcp_command.text().strip(),
+            args=self.mcp_args.text().split(),
+            env=env,
+            enabled=self.mcp_enabled.isChecked(),
+            trusted=self.mcp_trusted.isChecked(),
+        )
+
+    def _load_mcp_form(self, row: int) -> None:
+        if self._mcp_manager is None or row < 0:
+            return
+        cfgs = self._mcp_manager.servers()
+        if row >= len(cfgs):
+            return
+        cfg = cfgs[row]
+        self.mcp_name.setText(cfg.name)
+        self.mcp_command.setText(cfg.command)
+        self.mcp_args.setText(" ".join(cfg.args))
+        self.mcp_env.setText(", ".join(f"{k}={v}" for k, v in cfg.env.items()))
+        self.mcp_enabled.setChecked(cfg.enabled)
+        self.mcp_trusted.setChecked(cfg.trusted)
+
+    def _mcp_add_or_update(self) -> None:
+        if self._mcp_manager is None:
+            return
+        cfg = self._form_config()
+        if not cfg.name or not cfg.command:
+            self.mcp_status.setText("Name and command are required.")
+            return
+        self._mcp_manager.add_server(cfg)
+        self.refresh_mcp_servers()
+        self.mcp_status.setText(f"Saved '{cfg.name}'. Use Test connection to verify and /mcp reload in chat.")
+
+    def _mcp_remove(self) -> None:
+        if self._mcp_manager is None:
+            return
+        name = self._selected_mcp_name()
+        if name and self._mcp_manager.remove_server(name):
+            self.refresh_mcp_servers()
+            self.mcp_status.setText(f"Removed '{name}'.")
+        else:
+            self.mcp_status.setText("Select a server in the list to remove it.")
+
+    def _mcp_test(self) -> None:
+        if self._mcp_manager is None:
+            return
+        name = self._selected_mcp_name()
+        if not name:
+            self.mcp_status.setText("Select a server in the list to test it.")
+            return
+        cfg = self._form_config()
+        if cfg.name == name and cfg.command:
+            # Test the form values, not just the saved config.
+            self._mcp_manager.add_server(cfg)
+        self.mcp_status.setText(f"Connecting to '{name}' ...")
+        result = self._mcp_manager.connect(name)
+        self.refresh_mcp_servers()
+        self.mcp_status.setText(result)
 
     def load_config(self, config: AppConfig) -> None:
         self._config = config.model_copy(deep=True)

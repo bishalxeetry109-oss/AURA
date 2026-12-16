@@ -1,4 +1,4 @@
-"""Agent workspace: task card, streaming conversation and inline approvals."""
+"""Chat workspace: task card, streaming conversation and inline approvals."""
 from __future__ import annotations
 
 import asyncio
@@ -7,19 +7,19 @@ import json
 import os
 import re
 import sqlite3
+import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
-from aura.agent.oversight import ActionGate, ActionProposal
-from aura.agent.pipeline import PipelineResult, PromptContext, default_pipeline
-from aura.agent.runtime import AgentRuntime
-from aura.agent.task_queue import TaskQueueManager
 from aura.ai.providers.ollama import OllamaProvider
 from aura.core.change_tracker import AgentChangeTracker
 from aura.core.context_budget import budget_summary
 from aura.core.permissions import MODE_LABELS
+from aura.core.state import AppState
 from aura.integrations.kilo_acp import (
     ACPEvent,
     ACPOption,
@@ -40,7 +40,7 @@ from aura.integrations.kilo_acp import (
 )
 from aura.integrations.kilo_cli import KiloCLI, KiloStatus
 from aura.integrations.kilo_config import KiloConfigManager, default_project_config_path
-from aura.storage.db import KiloSessionRecord, TaskRecord
+from aura.storage.db import KiloSessionRecord, SessionRecord, TaskRecord
 from aura.ui.qt import (
     QApplication,
     QCheckBox,
@@ -103,6 +103,10 @@ class KiloWorker(QThread):
         replay_history: bool = False,
         auto_approve: bool = False,
         legacy: bool = False,
+        deferred: object | None = None,
+        raw_prompt: str = "",
+        event_sink: Callable[[ACPEvent], None] | None = None,
+        mcp_servers: list[dict] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -115,6 +119,10 @@ class KiloWorker(QThread):
         self.replay_history = replay_history
         self.auto_approve = auto_approve
         self.legacy = legacy
+        self.deferred = deferred
+        self.raw_prompt = raw_prompt or prompt
+        self.event_sink = event_sink
+        self.mcp_servers = list(mcp_servers or [])
         self._cancelled = False
 
     def cancel(self) -> None:
@@ -168,7 +176,7 @@ class KiloWorker(QThread):
                 return
             client = self.client or KiloACPClient()
             self.client = client
-            client.on_event = self._forward_event
+            client.on_event = self.event_sink or self._forward_event
             client.on_permission = self._request_permission
             if not client.connected:
                 client.connect(self.cwd)
@@ -194,10 +202,11 @@ class KiloWorker(QThread):
                     self.session_id,
                     self.cwd,
                     replay_events=self.replay_history,
+                    mcp_servers=self.mcp_servers,
                 )
                 active_session_id = self.session_id
             else:
-                session = client.create_session(self.cwd)
+                session = client.create_session(self.cwd, mcp_servers=self.mcp_servers)
                 active_session_id = str(session.get("sessionId", ""))
             if self.model:
                 try:
@@ -212,6 +221,11 @@ class KiloWorker(QThread):
             if self._cancelled:
                 self.finished_ok.emit(1, active_session_id, "cancelled")
                 return
+            if self.deferred is not None:
+                # Enhancement overlapped with the session setup above; swap the
+                # raw prompt tail for the rewrite before dispatching (bounded
+                # wait, falls back to the raw prompt on timeout/failure).
+                self.prompt = self.deferred.apply_to(self.prompt, self.raw_prompt)
             self.prompt_started.emit()
             result = client.send_prompt(active_session_id, self.prompt)
             self.finished_ok.emit(result.exit_code, result.session_id, result.stop_reason)
@@ -219,7 +233,8 @@ class KiloWorker(QThread):
             self.failed.emit(f"{type(exc).__name__}: {exc}")
         finally:
             if self.client is not None:
-                self.client.on_event = None
+                # on_event stays owned by the panel: control calls such as
+                # session replay must stream their events through the same sink.
                 self.client.on_permission = None
 
 
@@ -263,75 +278,6 @@ class KiloDiscoveryWorker(QThread):
             )
 
 
-class _PromptEnhanceWorker(QThread):
-    """Refines a user draft prompt off the GUI thread."""
-
-    finished_text = Signal(str)
-    failed = Signal(str)
-
-    def __init__(
-        self,
-        runtime: AgentRuntime,
-        prompt: str,
-        workspace_summary: str = "",
-        parent: QObject | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self.runtime = runtime
-        self.prompt = prompt
-        self.workspace_summary = workspace_summary
-
-    def run(self) -> None:
-        try:
-            improved = asyncio.run(self.runtime.enhance_prompt(self.prompt, self.workspace_summary))
-            self.finished_text.emit(improved)
-        except Exception as exc:
-            self.failed.emit(f"{type(exc).__name__}: {exc}")
-
-
-class _PromptPipelineWorker(QThread):
-    """Runs the prompt automation layer off the GUI thread."""
-
-    completed = Signal(object)
-    failed = Signal(str)
-
-    def __init__(self, pipeline, ctx: PromptContext, parent: QObject | None = None) -> None:
-        super().__init__(parent)
-        self.pipeline = pipeline
-        self.ctx = ctx
-
-    def run(self) -> None:
-        try:
-            import asyncio
-
-            result = asyncio.run(self.pipeline.run(self.ctx))
-            self.completed.emit(result)
-        except Exception as exc:
-            self.failed.emit(f"{type(exc).__name__}: {exc}")
-
-
-class _ActionGateWorker(QThread):
-    """Reviews one agent action with the backend model off the GUI thread."""
-
-    completed = Signal(object, object)  # request, ActionDecision
-    failed = Signal(object, str)  # request, error
-
-    def __init__(self, gate: ActionGate, proposal: ActionProposal, request, parent: QObject | None = None) -> None:
-        super().__init__(parent)
-        self.gate = gate
-        self.proposal = proposal
-        self.request = request
-
-    def run(self) -> None:
-        try:
-            import asyncio
-
-            decision = asyncio.run(self.gate.review(self.proposal))
-            self.completed.emit(self.request, decision)
-        except Exception as exc:
-            self.failed.emit(self.request, f"{type(exc).__name__}: {exc}")
-
-
 class _KiloControlWorker(QThread):
     """Executes non-prompt ACP control calls (fork/close/set_mode) off the UI thread."""
 
@@ -352,9 +298,7 @@ class _KiloControlWorker(QThread):
 
 
 SLASH_COMMANDS: list[tuple[str, str]] = [
-    ("/hybrid", "Toggle Hybrid fallback (Ollama local-first + Kilo CLI fallback)"),
-    ("/ollama", "Switch runtime exclusively to KALI Runtime (Ollama)"),
-    ("/kilo", "Switch runtime exclusively to Kilo CLI"),
+    ("/kilo", "Kilo CLI is the active agent backend"),
     ("/code", "Switch to Code mode (workspace edits + verification)"),
     ("/plan", "Switch to Plan mode (numbered file-level blueprint)"),
     ("/ask", "Switch to Ask mode (read-only Q&A and explanations)"),
@@ -362,7 +306,6 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/review", "Set Code Review role and audit uncommitted Git changes"),
     ("/diff", "Attach uncommitted Git diff to prompt context"),
     ("/context", "Open workspace context inspector"),
-    ("/enhance", "Refine the current draft prompt with the fast local model"),
     ("/new", "Start a fresh chat session"),
     ("/fork", "Fork the current chat session"),
     ("/memory", "Show stored project facts (scan + learned)"),
@@ -844,87 +787,6 @@ class _PlanCard(QFrame):
         self.setVisible(total > 0)
 
 
-class _TaskQueueCard(QFrame):
-    """Background task queue: parallel top-level agent runs with live status."""
-
-    def __init__(self, queue: TaskQueueManager, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._queue = queue
-        self.setObjectName("kali-card-3d")
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 8, 12, 8)
-        layout.setSpacing(4)
-
-        head = QHBoxLayout()
-        head.setContentsMargins(0, 0, 0, 0)
-        self.title = QLabel("Background Tasks")
-        self.title.setObjectName("kali-text-strong")
-        head.addWidget(self.title, 1)
-        self.count_label = QLabel("")
-        self.count_label.setObjectName("kali-text-muted")
-        head.addWidget(self.count_label)
-        self.clear_btn = QPushButton("Clear done")
-        self.clear_btn.setObjectName("kali-btn-secondary-3d")
-        self.clear_btn.setProperty("secondary", True)
-        self.clear_btn.setToolTip("Remove completed, failed and cancelled tasks from the list")
-        self.clear_btn.clicked.connect(self._clear_finished)
-        head.addWidget(self.clear_btn)
-        layout.addLayout(head)
-
-        self.rows_layout = QVBoxLayout()
-        self.rows_layout.setContentsMargins(0, 0, 0, 0)
-        self.rows_layout.setSpacing(3)
-        layout.addLayout(self.rows_layout)
-
-        self.refresh()
-
-    def _clear_finished(self) -> None:
-        self._queue.clear_finished()
-
-    def refresh(self) -> None:
-        tasks = self._queue.snapshot()
-        counts = self._queue.counts()
-        running, queued = counts.get("running", 0), counts.get("queued", 0)
-        self.count_label.setText(
-            f"{running} running · {queued} queued" if (running or queued) else ""
-        )
-        while self.rows_layout.count():
-            item = self.rows_layout.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.deleteLater()
-        for snap in tasks[-8:]:
-            status = str(snap.get("status", "queued"))
-            glyph = {
-                "queued": "○",
-                "running": "●",
-                "completed": "✓",
-                "failed": "✕",
-                "cancelled": "◌",
-            }.get(status, "○")
-            title = str(snap.get("title") or "Untitled task")[:70]
-            detail = str(snap.get("detail") or status)[:80]
-            row = QWidget()
-            row_lay = QHBoxLayout(row)
-            row_lay.setContentsMargins(0, 0, 0, 0)
-            row_lay.setSpacing(6)
-            label = QLabel(f"{glyph}  {title}  —  {detail}")
-            label.setObjectName("planStepRow")
-            label.setProperty("state", status if status != "running" else "in_progress")
-            label.setWordWrap(True)
-            row_lay.addWidget(label, 1)
-            if status in {"queued", "running"}:
-                stop = QPushButton("Cancel")
-                stop.setObjectName("kali-btn-secondary-3d")
-                stop.setProperty("secondary", True)
-                stop.setToolTip("Cancel this background task")
-                task_id = str(snap.get("id", ""))
-                stop.clicked.connect(lambda _=False, tid=task_id: self._queue.cancel(tid))
-                row_lay.addWidget(stop)
-            self.rows_layout.addWidget(row)
-        self.setVisible(len(tasks) > 0)
-
-
 class _ExecutionTrace(QFrame):
     """One collapsible execution trace per assistant turn (D5/G8).
 
@@ -1010,7 +872,7 @@ class _MessageBubble(QFrame):
         if not is_user:
             glyph = self._AVATAR_GLYPHS.get(kind, "?")
             avatar = QLabel(glyph)
-            avatar.setObjectName("kali-chip-3d")
+            avatar.setObjectName("msgAvatar")
             avatar.setProperty("kind", kind)
             avatar.setFixedSize(28, 28)
             avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1198,70 +1060,6 @@ def _format_token_count(count: int) -> str:
     return str(count)
 
 
-class AgentWorker(QObject):
-    delta = Signal(str)
-    thought = Signal(str)
-    usage_reported = Signal(int, int)
-    status = Signal(str)
-    tool_call = Signal(str, str)
-    tool_result = Signal(str, str)
-    approval_requested = Signal(str, str, str, str, str)
-    finished = Signal(str)
-    failed = Signal(str)
-
-    def __init__(
-        self,
-        runtime: AgentRuntime,
-        session_id: str,
-        text: str,
-        *,
-        model_override: str | None = None,
-        temperature_override: float | None = None,
-        options_override: dict | None = None,
-        keep_alive: str | None = None,
-        tools_enabled: bool = True,
-    ) -> None:
-        super().__init__()
-        self.runtime = runtime
-        self.session_id = session_id
-        self.text = text
-        self.model_override = model_override
-        self.temperature_override = temperature_override
-        self.options_override = options_override
-        self.keep_alive = keep_alive
-        self.tools_enabled = tools_enabled
-
-    @Slot()
-    def run(self) -> None:
-        try:
-            result = asyncio.run(self._run())
-            self.finished.emit(result)
-        except Exception as exc:
-            self.failed.emit(f"{type(exc).__name__}: {exc}")
-
-    async def _run(self) -> str:
-        return await self.runtime.run(
-            self.session_id,
-            self.text,
-            on_delta=lambda d: self.delta.emit(d),
-            on_thought=lambda t: self.thought.emit(t),
-            on_usage=lambda p, e: self.usage_reported.emit(p, e),
-            on_status=lambda s: self.status.emit(s),
-            on_tool=lambda n, a: self.tool_call.emit(n, json.dumps(a, default=str)[:4000]),
-            on_tool_result=lambda n, r: self.tool_result.emit(n, str(r)[:4000]),
-            on_approval=(
-                lambda aid, n, a, old, new: self.approval_requested.emit(
-                    aid, n, str(a)[:1200], old, new
-                )
-            ),
-            model_override=self.model_override,
-            temperature_override=self.temperature_override,
-            options_override=self.options_override,
-            keep_alive=self.keep_alive,
-            tools_enabled=self.tools_enabled,
-        )
-
-
 class ChatPanel(QWidget):
     # Emitted after a run completes so the shell can refresh token/cost totals.
     run_finished = Signal()
@@ -1281,32 +1079,27 @@ class ChatPanel(QWidget):
     run_checks_requested = Signal()
     # Emitted by the graph pill in the selector row (Kilo-style right icons).
     spatial_map_requested = Signal()
+    # ACP events from the Kilo client, whichever call produced them.
+    acp_event = Signal(object)
 
-    def __init__(self, runtime: AgentRuntime, parent: QWidget | None = None) -> None:
+    def __init__(self, state: AppState, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.runtime = runtime
-        self.session = self.runtime.create_session()
-        self.task_queue = TaskQueueManager(self.runtime, self)
-        self._thread: QThread | None = None
-        self._worker: AgentWorker | None = None
-        self._enhance_worker: _PromptEnhanceWorker | None = None
+        self.state = state
         self._kilo_control_worker: _KiloControlWorker | None = None
         self._tokens = DEFAULT_TOKENS
         self._task_started: float | None = None
-        self._pending_approval: str | None = None
-        self._last_verification_ok: bool | None = None
         self._pending_kilo_permission: PermissionRequest | None = None
         self._cancel_requested = False
         self._kilo = KiloCLI()
         self._kilo_discovery_worker: KiloDiscoveryWorker | None = None
         self._kilo_discovery_status: KiloStatus | None = None
-        # Ollama model names observed at discovery time; lets the Kilo send
-        # path skip its GUI-thread /api/tags probe for known models.
         self._kilo_ollama_model_names: set[str] = set()
         self._kilo_pending_prompt = ""
         self._kilo_worker: KiloWorker | None = None
         self._kilo_acp_client: KiloACPClient | None = None
         self._kilo_session_id = ""
+        self._ide_session_id = ""
+        self._ide_session_root = ""
         self._kilo_session_cwd = ""
         self._kilo_task_cwd = ""
         self._kilo_task_title = ""
@@ -1324,21 +1117,8 @@ class ChatPanel(QWidget):
         self._mention_files_cache: list[str] | None = None
         self._mention_files_ts = 0.0
         self._active_thought: _ThoughtCard | None = None
-        self._change_tracker = AgentChangeTracker(
-            runtime.storage,
-        )
         self._kilo_task_id = ""
-        self._last_submitted_raw = ""
-        self._last_submitted_full = ""
-        self._hybrid_fallback_attempted = False
-        self._pipeline = default_pipeline(
-            context_fn=self._pipeline_context_fn,
-            enhance_fn=self._pipeline_enhance_fn,
-        )
-        self._pipeline_worker: _PromptPipelineWorker | None = None
-        self._pipeline_pending: tuple[str, str] | None = None
-        self._action_gate = ActionGate(review_fn=self._action_gate_review_fn)
-        self._action_gate_worker: _ActionGateWorker | None = None
+        self._change_tracker = AgentChangeTracker(self.state.storage)
         self._build_ui()
         self._timer = QTimer(self)
         self._timer.setInterval(1000)
@@ -1358,8 +1138,9 @@ class ChatPanel(QWidget):
         outer.setSpacing(0)
 
         self.sessions_sidebar = SessionsSidebar()
-        self.sessions_sidebar.setFixedWidth(236)
+        self.sessions_sidebar.setFixedWidth(264)
         outer.addWidget(self.sessions_sidebar)
+        self.acp_event.connect(self._on_kilo_event)
 
         body = QWidget()
         layout = QVBoxLayout(body)
@@ -1367,21 +1148,36 @@ class ChatPanel(QWidget):
         layout.setSpacing(0)
         outer.addWidget(body, 1)
 
-        # ── Slim status strip: one-line routing summary ────────────────
-        # Kilo-style: the top of the chat is a muted single line
-        # (route · model · Kilo CLI state · transient status). All
-        # selectors live in the row under the composer.
+        # ── Chat header: sidebar toggle + title left, route/status right ──
+        # Qoder-style slim header bar; selectors live in the pill row
+        # under the composer.
         top_bar = QFrame()
-        top_bar.setObjectName("kali-status-strip")
-        top_bar.setFixedHeight(28)
+        top_bar.setObjectName("chatHeaderBar")
+        top_bar.setFixedHeight(40)
         strip_lay = QHBoxLayout(top_bar)
-        strip_lay.setContentsMargins(14, 0, 14, 0)
-        strip_lay.setSpacing(10)
+        strip_lay.setContentsMargins(10, 0, 14, 0)
+        strip_lay.setSpacing(8)
+
+        self.sidebar_toggle = QToolButton()
+        self.sidebar_toggle.setObjectName("kali-strip-btn")
+        self.sidebar_toggle.setText("☰")
+        self.sidebar_toggle.setCheckable(True)
+        self.sidebar_toggle.setChecked(True)
+        self.sidebar_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sidebar_toggle.setToolTip("Toggle sessions sidebar")
+        self.sidebar_toggle.toggled.connect(self._toggle_sessions_sidebar)
+        strip_lay.addWidget(self.sidebar_toggle)
+
+        self.header_title = QLabel("New chat")
+        self.header_title.setObjectName("chatHeaderTitle")
+        self.header_title.setToolTip("Current conversation")
+        strip_lay.addWidget(self.header_title)
+
+        strip_lay.addStretch(1)
 
         self.strip_label = QLabel("")
         self.strip_label.setObjectName("kali-strip-label")
-        strip_lay.addWidget(self.strip_label, 1)
-        strip_lay.addStretch(1)
+        strip_lay.addWidget(self.strip_label)
 
         self.strip_help_btn = QToolButton()
         self.strip_help_btn.setObjectName("kali-strip-btn")
@@ -1414,60 +1210,6 @@ class ChatPanel(QWidget):
         self.agent_btn.setText("● Hybrid Auto  ▾")
         self.agent_btn.setToolTip("Agent, model, and Kilo session options")
         self._agent_menu = QMenu(self.agent_btn)
-
-        # Agent sub-menu
-        agent_section = self._agent_menu.addAction("── Agent ──")
-        agent_section.setEnabled(False)
-        self._action_kilo = self._agent_menu.addAction("Kilo CLI")
-        self._action_kilo.setCheckable(True)
-        self._action_kilo.setChecked(True)
-        self._action_runtime = self._agent_menu.addAction("KALI Runtime")
-        self._action_runtime.setCheckable(True)
-        from aura.ui.qt import QActionGroup
-        ag = QActionGroup(self)
-        ag.setExclusive(True)
-        ag.addAction(self._action_kilo)
-        ag.addAction(self._action_runtime)
-        self._action_kilo.triggered.connect(lambda: self._set_agent("kilo"))
-        self._action_runtime.triggered.connect(lambda: self._set_agent("runtime"))
-
-        self._agent_menu.addSeparator()
-
-        # Hybrid Auto-Fallback toggle (Ollama <-> Kilo CLI)
-        self._action_hybrid_fallback = self._agent_menu.addAction("Hybrid Auto-Fallback (Ollama ↔ Kilo)")
-        self._action_hybrid_fallback.setCheckable(True)
-        self._action_hybrid_fallback.setChecked(True)
-        self._action_hybrid_fallback.setToolTip(
-            "Automatically fall back between Local Ollama (KALI Runtime) and Kilo CLI "
-            "if the active engine cannot respond."
-        )
-        self._action_hybrid_fallback.toggled.connect(lambda *_: self._update_route_chip())
-
-        # Prompt automation layer (runs between the user prompt and the engines)
-        self._action_prompt_pipeline = self._agent_menu.addAction("Prompt Automation Layer")
-        self._action_prompt_pipeline.setCheckable(True)
-        self._action_prompt_pipeline.setChecked(True)
-        self._action_prompt_pipeline.setToolTip(
-            "Run automation stages before each prompt reaches Kilo/Ollama: "
-            "intent routing, project context injection, prompt enhancement, plan scaffold."
-        )
-
-        # AI action oversight (per-action review during the agent loop)
-        self._action_oversight = self._agent_menu.addAction("AI Action Oversight (model reviews every action)")
-        self._action_oversight.setCheckable(True)
-        self._action_oversight.setChecked(True)
-        self._action_oversight.setToolTip(
-            "Every action the agent takes (planning, edits, commands) is reviewed by the "
-            "local model before it runs. High-risk actions always ask you; the model's "
-            "reason is shown in plain language."
-        )
-        self._action_gate_preapprove = self._agent_menu.addAction("AI Pre-approve Safe Actions (Oversight)")
-        self._action_gate_preapprove.setCheckable(True)
-        self._action_gate_preapprove.setChecked(False)
-        self._action_gate_preapprove.setToolTip(
-            "When AI oversight approves a low/medium-risk Kilo action, approve it without "
-            "showing the dialog. High-risk actions always ask you."
-        )
 
         # Auto-approve toggle
         self._action_auto_approve = self._agent_menu.addAction("Auto-approve permissions")
@@ -1548,26 +1290,10 @@ class ChatPanel(QWidget):
         self.ctx_chip.setVisible(False)
         tbl.addWidget(self.ctx_chip)
 
-        # Role selector (KALI Runtime)
-        self.role_combo = QComboBox()
-        self.role_combo.setObjectName("kali-pill-combo")
-        self.role_combo.setToolTip("Specialized AI role preset")
-        self.role_combo.addItem("Coding Agent", "")
-        self.role_combo.addItem("Architect", "architect")
-        self.role_combo.addItem("Orchestrator", "orchestrator")
-        self.role_combo.addItem("Code Review", "review")
-        self.role_combo.addItem("Docs Writer", "docs")
-        self.role_combo.currentIndexChanged.connect(self._on_role_changed)
-        tbl.addWidget(self.role_combo)
-
-        # Mode selector (KALI Runtime)
-        self.mode_combo = QComboBox()
-        self.mode_combo.setObjectName("kali-pill-combo")
-        self.mode_combo.addItems(["Code", "Plan", "Ask", "Debug"])
-        self.mode_combo.setCurrentText(self.session.mode.label)
-        self.mode_combo.currentTextChanged.connect(self._on_mode_changed)
-        self.mode_combo.setToolTip("Agent mode")
-        tbl.addWidget(self.mode_combo)
+        # Role and mode selectors belonged to the removed in-house agent runtime.
+        # Kilo owns both: its modes arrive with the ACP session and populate
+        # kilo_mode_combo above.
+        self._mode_label = "Code"
 
         # Permission mode selector (web parity: execution mode in chat header)
         self.permission_combo = QComboBox()
@@ -1684,56 +1410,52 @@ class ChatPanel(QWidget):
         self._action_auto_approve.toggled.connect(self.kilo_auto_approve.setChecked)
         self.kilo_auto_approve.toggled.connect(self._action_auto_approve.setChecked)
 
-        self.agent_combo = QComboBox()
-        self.agent_combo.addItem("Kilo CLI", "kilo")
-        self.agent_combo.addItem("KALI Runtime", "runtime")
-        self.agent_combo.setVisible(False)
-        default_agent = "runtime" if self._configured_local_runtime() else "kilo"
-        default_index = self.agent_combo.findData(default_agent)
-        if default_index >= 0:
-            self.agent_combo.setCurrentIndex(default_index)
-        self.agent_combo.currentIndexChanged.connect(self._on_agent_changed)
-
         self.refresh_runtime_state()
         self.kilo_model.currentTextChanged.connect(lambda *_: self._update_strip())
         self.runtime_model_combo.currentTextChanged.connect(lambda *_: self._update_strip())
-        self._on_agent_changed(self.agent_combo.currentIndex())
+        self._enter_kilo_mode()
 
         # ── Task card + Live Plan card ────────────────────────────────
+        # All auxiliary blocks share the feed's centered 920px column.
         self.task_card = self._build_task_card()
         self.task_card.setVisible(False)
-        layout.addWidget(self.task_card)
+        self.task_card.setMaximumWidth(920)
+        layout.addWidget(self.task_card, 0, Qt.AlignmentFlag.AlignHCenter)
 
         self.plan_card = _PlanCard()
         self.plan_card.setVisible(False)
+        self.plan_card.setMaximumWidth(920)
         self.plan_card.execute_requested.connect(self._execute_active_plan)
-        layout.addWidget(self.plan_card)
-
-        self.task_queue_card = _TaskQueueCard(self.task_queue)
-        self.task_queue.queue_changed.connect(self.task_queue_card.refresh)
-        self.task_queue.task_updated.connect(lambda _tid: self.task_queue_card.refresh())
-        layout.addWidget(self.task_queue_card)
+        layout.addWidget(self.plan_card, 0, Qt.AlignmentFlag.AlignHCenter)
 
         # ── Message feed ──────────────────────────────────────────────
+        # Qoder-style centered reading column: the feed is capped at a
+        # comfortable measure and centered inside the scroll area.
         self.chat_scroll = QScrollArea()
         self.chat_scroll.setWidgetResizable(True)
         self.chat_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.chat_scroll.setMinimumHeight(220)
         self.chat_scroll.setObjectName("kali-well-3d")
+        chat_host = QWidget()
+        chat_host_layout = QHBoxLayout(chat_host)
+        chat_host_layout.setContentsMargins(0, 0, 0, 0)
+        chat_host_layout.setSpacing(0)
+        chat_host_layout.addStretch(1)
         self.chat_body = QWidget()
         self.chat_body.setObjectName("kali-chat-canvas")
+        self.chat_body.setMaximumWidth(920)
         self.chat_layout = QVBoxLayout(self.chat_body)
-        self.chat_layout.setContentsMargins(20, 18, 20, 18)
+        self.chat_layout.setContentsMargins(24, 20, 24, 20)
         self.chat_layout.setSpacing(14)
         self.chat_layout.addStretch(1)
-        self.chat_scroll.setWidget(self.chat_body)
+        chat_host_layout.addWidget(self.chat_body)
+        chat_host_layout.addStretch(1)
+        self.chat_scroll.setWidget(chat_host)
         layout.addWidget(self.chat_scroll, 1)
 
         self.transcript = QTextEdit()
         self.transcript.setReadOnly(True)
         self.transcript.setVisible(False)
-        self._current_response_start = ""
-        self._stream_buffer = ""
         self._active_assistant: _MessageBubble | None = None
         self._active_trace: _ExecutionTrace | None = None
         self._streaming_label: QLabel | None = None
@@ -1743,7 +1465,8 @@ class ChatPanel(QWidget):
         # ── Approval card (supports both KALI Runtime and Kilo ACP) ──
         self.approval_card = self._build_approval_card()
         self.approval_card.setVisible(False)
-        layout.addWidget(self.approval_card)
+        self.approval_card.setMaximumWidth(920)
+        layout.addWidget(self.approval_card, 0, Qt.AlignmentFlag.AlignHCenter)
 
         # ── Composer ─────────────────────────────────────────────────
         # Follow-up suggestion chips (web parity: kali-followups footer).
@@ -1783,16 +1506,18 @@ class ChatPanel(QWidget):
         self._fix_verification_btn.setVisible(False)
         followup_layout.addWidget(self._fix_verification_btn)
         self.followup_bar.setVisible(False)
-        layout.addWidget(self.followup_bar)
+        self.followup_bar.setMaximumWidth(920)
+        layout.addWidget(self.followup_bar, 0, Qt.AlignmentFlag.AlignHCenter)
 
         composer_wrapper = QWidget()
-        composer_wrapper.setObjectName("kali-well-3d")
+        composer_wrapper.setObjectName("chatComposerWrapper")
+        composer_wrapper.setMaximumWidth(920)
         wrapper_layout = QVBoxLayout(composer_wrapper)
         wrapper_layout.setContentsMargins(12, 6, 12, 12)
         wrapper_layout.setSpacing(0)
 
         composer = QFrame()
-        composer.setObjectName("kali-panel-3d")
+        composer.setObjectName("chatComposer")
         composer_layout = QVBoxLayout(composer)
         composer_layout.setContentsMargins(14, 10, 14, 10)
         composer_layout.setSpacing(8)
@@ -1809,8 +1534,8 @@ class ChatPanel(QWidget):
         self.input = _TaskInput()
         self.input.setObjectName("kali-input-3d")
         self._update_placeholder()
-        self.input.setMaximumHeight(120)
-        self.input.setMinimumHeight(56)
+        self.input.setMaximumHeight(140)
+        self.input.setMinimumHeight(64)
         self.input.submit_requested.connect(self.send_message)
         self.input.attach_slash_commands(SLASH_COMMANDS, self._handle_slash_command)
         self.input.set_file_provider(self._mention_file_candidates)
@@ -1837,13 +1562,6 @@ class ChatPanel(QWidget):
         self.context_btn.setMenu(ctx_menu)
         bottom_row.addWidget(self.context_btn)
 
-        self.enhance_btn = QPushButton("Enhance Prompt")
-        self.enhance_btn.setProperty("secondary", True)
-        self.enhance_btn.setObjectName("kali-btn-secondary-3d")
-        self.enhance_btn.setToolTip("Refine your draft prompt using the configured Prompt Enhancement model")
-        self.enhance_btn.clicked.connect(self._enhance_current_prompt)
-        bottom_row.addWidget(self.enhance_btn)
-
         # Approval chip (screenshot parity: "Standard" + lock inside the
         # composer toolbar). A view over permission_combo: clicking opens
         # the mode menu; combo changes re-sync the label.
@@ -1867,11 +1585,9 @@ class ChatPanel(QWidget):
         self.budget_chip.setToolTip("Context window budget for the next prompt")
         bottom_row.addWidget(self.budget_chip)
         self.input.textChanged.connect(self._update_budget_chip)
-        self.input.textChanged.connect(self._sync_enhance_enabled)
         self.ctx_combo.currentIndexChanged.connect(self._update_budget_chip)
         self.run_finished.connect(self._update_budget_chip)
         self._update_budget_chip()
-        self._sync_enhance_enabled()
 
         self.clear_btn = QPushButton("New chat")
         self.clear_btn.setProperty("secondary", True)
@@ -1896,23 +1612,23 @@ class ChatPanel(QWidget):
         self.cancel_btn.setEnabled(False)
         bottom_row.addWidget(self.cancel_btn)
 
-        self.send_btn = QPushButton("Send  ↵")
-        self.send_btn.setProperty("primary", True)
-        self.send_btn.setObjectName("kali-btn-primary-3d")
+        self.send_btn = QPushButton("↑")
+        self.send_btn.setObjectName("kali-btn-send")
+        self.send_btn.setFixedSize(36, 36)
+        self.send_btn.setToolTip("Send (Enter)")
+        self.send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.send_btn.clicked.connect(self.send_message)
         bottom_row.addWidget(self.send_btn)
 
         composer_layout.addLayout(bottom_row)
         wrapper_layout.addWidget(composer)
-        layout.addWidget(composer_wrapper)
+        layout.addWidget(composer_wrapper, 0, Qt.AlignmentFlag.AlignHCenter)
 
         # Selector row + params bar sit directly under the composer.
-        layout.addWidget(self._params_bar)
-        layout.addWidget(selector_row)
-
-        self.result_card = self._build_result_card()
-        self.result_card.setVisible(False)
-        layout.addWidget(self.result_card)
+        self._params_bar.setMaximumWidth(920)
+        layout.addWidget(self._params_bar, 0, Qt.AlignmentFlag.AlignHCenter)
+        selector_row.setMaximumWidth(920)
+        layout.addWidget(selector_row, 0, Qt.AlignmentFlag.AlignHCenter)
 
     @Slot(int)
     def _on_permission_mode_changed(self, index: int) -> None:
@@ -1937,13 +1653,6 @@ class ChatPanel(QWidget):
             self.permission_combo.setCurrentIndex(idx)
             self.permission_combo.blockSignals(False)
 
-    def _set_agent(self, key: str) -> None:
-        """Switch agent via the popup menu, keeping the hidden combo in sync."""
-        idx = self.agent_combo.findData(key)
-        if idx >= 0:
-            self.agent_combo.setCurrentIndex(idx)
-        self.kilo_model.setVisible(key == "kilo")
-
     def _insert_empty_card(self) -> None:
         """Add the welcome card centered as a column inside the chat feed."""
         self.empty_card = self._build_empty_state_card()
@@ -1963,14 +1672,14 @@ class ChatPanel(QWidget):
         layout.setContentsMargins(20, 22, 20, 20)
         layout.setSpacing(12)
 
-        hero = QLabel("KALI Code Agent")
+        hero = QLabel("What can I help you build?")
         hero.setObjectName("kali-text-hero")
         hero.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(hero)
 
         self.empty_state = QLabel(
-            "Build, debug, and review with local Ollama models or Kilo Code ACP.\n"
-            "Attach files with @ Context or select a quick workflow below."
+            "Describe a task and Kilo will plan, edit, and verify it in your workspace.\n"
+            "Attach files with @ Context or pick a quick start below."
         )
         self.empty_state.setObjectName("kali-text-muted")
         self.empty_state.setWordWrap(True)
@@ -2029,7 +1738,7 @@ class ChatPanel(QWidget):
 
     def _mention_file_candidates(self) -> list[str]:
         """Workspace-relative file paths for the @-mention popup (cached)."""
-        root = self.runtime.workspace.root
+        root = self.state.workspace.root
         if root is None:
             return []
         now = time.monotonic()
@@ -2055,7 +1764,7 @@ class ChatPanel(QWidget):
 
     def _attach_mentioned_file(self, rel_path: str) -> None:
         """Attach the content of an @-mentioned workspace file to the prompt."""
-        root = self.runtime.workspace.root
+        root = self.state.workspace.root
         if root is None:
             self._set_status("Open a workspace first")
             return
@@ -2154,9 +1863,9 @@ class ChatPanel(QWidget):
         budget = budget_summary(
             attachments=[body for _, body in self._attached_contexts],
             history=[
-                m.content
-                for m in self.session.messages
-                if m.role in ("user", "assistant") and m.content
+                line
+                for line in self.transcript.toPlainText().splitlines()
+                if line.strip()
             ],
             draft=self.input.toPlainText(),
             num_ctx=num_ctx,
@@ -2176,48 +1885,6 @@ class ChatPanel(QWidget):
         )
         self.budget_chip.style().unpolish(self.budget_chip)
         self.budget_chip.style().polish(self.budget_chip)
-
-    def _enhance_current_prompt(self) -> None:
-        raw = self.input.toPlainText().strip()
-        if not raw or self._enhance_worker is not None or self.is_running():
-            return
-        ws_root = self.runtime.workspace.root
-        ws_summary = f"Project root: {ws_root}" if ws_root else ""
-        if self._attached_contexts:
-            ws_summary += "\nAttached: " + ", ".join(lbl for lbl, _ in self._attached_contexts)
-        self.enhance_btn.setEnabled(False)
-        self.enhance_btn.setText("Refining…")
-        self._set_status("Refining prompt…")
-        worker = _PromptEnhanceWorker(self.runtime, raw, ws_summary, self)
-        worker.finished_text.connect(self._on_prompt_enhanced)
-        worker.failed.connect(self._on_prompt_enhance_failed)
-        worker.finished.connect(worker.deleteLater)
-        worker.finished.connect(self._cleanup_enhance_worker)
-        self._enhance_worker = worker
-        worker.start()
-
-    @Slot(str)
-    def _on_prompt_enhanced(self, improved: str) -> None:
-        if improved.strip():
-            self.input.setPlainText(improved.strip())
-        self._set_status("Prompt enhanced")
-
-    @Slot(str)
-    def _on_prompt_enhance_failed(self, err: str) -> None:
-        self._set_status("Prompt enhancement unavailable")
-        self.activity.emit("fail", "Enhance prompt failed", err[:160])
-
-    @Slot()
-    def _cleanup_enhance_worker(self) -> None:
-        self._enhance_worker = None
-        self.enhance_btn.setEnabled(self.input.toPlainText().strip() != "")
-        self.enhance_btn.setText("Enhance Prompt")
-
-    def _sync_enhance_enabled(self) -> None:
-        """Keep Enhance Prompt greyed out while the draft is empty."""
-        if getattr(self, "_enhance_worker", None) is not None:
-            return
-        self.enhance_btn.setEnabled(self.input.toPlainText().strip() != "")
 
     def _build_task_card(self) -> QFrame:
         card = QFrame()
@@ -2244,38 +1911,6 @@ class ChatPanel(QWidget):
         layout.addWidget(self.task_meta)
         return card
 
-    def _build_result_card(self) -> QFrame:
-        card = QFrame()
-        card.setObjectName("kali-card-3d")
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(6)
-        top = QHBoxLayout()
-        top.setSpacing(8)
-        check = QLabel("✓")
-        check.setObjectName("kali-chip-3d")
-        check.setProperty("state", "done")
-        top.addWidget(check)
-        self.result_title = QLabel("Task complete")
-        self.result_title.setObjectName("kali-text-strong")
-        top.addWidget(self.result_title, 1)
-        layout.addLayout(top)
-        self.result_detail = QLabel("")
-        self.result_detail.setWordWrap(True)
-        self.result_detail.setObjectName("kali-text-muted")
-        layout.addWidget(self.result_detail)
-        self.result_files = QLabel("")
-        self.result_files.setObjectName("kali-text-muted")
-        self.result_files.setWordWrap(True)
-        layout.addWidget(self.result_files)
-        self.restore_btn = QPushButton("Restore backups")
-        self.restore_btn.setProperty("secondary", True)
-        self.restore_btn.setObjectName("kali-btn-secondary-3d")
-        self.restore_btn.setToolTip("Restore the files this task changed from its backups")
-        self.restore_btn.clicked.connect(self._restore_changes)
-        layout.addWidget(self.restore_btn)
-        return card
-
     def _build_approval_card(self) -> QFrame:
         card = QFrame()
         card.setObjectName("kali-card-3d")
@@ -2300,24 +1935,6 @@ class ChatPanel(QWidget):
         self.approval_diff = DiffView()
         layout.addWidget(self.approval_diff)
 
-        # KALI Runtime fixed buttons
-        self._kali_approval_bar = QWidget()
-        kali_buttons = QHBoxLayout(self._kali_approval_bar)
-        kali_buttons.setContentsMargins(0, 0, 0, 0)
-        kali_buttons.setSpacing(8)
-        approve = QPushButton("Approve")
-        approve.setProperty("primary", True)
-        approve.setObjectName("kali-btn-primary-3d")
-        approve.clicked.connect(lambda: self._resolve_approval(True))
-        deny = QPushButton("Deny")
-        deny.setProperty("danger", True)
-        deny.setObjectName("kali-btn-danger-3d")
-        deny.clicked.connect(lambda: self._resolve_approval(False))
-        kali_buttons.addWidget(approve)
-        kali_buttons.addWidget(deny)
-        kali_buttons.addStretch()
-        layout.addWidget(self._kali_approval_bar)
-
         # Dynamic Kilo ACP option buttons
         self._kilo_approval_bar = QWidget()
         self._kilo_approval_layout = QHBoxLayout(self._kilo_approval_bar)
@@ -2340,20 +1957,6 @@ class ChatPanel(QWidget):
                 bubble.set_text(bubble.raw_text)
 
     # -- task lifecycle ------------------------------------------------
-    def _on_mode_changed(self, label: str) -> None:
-        self.runtime.set_mode(self.session.id, label.lower())
-        self._update_placeholder()
-        if hasattr(self, "role_combo") and self.role_combo.currentData():
-            self.role_combo.blockSignals(True)
-            self.role_combo.setCurrentIndex(0)
-            self.role_combo.blockSignals(False)
-
-    @Slot(int)
-    def _on_role_changed(self, index: int) -> None:
-        role_key = str(self.role_combo.itemData(index) or "")
-        self.runtime.set_role(self.session.id, role_key)
-        self._set_status(f"Role: {self.role_combo.currentText()}")
-
     @Slot(int)
     def _on_runtime_model_changed(self, index: int) -> None:
         if index < 0:
@@ -2361,7 +1964,7 @@ class ChatPanel(QWidget):
         model_id = str(self.runtime_model_combo.itemData(index) or "").strip()
         if not model_id:
             return
-        cfg = getattr(getattr(self.runtime, "model_manager", None), "config", None)
+        cfg = getattr(self.state.model_manager, "config", None)
         ai = getattr(cfg, "ai", None)
         if ai is not None and str(getattr(ai, "model_name", "") or "") != model_id:
             ai.model_name = model_id
@@ -2374,7 +1977,7 @@ class ChatPanel(QWidget):
         """Populate the quick runtime model switcher without dropping active config."""
         if not hasattr(self, "runtime_model_combo"):
             return
-        cfg = getattr(getattr(self.runtime, "model_manager", None), "config", None)
+        cfg = getattr(self.state.model_manager, "config", None)
         ai = getattr(cfg, "ai", None)
         active = str(getattr(ai, "model_name", "") or getattr(ai, "model_path", "") or "").strip()
         self.runtime_model_combo.blockSignals(True)
@@ -2399,20 +2002,34 @@ class ChatPanel(QWidget):
     def fork_local_session(self) -> None:
         if self.is_running():
             return
-        forked = self.runtime.fork_session(self.session.id)
-        if forked is None:
+        client = self._kilo_acp_client
+        if client is None or not self._kilo_session_id:
             self._set_status("Nothing to fork")
             return
-        self.session = forked
-        self._set_status(f"Forked session {forked.id[:8]}")
-        self.activity.emit("info", "Session forked", forked.id[:8])
+        root = self.state.workspace.root
+        cwd = str(root) if root else str(Path.cwd())
+        try:
+            forked = client.fork_session(self._kilo_session_id, cwd)
+        except Exception as exc:
+            self._set_status(f"Fork failed: {exc}")
+            return
+        new_id = str(forked.get("sessionId") or forked.get("id") or "")
+        if not new_id:
+            self._set_status("Nothing to fork")
+            return
+        self._kilo_session_id = new_id
+        self._set_status(f"Forked session {new_id[:8]}")
+        self.activity.emit("info", "Session forked", new_id[:8])
 
     def export_markdown(self) -> None:
-        md = self.runtime.export_session_markdown(self.session.id)
-        if not md.strip():
+        md = self.transcript.toPlainText().strip()
+        if not md:
             self._set_status("Nothing to export")
             return
-        start = str((self.runtime.workspace.root or Path.home()) / f"kali-session-{self.session.id[:8]}.md")
+        root = self.state.workspace.root
+        start = str(
+            (root or Path.home()) / f"kali-session-{self._kilo_session_id[:8] or 'session'}.md"
+        )
         path, _ = QFileDialog.getSaveFileName(self, "Export Conversation", start, "Markdown (*.md);;All Files (*)")
         if not path:
             return
@@ -2422,19 +2039,13 @@ class ChatPanel(QWidget):
         except OSError as exc:
             QMessageBox.warning(self, "Export failed", str(exc))
 
-    def _configured_local_runtime(self) -> bool:
-        config = getattr(getattr(self.runtime, "model_manager", None), "config", None)
-        ai = getattr(config, "ai", None)
-        provider = str(getattr(ai, "provider", "") or "").lower()
-        return provider in {"ollama", "ollama_v1", "llamacpp"}
-
     def _is_local_only(self) -> bool:
-        config = getattr(getattr(self.runtime, "model_manager", None), "config", None)
+        config = getattr(self.state.model_manager, "config", None)
         ai = getattr(config, "ai", None)
         return bool(getattr(ai, "local_only", False))
 
     def _active_model_tooltip(self) -> str:
-        config = getattr(getattr(self.runtime, "model_manager", None), "config", None)
+        config = getattr(self.state.model_manager, "config", None)
         ai = getattr(config, "ai", None)
         if ai is None:
             return "No model configured"
@@ -2450,7 +2061,7 @@ class ChatPanel(QWidget):
         return " | ".join(parts)
 
     def refresh_runtime_state(self) -> None:
-        cfg = getattr(getattr(self.runtime, "model_manager", None), "config", None)
+        cfg = getattr(self.state.model_manager, "config", None)
         ai = getattr(cfg, "ai", None)
         if ai is not None:
             if hasattr(self, "temp_spin"):
@@ -2470,33 +2081,25 @@ class ChatPanel(QWidget):
         self.status_label.setToolTip(self._active_model_tooltip())
         self._set_status("Ready")
 
-    def _on_agent_changed(self, _index: int) -> None:
-        kilo = self.agent_combo.currentData() == "kilo"
-        self._action_kilo.setChecked(kilo)
-        self._action_runtime.setChecked(not kilo)
-        self.kilo_model.setVisible(kilo)
-        self.kilo_mode_combo.setVisible(kilo and self.kilo_mode_combo.count() > 0)
-        self.kilo_session_combo.setVisible(kilo)
-        self.kilo_auto_approve.setVisible(kilo)
+    def _enter_kilo_mode(self) -> None:
+        """Kilo CLI is the only agent backend; reveal its controls once."""
+        self.kilo_model.setVisible(True)
+        self.kilo_mode_combo.setVisible(self.kilo_mode_combo.count() > 0)
+        self.kilo_session_combo.setVisible(True)
+        self.kilo_auto_approve.setVisible(True)
         if hasattr(self, "setup_kilo_ollama_btn"):
-            self.setup_kilo_ollama_btn.setVisible(kilo)
+            self.setup_kilo_ollama_btn.setVisible(True)
         if hasattr(self, "test_kilo_ollama_btn"):
-            self.test_kilo_ollama_btn.setVisible(kilo)
+            self.test_kilo_ollama_btn.setVisible(True)
         if hasattr(self, "runtime_model_combo"):
-            self.runtime_model_combo.setVisible(not kilo)
-        if hasattr(self, "role_combo"):
-            self.role_combo.setVisible(not kilo)
+            self.runtime_model_combo.setVisible(False)
         if hasattr(self, "params_btn"):
-            self.params_btn.setVisible(not kilo)
-            if kilo:
-                self._params_bar.setVisible(False)
-        self.mode_combo.setEnabled(not kilo)
-        self.mode_combo.setVisible(not kilo)
+            self.params_btn.setVisible(False)
+            self._params_bar.setVisible(False)
         self._update_route_chip()
         self._update_placeholder()
-        if kilo:
-            self._refresh_kilo_session_choices()
-            self._start_kilo_discovery()
+        self._refresh_kilo_session_choices()
+        self._start_kilo_discovery()
 
     def _start_kilo_discovery(self) -> None:
         if self._kilo_discovery_status is not None or self._kilo_discovery_worker is not None:
@@ -2550,7 +2153,7 @@ class ChatPanel(QWidget):
         # Prefer the configured local coding model when present.
         preferred = ""
         try:
-            cfg = getattr(getattr(self.runtime, "model_manager", None), "config", None)
+            cfg = getattr(self.state.model_manager, "config", None)
             ai = getattr(cfg, "ai", None)
             model = str(getattr(ai, "model_name", "") or getattr(ai, "model_path", "") or "").strip()
             if model:
@@ -2569,7 +2172,11 @@ class ChatPanel(QWidget):
         self._kilo_pending_prompt = ""
         if prompt:
             self.send_btn.setEnabled(True)
-            self._start_kilo_task(prompt, status)
+            if isinstance(prompt, tuple):
+                payload, raw, deferred = prompt
+                self._start_kilo_task(payload, status, display_title=raw, deferred=deferred)
+            else:
+                self._start_kilo_task(prompt, status)
         elif status.available:
             self._set_status(
                 "Kilo ready"
@@ -2592,7 +2199,7 @@ class ChatPanel(QWidget):
         return str(data) if data else "kilo/kilo-auto/free"
 
     def _ollama_base_url(self) -> str:
-        config = getattr(getattr(self.runtime, "model_manager", None), "config", None)
+        config = getattr(self.state.model_manager, "config", None)
         ai = getattr(config, "ai", None)
         base = str(getattr(ai, "base_url", "") or "").strip() or "http://127.0.0.1:11434"
         base = base.rstrip("/")
@@ -2603,14 +2210,67 @@ class ChatPanel(QWidget):
     def _ollama_v1_base_url(self) -> str:
         return self._ollama_base_url().rstrip("/") + "/v1"
 
+    def _ollama_keep_alive(self, model: str) -> None:
+        """Ask Ollama to keep ``model`` resident for an hour. Best-effort."""
+        try:
+            import httpx
+
+            with httpx.Client(base_url=self._ollama_base_url(), timeout=5.0) as client:
+                client.post(
+                    "/api/generate",
+                    json={"model": model, "prompt": "", "keep_alive": "1h"},
+                )
+        except Exception:
+            pass
+
+    def _kilo_mcp_specs(self, root: Path | None = None) -> list[dict]:
+        """MCP servers for ``session/new``: the IDE context server first, then user servers."""
+        specs: list[dict] = []
+        workspace = root or self.state.workspace.root
+        if workspace is not None:
+            specs.append(
+                {
+                    "name": "kali-ide-context",
+                    "command": sys.executable,
+                    "args": [
+                        "-m",
+                        "aura.integrations.ide_context_server",
+                        "--root",
+                        str(workspace),
+                    ],
+                    "env": [],
+                }
+            )
+        manager = getattr(self.state, "mcp_manager", None)
+        if manager is None:
+            return specs
+        seen = {"kali-ide-context"}
+        try:
+            configs = manager.servers()
+        except Exception:
+            return specs
+        for cfg in configs:
+            if not getattr(cfg, "enabled", True):
+                continue
+            try:
+                spec = cfg.to_acp_spec()
+            except Exception:
+                continue
+            name = str(spec.get("name") or "")
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            specs.append(spec)
+        return specs
+
     def _setup_kilo_ollama_from_chat(self) -> None:
-        root = self.runtime.workspace.root
+        root = self.state.workspace.root
         if root is None:
             self._set_status("Open a project first")
             return
         model_id = self._kilo_model_id()
         if not str(model_id).startswith("ollama/"):
-            cfg = getattr(getattr(self.runtime, "model_manager", None), "config", None)
+            cfg = getattr(self.state.model_manager, "config", None)
             ai = getattr(cfg, "ai", None)
             model = str(getattr(ai, "model_name", "") or getattr(ai, "model_path", "") or "qwen2.5-coder:3b").strip()
             model_id = model if model.startswith("ollama/") else f"ollama/{model}"
@@ -2629,13 +2289,13 @@ class ChatPanel(QWidget):
             )
 
     def _test_kilo_ollama_from_chat(self) -> None:
-        root = self.runtime.workspace.root
+        root = self.state.workspace.root
         if root is None:
             self._set_status("Open a project first")
             return
         model_id = self._kilo_model_id()
         if not str(model_id).startswith("ollama/"):
-            cfg = getattr(getattr(self.runtime, "model_manager", None), "config", None)
+            cfg = getattr(self.state.model_manager, "config", None)
             ai = getattr(cfg, "ai", None)
             model = str(getattr(ai, "model_name", "") or getattr(ai, "model_path", "") or "qwen2.5-coder:3b").strip()
             model_id = model if model.startswith("ollama/") else f"ollama/{model}"
@@ -2672,7 +2332,7 @@ class ChatPanel(QWidget):
                     model_set = f"{type(exc).__name__}: {exc}"
             finally:
                 try:
-                    acp.close()
+                    acp.shutdown()
                 except Exception:
                     pass
             msg = (
@@ -2702,7 +2362,7 @@ class ChatPanel(QWidget):
         config_path = default_project_config_path(root)
         manager = KiloConfigManager(config_path)
         allow_sidecar = config_path.suffix.lower() == ".jsonc"
-        config = getattr(getattr(self.runtime, "model_manager", None), "config", None)
+        config = getattr(self.state.model_manager, "config", None)
         ai = getattr(config, "ai", None)
         context = int(getattr(ai, "ollama_context_tokens", 32768) or 32768)
         output = int(getattr(ai, "ollama_output_tokens", 8192) or 8192)
@@ -2782,7 +2442,7 @@ class ChatPanel(QWidget):
     def fork_kilo_session(self) -> None:
         client = self._kilo_acp_client
         sid = self._kilo_session_id
-        root = self.runtime.workspace.root
+        root = self.state.workspace.root
         if not client or not sid or root is None or self._kilo_control_worker is not None:
             return
         self._set_status("Forking Kilo session…")
@@ -2832,12 +2492,12 @@ class ChatPanel(QWidget):
             if new_sid:
                 self._kilo_session_id = new_sid
                 self._kilo_resume_selected = False
-                if self.runtime.storage is not None and self._kilo_project_id:
-                    self.runtime.storage.save_kilo_session(
+                if self.state.storage is not None and self._kilo_project_id:
+                    self.state.storage.save_kilo_session(
                         KiloSessionRecord(
                             session_id=new_sid,
                             project_id=self._kilo_project_id,
-                            project_root=str(self.runtime.workspace.root or ""),
+                            project_root=str(self.state.workspace.root or ""),
                             protocol_version=1,
                             runtime_version=self._kilo_runtime_version,
                             title=f"Fork · {self._kilo_task_title[:60] or new_sid[:8]}",
@@ -2849,8 +2509,8 @@ class ChatPanel(QWidget):
                 self._set_status(f"Forked Kilo session {new_sid[:8]}")
         elif action == "close":
             closed_id = str(result or "")
-            if closed_id and self.runtime.storage is not None:
-                self.runtime.storage.update_kilo_session_status(closed_id, "closed")
+            if closed_id and self.state.storage is not None:
+                self.state.storage.update_kilo_session_status(closed_id, "closed")
             self._kilo_session_id = ""
             self._kilo_resume_selected = False
             self._refresh_kilo_session_choices("")
@@ -2869,8 +2529,8 @@ class ChatPanel(QWidget):
         self._kilo_control_worker = None
 
     def _refresh_kilo_session_choices(self, selected_id: str = "") -> None:
-        storage = self.runtime.storage
-        root = self.runtime.workspace.root
+        storage = self.state.storage
+        root = self.state.workspace.root
         self.kilo_session_combo.blockSignals(True)
         self.kilo_session_combo.clear()
         self.kilo_session_combo.addItem("New Kilo session", "")
@@ -2908,7 +2568,7 @@ class ChatPanel(QWidget):
         if index < 0:
             return
         session_id = str(self.kilo_session_combo.itemData(index) or "")
-        root = self.runtime.workspace.root
+        root = self.state.workspace.root
         if not session_id or root is None:
             self._kilo_session_id = ""
             self._kilo_session_cwd = ""
@@ -2987,20 +2647,33 @@ class ChatPanel(QWidget):
         ]
         return "\n\n".join(blocks) + "\n\n" + raw_text
 
-    def _send_kilo(self, text: str, *, full_prompt: str | None = None) -> None:
+    def _send_kilo(
+        self,
+        text: str,
+        *,
+        full_prompt: str | None = None,
+        deferred: object | None = None,
+    ) -> None:
         payload = full_prompt if full_prompt is not None else text
         status = self._kilo_discovery_status
         if status is None:
             if self._kilo_pending_prompt:
                 return
-            self._kilo_pending_prompt = payload
+            self._kilo_pending_prompt = (payload, text, deferred)
             self.input.clear()
             self.send_btn.setEnabled(False)
             self._start_kilo_discovery()
             return
-        self._start_kilo_task(payload, status, display_title=text)
+        self._start_kilo_task(payload, status, display_title=text, deferred=deferred)
 
-    def _start_kilo_task(self, text: str, status: KiloStatus, *, display_title: str | None = None) -> None:
+    def _start_kilo_task(
+        self,
+        text: str,
+        status: KiloStatus,
+        *,
+        display_title: str | None = None,
+        deferred: object | None = None,
+    ) -> None:
         shown_title = (display_title or text).strip()
         if not status.available:
             self._set_status("Kilo unavailable")
@@ -3027,7 +2700,7 @@ class ChatPanel(QWidget):
                         resp.raise_for_status()
                         names = {m.get("name") for m in (resp.json() or {}).get("models", []) if isinstance(m, dict)}
                     self._kilo_ollama_model_names = {str(n).strip().lower() for n in names if n}
-                    if wanted not in names:
+                    if wanted.strip().lower() not in self._kilo_ollama_model_names:
                         self._append_html(
                             f"<pre style='color:{self._tokens['error']}'>"
                             f"Local Ollama model '{_esc(wanted)}' is not installed. "
@@ -3049,14 +2722,22 @@ class ChatPanel(QWidget):
                     self.input.setPlainText(shown_title)
                     self.send_btn.setEnabled(True)
                     return
-        root = self.runtime.workspace.root
+            # Keep the model resident so mid-task eviction can't force a
+            # multi-second reload. Fire-and-forget: never block the send path.
+            threading.Thread(
+                target=self._ollama_keep_alive,
+                args=(wanted,),
+                daemon=True,
+                name="ollama-keep-alive",
+            ).start()
+        root = self.state.workspace.root
         if root is None:
             self._set_status("Open a project first")
             return
         project_id = ""
-        if self.runtime.storage is not None:
+        if self.state.storage is not None:
             try:
-                project_id = self.runtime.storage.get_or_create_project_id(str(root))
+                project_id = self.state.storage.get_or_create_project_id(str(root))
             except (OSError, sqlite3.Error):
                 project_id = ""
         self._kilo_project_id = project_id
@@ -3094,12 +2775,13 @@ class ChatPanel(QWidget):
                 self.input.setPlainText(shown_title)
                 return
         self._kilo_task_id = uuid.uuid4().hex[:12]
-        if self.runtime.storage is not None:
+        ide_session_id = self._ensure_ide_session(root, title=shown_title)
+        if self.state.storage is not None and ide_session_id:
             now = time.time()
-            self.runtime.storage.save_task(
+            self.state.storage.save_task(
                 TaskRecord(
                     id=self._kilo_task_id,
-                    session_id=self.session.id,
+                    session_id=ide_session_id,
                     workspace_root=str(root),
                     title=shown_title[:200],
                     description=text,
@@ -3124,7 +2806,6 @@ class ChatPanel(QWidget):
         self._active_trace = None
         self._hide_streaming_indicator()
         self.task_card.setVisible(True)
-        self.result_card.setVisible(False)
         self._cancel_requested = False
         self.task_title.setText(shown_title)
         self.task_state.setText("Running")
@@ -3188,10 +2869,13 @@ class ChatPanel(QWidget):
             replay_history=replay_history,
             auto_approve=self.kilo_auto_approve.isChecked(),
             legacy=use_legacy,
+            deferred=deferred,
+            raw_prompt=display_title or text,
+            event_sink=self._dispatch_acp_event,
+            mcp_servers=self._kilo_mcp_specs(root),
             parent=self,
         )
         worker.line.connect(self._on_kilo_line)
-        worker.event.connect(self._on_kilo_event)
         worker.session_ready.connect(self._on_kilo_session_ready)
         worker.runtime_info.connect(self._on_kilo_runtime_info)
         worker.client_ready.connect(self._on_kilo_client_ready)
@@ -3213,6 +2897,18 @@ class ChatPanel(QWidget):
         )
 
     @Slot(object)
+    def _dispatch_acp_event(self, event: ACPEvent) -> None:
+        """Route ACP events to the GUI thread.
+
+        The panel owns the client, so control calls (session replay, mode
+        changes) stream through the same sink as a prompt turn. Permission
+        requests are answered via the client's on_permission hook and never
+        reach this sink.
+        """
+        if isinstance(event, PermissionRequest):
+            return
+        self.acp_event.emit(event)
+
     def _on_kilo_event(self, event: ACPEvent) -> None:
         if isinstance(event, AgentThoughtDelta):
             self.empty_card.setVisible(False)
@@ -3233,7 +2929,6 @@ class ChatPanel(QWidget):
             if event.text:
                 self._hide_streaming_indicator()
             self._active_assistant.append_text(event.text)
-            self._stream_buffer += event.text
             cursor = self.transcript.textCursor()
             cursor.movePosition(cursor.MoveOperation.End)
             cursor.insertText(event.text)
@@ -3367,8 +3062,7 @@ class ChatPanel(QWidget):
             if midx >= 0:
                 self.kilo_mode_combo.setCurrentIndex(midx)
         self.kilo_mode_combo.blockSignals(False)
-        is_kilo = self.agent_combo.currentData() == "kilo"
-        self.kilo_mode_combo.setVisible(is_kilo and self.kilo_mode_combo.count() > 0)
+        self.kilo_mode_combo.setVisible(self.kilo_mode_combo.count() > 0)
 
         if acp_models and not self._is_local_only():
             present = {self.kilo_model.itemData(i) for i in range(self.kilo_model.count())}
@@ -3377,7 +3071,7 @@ class ChatPanel(QWidget):
                     present.add(model_id)
                     self.kilo_model.addItem(model_label, model_id)
 
-        storage = self.runtime.storage
+        storage = self.state.storage
         if storage is None or not self._kilo_project_id:
             self._sync_kilo_session_actions()
             return
@@ -3419,84 +3113,6 @@ class ChatPanel(QWidget):
             self._append_html(
                 f"<pre>[Kilo session storage error] {_esc(str(exc))}</pre>"
             )
-
-    @Slot(object)
-    # -- AI action oversight (Kilo permission flow) -----------------------
-    def _action_gate_review_fn(self, prompt: str):
-        return self.runtime.run_role_helper(
-            "fast_assistant",
-            "You review coding-agent actions for safety and correctness in the context of "
-            "the task goal. Answer in plain English only; never use JSON.",
-            prompt,
-        )
-
-    def _run_kilo_gate_review(self, request: PermissionRequest) -> None:
-        if self._action_gate_worker is not None:
-            return
-        call = request.tool_call if isinstance(request.tool_call, dict) else {}
-        kind = str(call.get("kind", "") or "")
-        detail = call.get("rawInput", call.get("content", ""))
-        self._action_gate.enabled = self._action_oversight.isChecked()
-        proposal = ActionProposal(
-            tool=str(call.get("title", "") or request.title),
-            args_summary=ActionGate.summarize_args(detail),
-            goal=self._kilo_task_title,
-            backend="kilo",
-            risk=ActionGate.classify_risk(backend="kilo", kind=kind),
-        )
-        self._set_status("AI oversight reviewing action...")
-        worker = _ActionGateWorker(self._action_gate, proposal, request, self)
-        worker.completed.connect(self._on_kilo_gate_done)
-        worker.failed.connect(self._on_kilo_gate_failed)
-        worker.finished.connect(self._cleanup_action_gate_worker)
-        worker.finished.connect(worker.deleteLater)
-        self._action_gate_worker = worker
-        worker.start()
-
-    @Slot(object, object)
-    def _on_kilo_gate_done(self, request: PermissionRequest, decision) -> None:
-        if self._pending_kilo_permission is None:
-            return
-        if request.request_id != self._pending_kilo_permission.request_id:
-            return
-        self._set_status(f"AI oversight: {decision.verdict}")
-        high_risk = ActionGate.classify_risk(
-            backend="kilo",
-            kind=str(
-                (request.tool_call or {}).get("kind", "")
-                if isinstance(request.tool_call, dict)
-                else ""
-            ),
-        ) == "high"
-        if (
-            decision.verdict == "approve"
-            and not high_risk
-            and self._action_gate_preapprove.isChecked()
-        ):
-            allow = next(
-                (o for o in request.options if o.kind == "allow_once"), None
-            )
-            if allow is not None:
-                self._append_html(
-                    f"<i style='color:{self._tokens['text_muted']}'>"
-                    f"{_esc(f'AI oversight auto-approved: {decision.reason}')}</i><br>"
-                )
-                self._resolve_kilo_permission_inline(allow)
-                return
-        prefix = f"AI oversight ({decision.verdict}): {decision.reason}\n\n"
-        self.approval_detail.setText(prefix + self.approval_detail.text())
-
-    @Slot(object, str)
-    def _on_kilo_gate_failed(self, request: PermissionRequest, error: str) -> None:
-        if self._pending_kilo_permission is None:
-            return
-        if request.request_id != self._pending_kilo_permission.request_id:
-            return
-        prefix = f"AI oversight unavailable ({error}); your approval decides.\n\n"
-        self.approval_detail.setText(prefix + self.approval_detail.text())
-
-    def _cleanup_action_gate_worker(self) -> None:
-        self._action_gate_worker = None
 
     def _on_kilo_permission(self, request: PermissionRequest) -> None:
         """Render Kilo ACP permission options inline without blocking the UI thread."""
@@ -3550,12 +3166,9 @@ class ChatPanel(QWidget):
             cancel_btn.clicked.connect(lambda: self._resolve_kilo_permission_inline(None))
             self._kilo_approval_layout.insertWidget(0, cancel_btn)
 
-        self._kali_approval_bar.setVisible(False)
         self._kilo_approval_bar.setVisible(True)
         self.approval_card.setVisible(True)
         self._set_status(f"Kilo awaiting permission: {request.title}")
-        if getattr(self, "_action_oversight", None) is not None and self._action_oversight.isChecked():
-            self._run_kilo_gate_review(request)
 
     def _resolve_kilo_permission_inline(self, selected_option: ACPOption | None) -> None:
         request = self._pending_kilo_permission
@@ -3564,7 +3177,6 @@ class ChatPanel(QWidget):
         self._pending_kilo_permission = None
         self.approval_card.setVisible(False)
         self._kilo_approval_bar.setVisible(False)
-        self._kali_approval_bar.setVisible(True)
 
         selected_id = selected_option.option_id if selected_option is not None else None
         worker = self._kilo_worker
@@ -3585,11 +3197,40 @@ class ChatPanel(QWidget):
         )
         self._set_status("Kilo running..." if approved else "Kilo permission denied")
 
+    def _ensure_ide_session(self, root: Path, title: str = "") -> str:
+        """Backing ``sessions`` row that owns Kilo tasks/audit for this workspace."""
+        storage = self.state.storage
+        if storage is None:
+            return ""
+        if (
+            self._ide_session_id
+            and self._ide_session_root == str(root)
+            and storage.load_session(self._ide_session_id) is not None
+        ):
+            return self._ide_session_id
+        record = SessionRecord(
+            id=f"sess-{uuid.uuid4().hex[:12]}",
+            workspace_root=str(root),
+            mode="kilo",
+            messages=[],
+            updated_at=time.time(),
+            title=title or "Kilo chat",
+        )
+        try:
+            storage.save_session(record)
+        except (OSError, sqlite3.Error):
+            return ""
+        self._ide_session_id = record.id
+        self._ide_session_root = str(root)
+        return record.id
+
     def _audit_kilo_permission(
         self, request: PermissionRequest, selected_option: ACPOption | None
     ) -> None:
-        storage = self.runtime.storage
-        if storage is None:
+        storage = self.state.storage
+        root = Path(self._kilo_task_cwd) if self._kilo_task_cwd else self.state.workspace.root
+        session_id = self._ide_session_id or (self._ensure_ide_session(root) if root else "")
+        if storage is None or not session_id:
             self._append_html("<pre>[audit] No local storage is configured for this decision.</pre>")
             return
         approved = selected_option is not None and selected_option.kind in {
@@ -3605,7 +3246,7 @@ class ChatPanel(QWidget):
             "option_id": selected_option.option_id if selected_option is not None else None,
         }
         try:
-            storage.log_audit(self.session.id, "kilo_permission", args, result, approved)
+            storage.log_audit(session_id, "kilo_permission", args, result, approved)
         except (OSError, sqlite3.Error) as exc:
             self._append_html(f"<pre>[audit error] {_esc(str(exc))}</pre>")
 
@@ -3665,24 +3306,6 @@ class ChatPanel(QWidget):
         self.approval_card.setVisible(False)
         self.send_btn.setEnabled(True)
         self.cancel_btn.setEnabled(False)
-        if (
-            self._action_hybrid_fallback.isChecked()
-            and not self._hybrid_fallback_attempted
-            and not self._cancel_requested
-            and not self._stream_buffer.strip()
-            and self._configured_local_runtime()
-            and self._last_submitted_raw
-        ):
-            self._hybrid_fallback_attempted = True
-            self._kilo_worker = None
-            self._set_agent("runtime")
-            self._set_status("Hybrid fallback → Ollama")
-            self._append_html(
-                f"<i style='color:{self._tokens['warning']}'>"
-                f"Kilo failed ({_esc(err[:140])}); falling back to KALI Runtime (Ollama)...</i><br>"
-            )
-            self._start_runtime_task(self._last_submitted_raw, self._last_submitted_full or self._last_submitted_raw)
-            return
         self._set_status("Kilo error")
         self._append_html(f"<pre>[error] {_esc(err)}</pre>")
         self._finish_task("Failed", err[:200])
@@ -3695,8 +3318,24 @@ class ChatPanel(QWidget):
             self._kilo_worker = None
             self._sync_kilo_session_actions()
 
+    def _record_kilo_error(self, message: str) -> None:
+        """Best-effort audit entry for Kilo-side failures; never raises."""
+        storage = self.state.storage
+        root = self.state.workspace.root
+        session_id = self._ide_session_id or (self._ensure_ide_session(root) if root else "")
+        if storage is None or not session_id:
+            return
+        try:
+            storage.log_audit(
+                session_id,
+                "kilo_error",
+                {"error": message[:500]},
+            )
+        except (OSError, sqlite3.Error):
+            pass
+
     def _set_saved_kilo_session_status(self, session_id: str, status: str) -> None:
-        storage = self.runtime.storage
+        storage = self.state.storage
         if storage is None or not session_id:
             return
         try:
@@ -3710,16 +3349,16 @@ class ChatPanel(QWidget):
     def _finalize_kilo_changes(
         self, task_state: str = "completed", failure_reason: str = ""
     ) -> None:
-        if not self._kilo_task_id or self.runtime.workspace.root is None:
+        if not self._kilo_task_id or self.state.workspace.root is None:
             return
         try:
             records = self._change_tracker.finalize_task(
                 self._kilo_task_id,
-                self.runtime.workspace.root,
+                self.state.workspace.root,
                 kilo_session_id=self._kilo_session_id,
                 project_id=self._kilo_project_id,
             )
-            storage = self.runtime.storage
+            storage = self.state.storage
             if storage is not None:
                 task = storage.load_task(self._kilo_task_id)
                 if task is not None:
@@ -3760,7 +3399,7 @@ class ChatPanel(QWidget):
         if discovery is not None and discovery.isRunning():
             discovery.wait(22000)
         self._kilo_discovery_worker = None
-        for extra_worker in (self._enhance_worker, self._kilo_control_worker):
+        for extra_worker in (self._kilo_control_worker,):
             if extra_worker is not None and extra_worker.isRunning():
                 extra_worker.wait(5000)
         worker = self._kilo_worker
@@ -3780,10 +3419,21 @@ class ChatPanel(QWidget):
         self._shutdown_kilo_client()
         super().closeEvent(event)
 
+    def _set_mode_label(self, label: str) -> None:
+        """Set the active agent mode, pushing it to Kilo when the mode is known."""
+        self._mode_label = label
+        combo = getattr(self, "kilo_mode_combo", None)
+        if combo is not None and combo.count() > 0:
+            for i in range(combo.count()):
+                if str(combo.itemText(i) or "").strip().lower() == label.strip().lower():
+                    combo.setCurrentIndex(i)
+                    break
+        self._update_placeholder()
+
     def _execute_active_plan(self) -> None:
         if self.is_running():
             return
-        self.mode_combo.setCurrentText("Code")
+        self._set_mode_label("Code")
         self.set_prefilled_prompt(
             "Implement the plan above step by step and verify your edits.",
             auto_send=True,
@@ -3793,25 +3443,13 @@ class ChatPanel(QWidget):
         parts = raw_text.strip().split(None, 1)
         cmd = parts[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
-        if cmd in {"/kilo"}:
+        if cmd == "/kilo":
             self.input.clear()
-            self._set_agent("kilo")
-            self._set_status("Switched to Kilo CLI")
-            return True
-        if cmd in {"/ollama", "/runtime"}:
-            self.input.clear()
-            self._set_agent("runtime")
-            self._set_status("Switched to KALI Runtime (Ollama)")
-            return True
-        if cmd == "/hybrid":
-            self.input.clear()
-            new_state = not self._action_hybrid_fallback.isChecked()
-            self._action_hybrid_fallback.setChecked(new_state)
-            self._set_status(f"Hybrid fallback {'enabled' if new_state else 'disabled'}")
+            self._set_status("Kilo CLI is the active agent")
             return True
         if cmd in {"/code", "/plan", "/ask", "/debug"}:
             label = cmd[1:].capitalize()
-            self.mode_combo.setCurrentText(label)
+            self._set_mode_label(label)
             if arg:
                 self.input.setPlainText(arg)
                 return False
@@ -3819,10 +3457,7 @@ class ChatPanel(QWidget):
             self._set_status(f"Mode: {label}")
             return True
         if cmd == "/review":
-            idx = self.role_combo.findData("review")
-            if idx >= 0:
-                self.role_combo.setCurrentIndex(idx)
-            self.mode_combo.setCurrentText("Ask")
+            self._set_mode_label("Ask")
             self.context_requested.emit("git_diff")
             self.input.setPlainText(arg or "Review the current uncommitted Git diff by severity.")
             return False
@@ -3833,11 +3468,6 @@ class ChatPanel(QWidget):
         if cmd == "/context":
             self.input.clear()
             self.context_requested.emit("workspace")
-            return True
-        if cmd == "/enhance":
-            if arg:
-                self.input.setPlainText(arg)
-            self._enhance_current_prompt()
             return True
         if cmd in {"/new", "/clear"}:
             self.input.clear()
@@ -3863,8 +3493,8 @@ class ChatPanel(QWidget):
             self.input.clear()
             self._add_bubble(
                 "System",
-                "Slash commands: /kilo, /ollama, /hybrid, /code, /plan, /ask, /debug, /review, /diff, "
-                "/context, /enhance, /memory, /forget, /mcp, /new, /fork, /clear. "
+                "Slash commands: /kilo, /code, /plan, /ask, /debug, /review, /diff, "
+                "/context, /memory, /forget, /mcp, /new, /fork, /clear. "
                 "Type / in the composer for autocomplete.",
                 kind="tool",
             )
@@ -3872,7 +3502,7 @@ class ChatPanel(QWidget):
         return False
 
     def _show_mcp_status(self, arg: str) -> None:
-        manager = getattr(self.runtime, "mcp_manager", None)
+        manager = getattr(self.state, "mcp_manager", None)
         if manager is None:
             self._add_bubble("System", "No MCP manager configured.", kind="tool")
             return
@@ -3907,11 +3537,11 @@ class ChatPanel(QWidget):
         self._add_bubble("System", "\n".join(lines), kind="tool")
 
     def _project_memory_root(self) -> str:
-        root = getattr(getattr(self.runtime, "workspace", None), "root", None)
+        root = getattr(self.state.workspace, "root", None)
         return str(root) if root else ""
 
     def _show_project_memory(self) -> None:
-        storage = self.runtime.storage
+        storage = self.state.storage
         root = self._project_memory_root()
         if storage is None or not root:
             self._add_bubble(
@@ -3933,7 +3563,7 @@ class ChatPanel(QWidget):
         self._add_bubble("System", "\n".join(lines), kind="tool")
 
     def _forget_project_memory(self, keyword: str) -> None:
-        storage = self.runtime.storage
+        storage = self.state.storage
         root = self._project_memory_root()
         if storage is None or not root:
             self._add_bubble(
@@ -3949,12 +3579,7 @@ class ChatPanel(QWidget):
 
     def send_message(self) -> None:
         raw_text = self.input.toPlainText().strip()
-        if (
-            not raw_text
-            or self._thread is not None
-            or self._kilo_worker is not None
-            or self._pipeline_worker is not None
-        ):
+        if not raw_text or self._kilo_worker is not None:
             return
         if raw_text.startswith("/"):
             if self._handle_slash_command(raw_text):
@@ -3963,253 +3588,55 @@ class ChatPanel(QWidget):
             if not raw_text:
                 return
         self.followup_bar.setVisible(False)
-        self._last_submitted_raw = raw_text
-        self._hybrid_fallback_attempted = False
-        pipeline_on = getattr(self, "_action_prompt_pipeline", None) is not None and (
-            self._action_prompt_pipeline.isChecked()
-        )
-        attachments = list(self._attached_contexts)
-        full_prompt = raw_text if pipeline_on else self._compose_prompt_with_attachments(raw_text)
-        self._last_submitted_full = full_prompt
+        full_prompt = self._compose_prompt_with_attachments(raw_text)
         self._attached_contexts.clear()
         self._rebuild_context_bar()
-
-        if pipeline_on:
-            self._run_prompt_pipeline(raw_text, full_prompt, attachments)
-            return
         self._route_prompt(raw_text, full_prompt)
 
-    def _route_prompt(self, raw_text: str, full_prompt: str) -> None:
-        if self.background_btn.isChecked() and self.agent_combo.currentData() != "kilo":
-            self.input.clear()
-            self.background_btn.setChecked(False)
-            title = raw_text.splitlines()[0][:80]
-            self.task_queue.enqueue(full_prompt, title=title)
-            self._add_bubble("You", raw_text)
-            self._add_bubble(
-                "System",
-                f"Queued as a background task: {title}",
-                kind="tool",
-            )
-            return
-
-        if self.agent_combo.currentData() == "kilo":
-            self._send_kilo(raw_text, full_prompt=full_prompt)
-            return
-        self._start_runtime_task(raw_text, full_prompt)
-
-    # -- prompt automation layer -----------------------------------------
-    def _pipeline_context_fn(self, root: str, query: str) -> str:
-        storage = self.runtime.storage
-        if storage is None or not root:
-            return ""
-        from aura.core.project_index import ProjectMemoryService
-
-        return ProjectMemoryService(storage).context_for(root, query)
-
-    def _pipeline_enhance_fn(self, prompt: str, workspace_summary: str):
-        return self.runtime.enhance_prompt(prompt, workspace_summary)
-
-    def _run_prompt_pipeline(
-        self, raw_text: str, full_prompt: str, attachments: list[tuple[str, str]]
+    def _route_prompt(
+        self,
+        raw_text: str,
+        full_prompt: str,
+        deferred: object | None = None,
+        tools_enabled: bool | None = None,
     ) -> None:
-        root = self.runtime.workspace.root
-        if self.agent_combo.currentData() == "kilo":
-            current_mode = str(self.kilo_mode_combo.currentData() or "") or "code"
-        else:
-            current_mode = self.mode_combo.currentText().lower() or "code"
-        ctx = PromptContext(
-            raw_prompt=raw_text,
-            attachments=attachments,
-            workspace_root=str(root) if root else "",
-            current_mode=current_mode,
-            model=self._kilo_model_id() if self.agent_combo.currentData() == "kilo" else "",
-            backend="kilo" if self.agent_combo.currentData() == "kilo" else "runtime",
+        self._send_kilo(raw_text, full_prompt=full_prompt, deferred=deferred)
+
+    @property
+    def session(self) -> SimpleNamespace:
+        """Shell-facing view of the active chat session.
+
+        The in-house agent session was removed with the runtime; expose the
+        active Kilo session id and the current permission mode label under
+        the shape the context sidebar still expects (``.id``, ``.mode.label``).
+        """
+        combo = getattr(self, "permission_combo", None)
+        mode = combo.currentData() if combo is not None else ""
+        label = str(MODE_LABELS.get(mode, mode or ""))
+        return SimpleNamespace(
+            id=str(getattr(self, "_kilo_session_id", "") or ""),
+            mode=SimpleNamespace(label=label),
         )
-        self._pipeline_pending = (raw_text, full_prompt, attachments)
-        self.input.clear()
-        self._set_status("Prompt automation running...")
-        worker = _PromptPipelineWorker(self._pipeline, ctx, self)
-        worker.completed.connect(self._on_pipeline_done)
-        worker.failed.connect(self._on_pipeline_failed)
-        worker.finished.connect(self._cleanup_pipeline_worker)
-        worker.finished.connect(worker.deleteLater)
-        self._pipeline_worker = worker
-        worker.start()
-
-    @Slot(object)
-    def _on_pipeline_done(self, result: PipelineResult) -> None:
-        self._pipeline_pending = None
-        self._last_submitted_full = result.final_prompt
-        line = result.summary_line()
-        if line != "Pipeline: no changes":
-            self._append_html(
-                f"<i style='color:{self._tokens['text_muted']}'>{_esc(line)}</i><br>"
-            )
-        if result.suggested_mode:
-            self._apply_suggested_mode(result.suggested_mode)
-        self._route_prompt(result.context.raw_prompt, result.final_prompt)
-
-    @Slot(str)
-    def _on_pipeline_failed(self, error: str) -> None:
-        pending = self._pipeline_pending
-        self._pipeline_pending = None
-        self._set_status("Prompt automation skipped")
-        if pending:
-            self._route_prompt(pending[0], pending[1])
-
-    def _cleanup_pipeline_worker(self) -> None:
-        self._pipeline_worker = None
-
-    def _apply_suggested_mode(self, mode: str) -> None:
-        if self.agent_combo.currentData() == "kilo":
-            idx = self.kilo_mode_combo.findData(mode)
-            if idx >= 0 and idx != self.kilo_mode_combo.currentIndex():
-                self.kilo_mode_combo.setCurrentIndex(idx)
-            return
-        label = mode.capitalize()
-        if self.mode_combo.currentText() != label:
-            self.mode_combo.setCurrentText(label)
-
-    def _start_runtime_task(self, raw_text: str, full_prompt: str) -> None:
-        # Soft warning for local models not validated for tool calling.
-        try:
-            cfg = getattr(getattr(self.runtime, "model_manager", None), "config", None)
-            ai = getattr(cfg, "ai", None)
-            provider = str(getattr(ai, "provider", "") or "").lower()
-            model = str(getattr(ai, "model_name", "") or getattr(ai, "model_path", "") or "").strip()
-            if provider in {"ollama", "ollama_v1"} and model:
-                from aura.ai.model_capabilities import ModelCapabilityStore
-                cap = ModelCapabilityStore().get(model, "ollama")
-                if cap.tool_call_ok is False:
-                    warning = f"Warning: {model} failed local tool-call validation; agent actions may be unreliable."
-                    self._append_html(f"<i style='color:{self._tokens['warning']}'>{_esc(warning)}</i><br>")
-                elif cap.tool_call_ok is None:
-                    warning = f"Warning: {model} has no local tool-call validation result yet."
-                    self._append_html(f"<i style='color:{self._tokens['warning']}'>{_esc(warning)}</i><br>")
-        except Exception:
-            pass
-        self.input.clear()
-        self.plan_card.setVisible(False)
-        self._active_thought = None
-        self._active_trace = None
-        self._hide_streaming_indicator()
-        self.task_card.setVisible(True)
-        self.result_card.setVisible(False)
-        self._cancel_requested = False
-        self._last_verification_ok = None
-        if hasattr(self, "_fix_verification_btn"):
-            self._fix_verification_btn.setVisible(False)
-        self.task_title.setText(raw_text)
-        self.task_state.setText("Running")
-        self.task_state.setProperty("state", "busy")
-        self.task_state.style().unpolish(self.task_state)
-        self.task_state.style().polish(self.task_state)
-        self._task_started = time.monotonic()
-        self.task_meta.setText("0s")
-        self._timer.start()
-        self._add_bubble("You", raw_text, kind="user")
-        self._stream_buffer = ""
-        self._active_assistant = self._add_bubble("KALI", "", kind="assistant")
-        self._active_assistant.set_header(*self._assistant_header_info())
-        self._show_streaming_indicator()
-
-        self.send_btn.setEnabled(False)
-        self.cancel_btn.setEnabled(True)
-        self.approval_card.setVisible(False)
-        self._pending_approval = None
-        self._set_status("Starting...")
-        self.activity.emit("start", "Task submitted", raw_text[:160])
-
-        model_override = ""
-        if hasattr(self, "runtime_model_combo"):
-            model_override = str(self.runtime_model_combo.currentData() or "").strip()
-        temp_override = float(self.temp_spin.value()) if hasattr(self, "temp_spin") else None
-        ctx_val = self.ctx_combo.currentData() if hasattr(self, "ctx_combo") else None
-        opts_override = {"num_ctx": int(ctx_val)} if isinstance(ctx_val, int) and ctx_val > 0 else None
-        keep_alive = str(self.keep_alive_combo.currentData() or "10m") if hasattr(self, "keep_alive_combo") else None
-        tools_enabled = self.tools_enabled_chk.isChecked() if hasattr(self, "tools_enabled_chk") else True
-
-        thread = QThread(self)
-        worker = AgentWorker(
-            self.runtime,
-            self.session.id,
-            full_prompt,
-            model_override=model_override or None,
-            temperature_override=temp_override,
-            options_override=opts_override,
-            keep_alive=keep_alive,
-            tools_enabled=tools_enabled,
-        )
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.delta.connect(self._on_delta)
-        worker.thought.connect(self._on_thought)
-        worker.usage_reported.connect(self._on_usage_reported)
-        worker.status.connect(self._on_status)
-        worker.tool_call.connect(self._on_tool)
-        worker.tool_result.connect(self._on_tool_result)
-        worker.approval_requested.connect(self._on_approval)
-        worker.finished.connect(self._on_finished)
-        worker.failed.connect(self._on_failed)
-        worker.finished.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
-        thread.finished.connect(self._cleanup_thread)
-        self._thread = thread
-        self._worker = worker
-        thread.start()
 
     def is_running(self) -> bool:
-        return self._thread is not None or self._kilo_worker is not None
+        return self._kilo_worker is not None
 
     def cancel(self) -> None:
         self._cancel_requested = True
         if self._kilo_worker is not None:
             self._kilo_worker.cancel()
-        else:
-            self.runtime.cancel(self.session.id)
         self._set_status("Cancelling...")
-        self.activity.emit("wait", "Cancel requested", "Waiting for the agent to stop")
+        self.activity.emit("wait", "Cancel requested", "Waiting for Kilo to stop")
 
     def load_session(self, session_id: str) -> bool:
-        """Show a stored session in the transcript and continue it."""
-        if self.is_running():
-            return False
-        session = self.runtime.restore_session(session_id)
-        if session is None:
-            return False
-        self.session = session
-        self.mode_combo.blockSignals(True)
-        self.mode_combo.setCurrentText(session.mode.label)
-        self.mode_combo.blockSignals(False)
-        self.clear_chat()
-        # clear_chat() creates a fresh session; restore the selected one.
-        self.session = session
-        for message in session.messages:
-            if message.role == "user":
-                self._active_trace = None
-                self._add_bubble("You", message.content, kind="user")
-            elif message.role == "assistant":
-                if message.content:
-                    self._add_bubble("KALI", message.content, kind="assistant")
-                if message.tool_calls:
-                    self._ensure_trace()
-                    for call in message.tool_calls or []:
-                        name = (call.get("function") or {}).get("name", "tool")
-                        self._add_tool_row(str(name), "", ok=True)
-            elif message.role == "tool":
-                body = (message.content or "")[:500]
-                self._ensure_trace()
-                self._add_tool_row("result", body, ok=not body.lower().startswith("error"))
-        self._active_trace = None
-        self._set_status("Ready")
-        self._update_budget_chip()
-        return True
+        """Stored agent sessions were removed with the in-house runtime.
+
+        Kilo sessions are resumed through the Kilo session selector instead.
+        """
+        return False
 
     def clear_chat(self) -> None:
-        if self._thread is not None or self._kilo_worker is not None:
+        if self._kilo_worker is not None:
             return
         while self.chat_layout.count() > 1:
             item = self.chat_layout.takeAt(0)
@@ -4225,22 +3652,22 @@ class ChatPanel(QWidget):
                         child_widget.deleteLater()
         self._insert_empty_card()
         self.transcript.clear()
-        self._stream_buffer = ""
         self._active_assistant = None
         self._active_thought = None
         self._active_trace = None
         self._streaming_label = None
         self.plan_card.setVisible(False)
         self.task_card.setVisible(False)
-        self.result_card.setVisible(False)
         self.approval_card.setVisible(False)
         self.followup_bar.setVisible(False)
         self._attached_contexts.clear()
         self._rebuild_context_bar()
-        self.session = self.runtime.create_session()
         self._update_budget_chip()
         self._kilo_session_id = ""
+        self._ide_session_id = ""
+        self._ide_session_root = ""
         self._kilo_session_cwd = ""
+        self._kilo_task_title = ""
         self._kilo_resume_selected = False
         self._kilo_replay_agent_open = False
         self._kilo_replay_user_open = False
@@ -4259,25 +3686,27 @@ class ChatPanel(QWidget):
         self.status_changed.emit(text)
         self._update_strip()
 
+    def _toggle_sessions_sidebar(self, checked: bool) -> None:
+        sidebar = getattr(self, "sessions_sidebar", None)
+        if sidebar is not None:
+            sidebar.setVisible(checked)
+
     def _update_strip(self) -> None:
-        """Compose the slim status strip: route · model · Kilo state · status."""
+        """Compose the chat header: title left, route · model · status right."""
+        title = getattr(self, "header_title", None)
+        if title is not None:
+            task_title = str(getattr(self, "_kilo_task_title", "") or "").strip()
+            title.setText((task_title or "New chat")[:60])
         label = getattr(self, "strip_label", None)
         if label is None:
             return
-        agent = str(self.agent_combo.currentData() or "").strip()
-        hybrid = self._action_hybrid_fallback.isChecked()
-        if agent == "kilo":
-            parts = ["Kilo CLI"]
-            model = self.kilo_model.currentText().strip()
-        else:
-            parts = ["Hybrid Auto" if hybrid else "Ollama Local"]
-            model = str(self.runtime_model_combo.currentData() or "").strip()
+        parts = ["Kilo CLI"]
+        model = self.kilo_model.currentText().strip()
         if model:
             parts.append(model)
-        if agent != "kilo" and hybrid:
-            status = self._kilo_discovery_status
-            if status is not None:
-                parts.append("Kilo CLI ready" if status.available else "Kilo CLI missing")
+        status = self._kilo_discovery_status
+        if status is not None and not status.available:
+            parts.append("Kilo CLI missing")
         text = str(getattr(self, "_status_text", "") or "")
         low = text.lower()
         if text and low != "ready" and not low.startswith("kilo ") and not low.startswith("checking kilo"):
@@ -4302,51 +3731,6 @@ class ChatPanel(QWidget):
         activity_state = {"Completed": "done", "Stopped": "wait", "Failed": "fail"}.get(state, "info")
         self.activity.emit(activity_state, state, detail)
         self.followup_bar.setVisible(state == "Completed")
-
-    # -- worker slots --------------------------------------------------
-    @Slot(str)
-    def _on_thought(self, thought_delta: str) -> None:
-        if not thought_delta:
-            return
-        self.empty_card.setVisible(False)
-        if self._active_thought is None:
-            card = _ThoughtCard(parent=self.chat_body)
-            if self._active_trace is not None:
-                # D5/G8: reasoning belongs to the turn's execution trace.
-                self._active_trace.add_event(card)
-            else:
-                idx = max(0, self.chat_layout.count() - 1)
-                if self._active_assistant is not None:
-                    bubble_idx = self.chat_layout.indexOf(self._active_assistant)
-                    if bubble_idx >= 0:
-                        idx = bubble_idx
-                self.chat_layout.insertWidget(idx, card)
-            self._active_thought = card
-        self._active_thought.append_thought(thought_delta)
-        self._scroll_chat_to_bottom()
-
-    @Slot(int, int)
-    def _on_usage_reported(self, prompt_tokens: int, eval_tokens: int) -> None:
-        if self._active_assistant is not None:
-            self._active_assistant.set_usage(prompt_tokens, eval_tokens, self._active_model_label())
-        self._update_ctx_meter(prompt_tokens)
-
-    def _active_model_label(self) -> str:
-        """Visible runtime model name for the message footer (web parity)."""
-        combo = getattr(self, "runtime_model_combo", None)
-        if combo is None or not combo.isVisible():
-            return ""
-        text = str(combo.currentText() or "").strip()
-        return "" if text == "default model" else text
-
-    def _update_ctx_meter(self, prompt_tokens: int) -> None:
-        """Composer context meter: prompt tokens of the last request."""
-        chip = getattr(self, "ctx_chip", None)
-        if chip is None:
-            return
-        if prompt_tokens > 0:
-            chip.setText(f"ctx {_format_token_count(prompt_tokens)} tok")
-            chip.setVisible(True)
 
     # -- per-turn execution trace (D5/G8) --------------------------------
     def _ensure_trace(self) -> _ExecutionTrace:
@@ -4394,31 +3778,11 @@ class ChatPanel(QWidget):
             label.deleteLater()
         self._streaming_label = None
 
-    def _assistant_header_info(self) -> tuple[str, str, str, bool, str]:
-        """Live routing/model info for the assistant header badge (D5/G7)."""
-        agent = str(self.agent_combo.currentData() or "").strip()
-        hybrid = self._action_hybrid_fallback.isChecked()
-        if agent == "kilo":
-            routing = "Kilo CLI"
-            model = str(self.kilo_model.currentText() or "").strip()
-            is_local = False
-        else:
-            routing = "Hybrid → Ollama" if hybrid else "Ollama"
-            model = self._active_model_label()
-            is_local = True
-        return agent, routing, model, is_local, time.strftime("%I:%M %p").lstrip("0")
-
     def _update_route_chip(self) -> None:
         """Agent pill: active backend, locality dot, and the hidden chip."""
         chip = getattr(self, "route_chip", None)
         agent_btn = getattr(self, "agent_btn", None)
-        hybrid = getattr(self, "_action_hybrid_fallback", None)
-        if str(self.agent_combo.currentData() or "").strip() == "kilo":
-            text, state, pill = "KILO · remote", "warn", "● Kilo CLI  ▾"
-        elif hybrid is not None and hybrid.isChecked():
-            text, state, pill = "HYBRID · local+remote", "busy", "● Hybrid Auto  ▾"
-        else:
-            text, state, pill = "OLLAMA · local", "done", "● Ollama Local  ▾"
+        text, state, pill = "KILO · agent", "warn", "● Kilo CLI  ▾"
         if chip is not None:
             chip.setText(text)
             chip.setProperty("state", state)
@@ -4437,15 +3801,11 @@ class ChatPanel(QWidget):
         """Dynamic composer placeholder: model, agent and mode (Kilo parity)."""
         if not hasattr(self, "input"):
             return
-        is_kilo = str(self.agent_combo.currentData() or "").strip() == "kilo"
-        model_combo = self.kilo_model if is_kilo else getattr(self, "runtime_model_combo", None)
-        model = ""
-        if model_combo is not None and model_combo.isVisible():
-            model = str(model_combo.currentText() or "").strip()
+        model = str(self.kilo_model.currentText() or "").strip()
         if not model or model == "default model":
             model = "KALI"
-        agent = "Kilo CLI" if is_kilo else "KALI Runtime"
-        mode = self.mode_combo.currentText() if self.mode_combo.isVisible() else "Code"
+        agent = "Kilo CLI"
+        mode = self._mode_label
         self.input.setPlaceholderText(
             f"Ask {model} ({agent} · {mode}) — '/' commands, '@' files, drop files, Enter to send"
         )
@@ -4455,237 +3815,6 @@ class ChatPanel(QWidget):
         for path in paths:
             self._attach_mentioned_file(str(path))
         self._update_strip()
-
-    @Slot(str)
-    def _on_delta(self, delta: str) -> None:
-        self._stream_buffer += delta
-        self._render_stream()
-
-    @Slot(str)
-    def _on_status(self, status: str) -> None:
-        self._set_status(status)
-        if status and status != "Ready":
-            self.activity.emit("run", status, "")
-
-    @Slot(str, str)
-    def _on_tool(self, name: str, args: str) -> None:
-        self._ensure_trace()
-        # Show real edit/write actions directly in chat.
-        try:
-            parsed = json.loads(args)
-        except Exception:
-            parsed = None
-        # Some local models emit tool calls as plain JSON text instead of using
-        # native tool calling. The runtime parses and dispatches them, but the
-        # raw JSON already streamed into the live bubble — strip it so the user
-        # sees the resulting card, not the payload.
-        self._strip_text_tool_json_from_stream(parsed if isinstance(parsed, dict) else None)
-        if name == "update_plan" and isinstance(parsed, dict) and parsed.get("steps"):
-            self.plan_card.set_steps(parsed["steps"])
-            self._add_tool_row("plan", f"{len(parsed['steps'])} steps updated", ok=True)
-        elif name == "edit_file" and isinstance(parsed, dict):
-            path = str(parsed.get("path", "file"))
-            old = str(parsed.get("old_text", ""))
-            new = str(parsed.get("new_text", ""))
-            self._add_diff_card(f"Editing {path}", old, new)
-        elif name == "write_file" and isinstance(parsed, dict):
-            path = str(parsed.get("path", "file"))
-            content = str(parsed.get("content", ""))
-            self._add_code_card(f"Writing {path}", content)
-        elif name == "run_command" and isinstance(parsed, dict):
-            cmd = str(parsed.get("command", ""))
-            self._add_tool_row("run_command", cmd[:300], ok=True)
-        else:
-            self._add_tool_row(name, args[:220], ok=True)
-        self.activity.emit("run", f"Tool: {name}", args[:160])
-
-    @Slot(str, str)
-    def _on_tool_result(self, name: str, result: str) -> None:
-        self._ensure_trace()
-        try:
-            parsed = json.loads(result)
-        except Exception:
-            parsed = None
-        if name == "loop_guard" and isinstance(parsed, dict):
-            repeat = int(parsed.get("repeat", 0))
-            aborted = bool(parsed.get("aborted"))
-            warning = str(parsed.get("warning", "")).replace("\n", " ").strip()
-            self._add_tool_row("Loop guard", warning[:280], ok=False)
-            self.activity.emit(
-                "error" if aborted else "wait",
-                "Loop detected" if aborted else "Loop — changing approach",
-                f"repeat {repeat}/5",
-            )
-            return
-        if name == "verification" and isinstance(parsed, dict):
-            ok = bool(parsed.get("ok"))
-            summary = str(parsed.get("summary", "")).replace("\n", " ").strip()
-            self._last_verification_ok = ok
-            self._add_tool_row("Verification", summary[:280], ok=ok)
-            self.activity.emit(
-                "done" if ok else "error", "Verification", summary[:160]
-            )
-            self._fix_verification_btn.setVisible(not ok)
-            return
-        if name in ("run_tests", "run_lint") and isinstance(parsed, dict):
-            if name == "run_tests":
-                detail = (
-                    f"passed {parsed.get('passed', 0)}, failed {parsed.get('failed', 0)}"
-                    f", errors {parsed.get('errors', 0)}"
-                )
-                ok = not parsed.get("failed") and not parsed.get("errors")
-            else:
-                detail = f"{parsed.get('issue_count', 0)} issues ({parsed.get('runner', 'lint')})"
-                ok = not parsed.get("issue_count")
-            self._add_tool_row(f"{name} result", detail, ok=ok)
-            self.activity.emit("done", f"Finished: {name}", detail)
-            return
-        if name == "git_commit" and isinstance(parsed, dict) and parsed.get("ok"):
-            detail = f"{parsed.get('commit', '')} on {parsed.get('branch', '')}: {parsed.get('message', '')}"
-            self._add_tool_row("git_commit result", detail[:280], ok=True)
-            self.activity.emit("done", "Committed", detail[:160])
-            return
-        if name == "update_plan" and isinstance(parsed, dict) and parsed.get("ok"):
-            done = parsed.get("done", 0)
-            total = parsed.get("steps", 0)
-            self._add_tool_row("plan result", f"{done}/{total} steps done", ok=True)
-            self.activity.emit("done", "Plan updated", f"{done}/{total}")
-            return
-        summary = result[:280].replace("\n", " ").strip()
-        is_err = summary.lower().startswith("{\"error\"") or summary.lower().startswith("error")
-        self._add_tool_row(f"{name} result", summary, ok=not is_err)
-        self.activity.emit("done", f"Finished: {name}", result[:160])
-
-    def _on_approval(
-        self, approval_id: str, name: str, args: str, old_text: str, new_text: str
-    ) -> None:
-        """Show an inline approval card; never block the UI thread with a modal."""
-        self._pending_approval = approval_id
-        self._pending_kilo_permission = None
-        self.approval_heading.setText("Approval required")
-        self._kilo_approval_bar.setVisible(False)
-        self._kali_approval_bar.setVisible(True)
-        self.approval_detail.setText(f"{name} needs approval.\n{args[:300]}")
-        if old_text or new_text:
-            self.approval_diff.set_diff(old_text, new_text)
-            self.approval_diff.setVisible(True)
-        else:
-            self.approval_diff.setVisible(False)
-        self.approval_card.setVisible(True)
-        self.activity.emit("wait", "Waiting for approval", name)
-        self._set_status("Waiting for approval")
-
-    def _resolve_approval(self, approved: bool) -> None:
-        if self._pending_approval is None:
-            return
-        self.runtime.resolve_approval(self._pending_approval, approved)
-        self._pending_approval = None
-        self.approval_card.setVisible(False)
-        self.activity.emit("run", "Approval answered", "Approved" if approved else "Denied")
-        self._set_status("Resuming..." if approved else "Denied")
-
-    @Slot(str)
-    def _on_finished(self, _result: str) -> None:
-        self._hide_streaming_indicator()
-        if self._cancel_requested:
-            self._set_status("Stopped")
-            self._finish_task("Stopped", "Stopped by the user")
-        else:
-            self._set_status("Ready")
-            self._finish_task("Completed")
-        self.send_btn.setEnabled(True)
-        self.cancel_btn.setEnabled(False)
-        self._show_changes_summary()
-        self._append_html("<hr>")
-        self.run_finished.emit()
-
-    @Slot(str)
-    def _on_failed(self, err: str) -> None:
-        self._hide_streaming_indicator()
-        if (
-            self._action_hybrid_fallback.isChecked()
-            and not self._hybrid_fallback_attempted
-            and not self._cancel_requested
-            and not self._stream_buffer.strip()
-            and self._last_submitted_raw
-        ):
-            self._hybrid_fallback_attempted = True
-            self._thread = None
-            self._worker = None
-            self.send_btn.setEnabled(True)
-            self.cancel_btn.setEnabled(False)
-            self._set_agent("kilo")
-            self._set_status("Hybrid fallback → Kilo CLI")
-            self._append_html(
-                f"<i style='color:{self._tokens['warning']}'>"
-                f"Ollama runtime unavailable ({_esc(err[:140])}); falling back to Kilo CLI...</i><br>"
-            )
-            self._send_kilo(
-                self._last_submitted_raw,
-                full_prompt=self._last_submitted_full or self._last_submitted_raw,
-            )
-            return
-        self._stream_buffer += f"\n[error] {err}\n"
-        self._render_stream()
-        self._set_status("Error")
-        self.send_btn.setEnabled(True)
-        self.cancel_btn.setEnabled(False)
-        self._finish_task("Failed", err[:200])
-        self._show_changes_summary()
-        self.run_finished.emit()
-
-    def _show_changes_summary(self) -> None:
-        """Show file changes reported by the runtime for the last run."""
-        changes = self.runtime.run_changes(self.session.id)
-        if not changes:
-            self.result_card.setVisible(False)
-            return
-        counts = {"created": 0, "modified": 0, "deleted": 0}
-        for meta in changes.values():
-            status = str(meta.get("status", "modified"))
-            counts[status] = counts.get(status, 0) + 1
-        parts = [f"{len(changes)} file{'s' if len(changes) != 1 else ''} changed"]
-        for key, label in (("created", "created"), ("modified", "modified"), ("deleted", "deleted")):
-            if counts[key]:
-                parts.append(f"{counts[key]} {label}")
-        self.result_title.setText("Task changes")
-        self.result_detail.setText(" · ".join(parts))
-        shown = list(changes)[:8]
-        more = len(changes) - len(shown)
-        self.result_files.setText("\n".join(shown) + (f"\n… {more} more" if more else ""))
-        self.restore_btn.setEnabled(True)
-        self.restore_btn.setText("Restore backups")
-        self.result_card.setVisible(True)
-
-    def _restore_changes(self) -> None:
-        changes = self.runtime.run_changes(self.session.id)
-        if not changes:
-            return
-        answer = QMessageBox.question(
-            self,
-            "Restore backups",
-            f"Restore {len(changes)} file(s) to their state before this task?\n"
-            "Files the task created are removed.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-        restored, errors = self.runtime.restore_files(self.session.id)
-        if errors:
-            self.result_detail.setText(f"Restored {restored}. Errors: {errors[0]}")
-            self._set_status("Restore failed")
-        else:
-            self.result_detail.setText(f"Restored {restored} file(s) from backups.")
-            self.result_files.setText("")
-            self.restore_btn.setEnabled(False)
-            self.restore_btn.setText("Restored")
-            self._set_status("Restored")
-            self.activity.emit("done", "Files restored", f"{restored} file(s)")
-
-    def _cleanup_thread(self) -> None:
-        self._thread = None
-        self._worker = None
 
     # -- transcript ----------------------------------------------------
     def _scroll_chat_to_bottom(self) -> None:
@@ -4741,52 +3870,6 @@ class ChatPanel(QWidget):
         self._route_to_trace(bubble)
         return bubble
 
-    def _strip_text_tool_json_from_stream(self, parsed: dict | None) -> None:
-        """Remove a text-emitted tool-call JSON from the live stream buffer.
-
-        Small local models often answer with the tool call as plain text. The
-        runtime parses and dispatches it (and clears its own transcript copy),
-        but the raw JSON already arrived here via on_delta and would keep
-        rendering in the assistant bubble. Strip exactly that payload — matched
-        by parsed content when available — while preserving any real prose.
-        """
-        if not self._stream_buffer:
-            return
-        candidates: list[str] = []
-        stripped = _strip_tool_json(self._stream_buffer)
-        if stripped != self._stream_buffer:
-            candidates.append(stripped)
-        if parsed is not None:
-            try:
-                blob = json.dumps(parsed, ensure_ascii=False)
-            except Exception:
-                blob = ""
-            if blob:
-                compact = blob.replace(", ", ",").replace(": ", ":")
-                for variant in (blob, compact):
-                    idx = self._stream_buffer.find(variant)
-                    if idx != -1:
-                        candidates.append(
-                            self._stream_buffer[:idx] + self._stream_buffer[idx + len(variant) :]
-                        )
-                        break
-        if not candidates:
-            return
-        # Prefer the parsed-content match (exact), else the heuristic strip.
-        self._stream_buffer = candidates[-1]
-        self._render_stream()
-
-    def _render_stream(self) -> None:
-        if self._stream_buffer:
-            self._hide_streaming_indicator()
-        if self._active_assistant is None:
-            self._active_assistant = self._add_bubble("KALI", self._stream_buffer or "…")
-        else:
-            self._active_assistant.set_text(self._stream_buffer or "…")
-        # Keep plain-text compatibility for any code reading transcript.
-        self.transcript.setPlainText(self._stream_buffer)
-        self._scroll_chat_to_bottom()
-
     def _append_html(self, html: str) -> None:
         # Compatibility path for Kilo/legacy rich fragments: render as plain text bubble.
         text = re.sub(r"<br\s*/?>", "\n", html)
@@ -4813,43 +3896,3 @@ class ChatPanel(QWidget):
 
 def _esc(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-
-def _strip_tool_json(text: str) -> str:
-    """Best-effort removal of a text-emitted tool-call payload from stream text.
-
-    Models with weak tool-calling emit ``{"name": ..., "arguments": {...}}`` or
-    ``{"function": {...}}`` (often fenced in ```json) as chat text. Removes the
-    JSON-looking tail block while preserving everything before it.
-    """
-    # Prefer a fenced block: ```json ... ```
-    fence = re.search(r"```(?:json)?\s*\n(\{.*?\})\s*```", text, re.DOTALL)
-    if fence:
-        try:
-            obj = json.loads(fence.group(1))
-        except Exception:
-            obj = None
-        if isinstance(obj, dict) and _looks_like_tool_call(obj):
-            return (text[: fence.start()] + text[fence.end() :]).strip("\n")
-    # Bare objects: use raw_decode so nested braces parse exactly.
-    decoder = json.JSONDecoder()
-    idx = text.find("{")
-    while idx != -1:
-        try:
-            obj, end = decoder.raw_decode(text, idx)
-        except ValueError:
-            idx = text.find("{", idx + 1)
-            continue
-        if isinstance(obj, dict) and _looks_like_tool_call(obj):
-            return (text[:idx] + text[end:]).strip("\n")
-        idx = text.find("{", idx + 1)
-    return text
-
-
-def _looks_like_tool_call(obj: dict) -> bool:
-    keys = set(obj.keys())
-    return (
-        {"name", "arguments"} <= keys
-        or "function" in keys
-        or ({"tool", "tool_name", "tool_calls"} & keys)
-    )

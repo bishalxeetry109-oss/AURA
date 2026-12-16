@@ -66,10 +66,10 @@ def prose_to_html(md: str, tokens: dict[str, str] | None = None) -> str:
     if not md:
         return ""
     tok = tokens or {}
-    code_bg = tok.get("bg_hover", "#22252E")
-    code_fg = tok.get("accent_hover", "#A8C7FA")
-    muted = tok.get("text_muted", "#8D93A5")
-    heading_color = tok.get("text", "#EEF0F6")
+    code_bg = tok.get("surface_alt", "#262B37")
+    code_fg = tok.get("accent_soft", "#7D94FF")
+    muted = tok.get("text_muted", "#9AA3B4")
+    heading_color = tok.get("text", "#E9EBF1")
 
     out_lines: list[str] = []
     for raw_line in md.splitlines():

@@ -1,15 +1,25 @@
-"""Session history for the open project, backed by the real database."""
+"""Session history for the open project, backed by the real database.
+
+Ports the web IDE's sessions manager: sessions can be pinned, archived,
+renamed, forked, and exported/imported as JSON, on top of the original
+open/delete actions.
+"""
 from __future__ import annotations
 
+import json
 import time
+import uuid
 
 from aura.storage.db import SessionRecord, Storage
 from aura.ui.qt import (
     QAbstractItemView,
+    QCheckBox,
     QDialog,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -20,8 +30,12 @@ from aura.ui.qt import (
     QWidget,
 )
 
+EXPORT_FORMAT_VERSION = 1
+
 
 def session_title(record: SessionRecord) -> str:
+    if record.title.strip():
+        return record.title.strip()
     for message in record.messages:
         if message.get("role") == "user":
             text = " ".join(str(message.get("content", "")).split())
@@ -31,7 +45,7 @@ def session_title(record: SessionRecord) -> str:
 
 
 class HistoryDialog(QDialog):
-    """Lists stored sessions. Open loads one; Delete removes it."""
+    """Lists stored sessions. Open loads one; the toolbar manages them."""
 
     def __init__(
         self,
@@ -45,7 +59,7 @@ class HistoryDialog(QDialog):
         self._records: list[SessionRecord] = []
         self.chosen_id = ""
         self.setWindowTitle("Session History")
-        self.resize(740, 460)
+        self.resize(780, 500)
         self._build_ui()
         self._reload()
 
@@ -72,12 +86,19 @@ class HistoryDialog(QDialog):
         body_layout.setContentsMargins(18, 14, 18, 16)
         body_layout.setSpacing(10)
 
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(8)
         self.filter = QLineEdit()
         self.filter.setObjectName("searchBar")
         self.filter.setClearButtonEnabled(True)
         self.filter.setPlaceholderText("⌕  Filter by task text or mode…")
         self.filter.textChanged.connect(self._fill)
-        body_layout.addWidget(self.filter)
+        filter_row.addWidget(self.filter, 1)
+        self.show_archived = QCheckBox("Show archived")
+        self.show_archived.setToolTip("Include archived sessions in the list")
+        self.show_archived.toggled.connect(lambda _checked: self._reload())
+        filter_row.addWidget(self.show_archived)
+        body_layout.addLayout(filter_row)
 
         self.table = QTableWidget(0, 4)
         self.table.setObjectName("flatTable")
@@ -92,11 +113,44 @@ class HistoryDialog(QDialog):
         for column in (1, 2, 3):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         self.table.cellDoubleClicked.connect(lambda _r, _c: self._open())
+        self.table.itemSelectionChanged.connect(self._update_button_labels)
         body_layout.addWidget(self.table, 1)
 
         self.note = QLabel("")
         self.note.setObjectName("contextNote")
         body_layout.addWidget(self.note)
+
+        manage_row = QHBoxLayout()
+        manage_row.setSpacing(8)
+        self.pin_btn = QPushButton("Pin")
+        self.pin_btn.setToolTip("Keep this session at the top of the list")
+        self.pin_btn.clicked.connect(self._toggle_pin)
+        self.archive_btn = QPushButton("Archive")
+        self.archive_btn.setToolTip("Hide this session from the default list")
+        self.archive_btn.clicked.connect(self._toggle_archive)
+        self.rename_btn = QPushButton("Rename")
+        self.rename_btn.clicked.connect(self._rename)
+        self.fork_btn = QPushButton("Fork")
+        self.fork_btn.setToolTip("Copy this session into a new one")
+        self.fork_btn.clicked.connect(self._fork)
+        self.export_btn = QPushButton("Export…")
+        self.export_btn.setToolTip("Save this session as a JSON file")
+        self.export_btn.clicked.connect(self._export)
+        self.import_btn = QPushButton("Import…")
+        self.import_btn.setToolTip("Load a session from a JSON export")
+        self.import_btn.clicked.connect(self._import)
+        for button in (
+            self.pin_btn,
+            self.archive_btn,
+            self.rename_btn,
+            self.fork_btn,
+            self.export_btn,
+            self.import_btn,
+        ):
+            button.setProperty("secondary", True)
+            manage_row.addWidget(button)
+        manage_row.addStretch()
+        body_layout.addLayout(manage_row)
 
         row = QHBoxLayout()
         row.setSpacing(8)
@@ -120,10 +174,13 @@ class HistoryDialog(QDialog):
         if not self._root:
             self._records = []
         else:
-            # Hide drafts that have no user or assistant turn yet.
+            # Hide drafts that have no user or assistant turn yet, and hide
+            # archived sessions unless the user opted in.
             self._records = [
-                record for record in self._storage.list_sessions(self._root)
+                record
+                for record in self._storage.list_sessions(self._root)
                 if any(m.get("role") in ("user", "assistant") for m in record.messages)
+                and (self.show_archived.isChecked() or not record.archived)
             ]
         self._fill()
 
@@ -135,6 +192,7 @@ class HistoryDialog(QDialog):
             or needle in session_title(r).lower()
             or needle in r.mode.lower()
         ]
+        rows.sort(key=lambda r: (not r.pinned, -r.updated_at))
         self.table.setRowCount(len(rows))
         for index, record in enumerate(rows):
             stamp = (
@@ -142,8 +200,13 @@ class HistoryDialog(QDialog):
                 if record.updated_at
                 else "—"
             )
+            task = session_title(record)
+            if record.pinned:
+                task = f"◆ {task}"
+            if record.archived:
+                task = f"{task} (archived)"
             values = (
-                session_title(record),
+                task,
                 record.mode,
                 str(sum(1 for m in record.messages if m.get("role") != "system")),
                 stamp,
@@ -152,12 +215,28 @@ class HistoryDialog(QDialog):
                 item = QTableWidgetItem(value)
                 item.setData(256, record.id)  # Qt.UserRole
                 self.table.setItem(index, column, item)
+        self._update_button_labels()
         self.note.setText(
             "" if rows else ("No saved sessions for this project."
                              if self._root else "Open a project to see its sessions.")
         )
         self.open_btn.setEnabled(bool(rows))
         self.delete_btn.setEnabled(bool(rows))
+        self._sync_manage_buttons()
+
+    def _update_button_labels(self) -> None:
+        record = self._selected()
+        self.pin_btn.setText("Unpin" if record is not None and record.pinned else "Pin")
+        self.archive_btn.setText(
+            "Unarchive" if record is not None and record.archived else "Archive"
+        )
+        self._sync_manage_buttons()
+
+    def _sync_manage_buttons(self) -> None:
+        enabled = bool(self._selected())
+        for button in (self.pin_btn, self.archive_btn, self.rename_btn, self.fork_btn,
+                       self.export_btn):
+            button.setEnabled(enabled)
 
     def _selected(self) -> SessionRecord | None:
         row = self.table.currentRow()
@@ -173,6 +252,107 @@ class HistoryDialog(QDialog):
             return
         self.chosen_id = record.id
         self.accept()
+
+    def _toggle_pin(self) -> None:
+        record = self._selected()
+        if record is None:
+            return
+        self._storage.set_session_pinned(record.id, not record.pinned)
+        self._reload()
+
+    def _toggle_archive(self) -> None:
+        record = self._selected()
+        if record is None:
+            return
+        self._storage.set_session_archived(record.id, not record.archived)
+        self._reload()
+
+    def _rename(self) -> None:
+        record = self._selected()
+        if record is None:
+            return
+        current = session_title(record)
+        new_title, ok = QInputDialog.getText(
+            self, "Rename session", "Session title:", text=current
+        )
+        if not ok:
+            return
+        self._storage.rename_session(record.id, new_title.strip())
+        self._reload()
+
+    def _fork(self) -> None:
+        record = self._selected()
+        if record is None:
+            return
+        fork = SessionRecord(
+            id=uuid.uuid4().hex[:12],
+            workspace_root=self._root,
+            mode=record.mode,
+            messages=json.loads(json.dumps(record.messages)),
+            title=f"Fork of {session_title(record)}",
+        )
+        self._storage.save_session(fork)
+        self._reload()
+
+    def _export(self) -> None:
+        record = self._selected()
+        if record is None:
+            return
+        default_name = f"kali-session-{record.id[:8]}.json"
+        path, _selected = QFileDialog.getSaveFileName(
+            self, "Export session", default_name, "JSON (*.json)"
+        )
+        if not path:
+            return
+        payload = {
+            "format": "kali-session",
+            "version": EXPORT_FORMAT_VERSION,
+            "exported_at": time.time(),
+            "session": {
+                "id": record.id,
+                "workspace_root": record.workspace_root,
+                "mode": record.mode,
+                "title": session_title(record),
+                "updated_at": record.updated_at,
+                "messages": record.messages,
+            },
+        }
+        try:
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, indent=2)
+        except OSError as exc:
+            QMessageBox.warning(self, "Export failed", str(exc))
+            return
+        self.note.setText(f"Exported to {path}")
+
+    def _import(self) -> None:
+        path, _selected = QFileDialog.getOpenFileName(
+            self, "Import session", "", "JSON (*.json)"
+        )
+        if not path:
+            return
+        try:
+            with open(path, encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except (OSError, json.JSONDecodeError) as exc:
+            QMessageBox.warning(self, "Import failed", f"Could not read the file:\n{exc}")
+            return
+        session = payload.get("session") if isinstance(payload, dict) else None
+        messages = session.get("messages") if isinstance(session, dict) else None
+        if not isinstance(messages, list) or not messages:
+            QMessageBox.warning(
+                self, "Import failed", "The file does not contain a KALI session export."
+            )
+            return
+        record = SessionRecord(
+            id=uuid.uuid4().hex[:12],
+            workspace_root=self._root,
+            mode=str(session.get("mode") or "code"),
+            messages=messages,
+            title=str(session.get("title") or "Imported session"),
+        )
+        self._storage.save_session(record)
+        self._reload()
 
     def _delete(self) -> None:
         record = self._selected()

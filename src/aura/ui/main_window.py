@@ -203,7 +203,11 @@ class MainWindow(QMainWindow):
 
     def _build_widgets(self) -> None:
         self.editor_tabs = EditorTabs(self)
-        self.settings_workspace = SettingsWorkspace(self.state.config_service.config, self)
+        self.settings_workspace = SettingsWorkspace(
+            self.state.config_service.config,
+            self,
+            mcp_manager=getattr(self.state, "mcp_manager", None),
+        )
         self.workspace_stack = QStackedWidget(self)
         self.workspace_stack.addWidget(self.editor_tabs)
         self.workspace_stack.addWidget(self.settings_workspace)
@@ -218,7 +222,7 @@ class MainWindow(QMainWindow):
         self.checks_panel = ChecksPanel(self)
         self.git_panel = GitPanel(self)
         self.search_panel = SearchPanel(self)
-        self.chat_panel = ChatPanel(self.state.agent_runtime, self)
+        self.chat_panel = ChatPanel(self.state, self)
         self.activity_panel = ActivityPanel(self)
         self.automation_panel = AutomationPanel(self.state, self)
         self.preview_panel = PreviewPanel(self)
@@ -447,7 +451,6 @@ class MainWindow(QMainWindow):
         mode = normalize_mode(mode)
         self.state.config_service.config.approval.mode = mode
         self.state.config_service.save()
-        self.state.agent_runtime.set_permission_mode(mode)
         self.chat_panel.set_permission_mode(mode)
         self.statusBar().showMessage(f"Permission mode: {MODE_LABELS[mode]}", 3000)
 
@@ -503,11 +506,6 @@ class MainWindow(QMainWindow):
         cfg.ai.local_only = not cfg.ai.local_only
         self.state.config_service.save()
         self._update_privacy_button()
-        if self.state.agent_runtime is not None:
-            try:
-                self.state.agent_runtime.set_local_only(cfg.ai.local_only)
-            except AttributeError:
-                pass
         state = "Local-Only Privacy" if cfg.ai.local_only else "Standard Routing"
         self.statusBar().showMessage(f"Privacy: {state}", 4000)
 
@@ -635,7 +633,7 @@ class MainWindow(QMainWindow):
         cfg = self.state.config_service.config
 
         if key == "agent":
-            session = self.chat_panel.session
+            mode_label = getattr(self.chat_panel, "_mode_label", "") or "Code"
             task = self.chat_panel.task_title.text() if self.chat_panel.task_card.isVisible() else ""
             memory_count = 0
             if root and self.state.project_memory is not None:
@@ -645,7 +643,7 @@ class MainWindow(QMainWindow):
                     memory_count = 0
             rows = [
                 ("Project", project),
-                ("Mode", session.mode.label),
+                ("Mode", mode_label),
                 ("Agent status", self.chat_panel.status_label.text() or "Ready"),
                 ("Current task", task or "No task started in this session"),
                 ("Project memory", f"{memory_count} facts indexed" if root else "No project"),
@@ -900,12 +898,7 @@ class MainWindow(QMainWindow):
         self.state.config_service.save()
         self._apply_settings()
         self.state.initialize()
-        self.chat_panel.runtime = self.state.agent_runtime
-        self.chat_panel.session = self.state.agent_runtime.create_session()
-        try:
-            self.chat_panel.refresh_runtime_state()
-        except Exception as exc:
-            self.output_panel.log(f"Could not refresh the agent runtime: {exc}", "Error")
+        self._apply_settings()
         self.settings_workspace.load_config(self.state.config_service.config)
         self.model_label.setText(self._model_status_text())
         self.statusBar().showMessage(f"Local model selected: {model_name}", 5000)
@@ -924,8 +917,6 @@ class MainWindow(QMainWindow):
         cfg.ai.base_url = base_url
         self.state.config_service.save()
         self.state.initialize()
-        self.chat_panel.runtime = self.state.agent_runtime
-        self.chat_panel.session = self.state.agent_runtime.create_session()
         self.chat_panel.refresh_runtime_state()
         self.settings_workspace.load_config(cfg)
         self.statusBar().showMessage(f"Ollama URL updated: {base_url}", 4000)
@@ -1704,11 +1695,6 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage("Project memory scan failed", 4000)
             return 0
         self.output_panel.log(f"Project memory: {count} facts indexed", "Output")
-        if (
-            self.state.agent_runtime is not None
-            and not self.chat_panel.is_running()
-        ):
-            self.state.agent_runtime.refresh_system(self.chat_panel.session)
         if not quiet:
             self.statusBar().showMessage(f"Project memory: {count} facts indexed", 4000)
         return count
@@ -1802,8 +1788,6 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Model: {self.state.config_service.config.ai.model_name}", 3000)
             # Recreate agent runtime so it picks up new model settings
             self.state.initialize()
-            self.chat_panel.runtime = self.state.agent_runtime
-            self.chat_panel.session = self.state.agent_runtime.create_session()
             self.settings_workspace.load_config(self.state.config_service.config)
 
     def open_settings(self) -> None:
@@ -1822,8 +1806,6 @@ class MainWindow(QMainWindow):
             cfg.terminal.font_family,
             cfg.terminal.font_size,
         )
-        if self.state.agent_runtime is not None:
-            self.state.agent_runtime.set_permission_mode(cfg.approval.mode)
         if self.state.usage_tracker is not None:
             self.state.usage_tracker.budget_usd = cfg.ai.session_budget_usd
         self.chat_panel.set_permission_mode(cfg.approval.mode)
@@ -1881,4 +1863,10 @@ class MainWindow(QMainWindow):
             return
         if self._provider_health_worker is not None:
             self._provider_health_worker.cancel()
+        mcp_manager = getattr(self.state, "mcp_manager", None)
+        if mcp_manager is not None:
+            try:
+                mcp_manager.close()
+            except Exception:
+                pass
         super().closeEvent(event)

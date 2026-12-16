@@ -221,14 +221,16 @@ class AgentChangeTracker:
                 path = base / name
                 try:
                     rel = str(path.resolve().relative_to(root)).replace("\\", "/")
-                    stat = path.stat()
-                    if stat.st_size > self.MAX_TEXT_BYTES:
+                    if path.stat().st_size > self.MAX_TEXT_BYTES:
                         result[rel] = _Snapshot(self._hash_file(path), None)
+                        continue
+                    data = path.read_bytes()
+                    if len(data) > self.MAX_TEXT_BYTES:
+                        result[rel] = _Snapshot(hashlib.sha256(data).hexdigest(), None)
                     else:
-                        text = path.read_text(encoding="utf-8", errors="replace")
                         result[rel] = _Snapshot(
-                            hashlib.sha256(path.read_bytes()).hexdigest(),
-                            text,
+                            hashlib.sha256(data).hexdigest(),
+                            data.decode("utf-8", errors="replace"),
                         )
                 except (OSError, ValueError):
                     continue

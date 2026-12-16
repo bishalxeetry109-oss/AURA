@@ -6,7 +6,7 @@ import subprocess
 import threading
 from collections import deque
 from collections.abc import Callable
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from typing import Any
@@ -75,6 +75,7 @@ class ACPTransport:
         on_notification: Callable[[dict[str, Any]], None] | None = None,
         on_server_request: Callable[[dict[str, Any]], None] | None = None,
         max_message_chars: int = 8 * 1024 * 1024,
+        write_timeout: float = 10.0,
     ) -> None:
         if process.stdin is None or process.stdout is None:
             raise ACPTransportError("ACP process must expose stdin and stdout")
@@ -82,7 +83,11 @@ class ACPTransport:
         self.on_notification = on_notification
         self.on_server_request = on_server_request
         self.max_message_chars = max_message_chars
+        self._write_timeout = write_timeout
         self._write_lock = threading.Lock()
+        self._write_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="acp-writer"
+        )
         self._lock = threading.Lock()
         self._pending: dict[int, Future[Any]] = {}
         self._next_id = 0
@@ -194,6 +199,7 @@ class ACPTransport:
         self._reader.join(timeout=1.0)
         if self._stderr_reader is not None:
             self._stderr_reader.join(timeout=1.0)
+        self._write_executor.shutdown(wait=False, cancel_futures=True)
 
     def _ensure_open_locked(self) -> None:
         if self._closed.is_set() or self.process.poll() is not None:
@@ -215,9 +221,18 @@ class ACPTransport:
         with self._write_lock:
             if self._closed.is_set() or self.process.poll() is not None:
                 raise self._error or ACPTransportClosed("ACP process is not running")
-            try:
+
+            def _write() -> None:
+                assert self.process.stdin is not None
                 self.process.stdin.write(payload + "\n")
                 self.process.stdin.flush()
+
+            try:
+                self._write_executor.submit(_write).result(timeout=self._write_timeout)
+            except FutureTimeout as exc:
+                raise ACPTransportError(
+                    f"Timed out writing to ACP process after {self._write_timeout}s"
+                ) from exc
             except (OSError, ValueError, BrokenPipeError) as exc:
                 raise ACPTransportError(f"Unable to write to ACP process: {exc}") from exc
 

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from aura.agent.runtime import AgentRuntime
 from aura.ai.model_manager import ModelManager
 from aura.ai.usage_tracker import UsageTracker
 from aura.core.config import ConfigService
@@ -12,7 +11,6 @@ from aura.core.process_supervisor import ProcessSupervisor
 from aura.core.project_index import ProjectMemoryService
 from aura.core.workspace import WorkspaceManager
 from aura.storage.db import Storage
-from aura.tools.agent_tools import AgentTools
 
 
 @dataclass
@@ -24,34 +22,20 @@ class AppState:
     process_supervisor: ProcessSupervisor = field(default_factory=ProcessSupervisor)
     model_manager: ModelManager | None = None
     usage_tracker: UsageTracker | None = None
-    agent_tools: AgentTools | None = None
-    agent_runtime: AgentRuntime | None = None
     project_memory: ProjectMemoryService | None = None
 
     def initialize(self) -> None:
         cfg = self.config_service.load()
         self.model_manager = ModelManager(cfg)
-        # Every model call in the app should go through the tracker so that token
-        # usage and cost are accounted for. The runtime receives the tracker, not
-        # the raw manager.
         self.usage_tracker = UsageTracker(
             self.model_manager,
             self.storage,
             budget_usd=cfg.ai.session_budget_usd,
         )
-        self.agent_tools = AgentTools(self.workspace, self.process_supervisor)
         self.project_memory = ProjectMemoryService(self.storage)
-        self.agent_runtime = AgentRuntime(
-            self.model_manager,
-            self.agent_tools,
-            storage=self.storage,
-            usage=self.usage_tracker,
-            permission_mode=cfg.approval.mode,
-            deny_patterns=cfg.approval.deny_patterns,
-            memory_context=lambda: self.project_memory.context_for(
-                self.workspace.root, limit=10
-            ),
-        )
+        from aura.integrations.mcp_client import MCPManager
+
+        self.mcp_manager = MCPManager()
         self._auto_configure_ollama(cfg)
 
     def _auto_configure_ollama(self, cfg) -> None:

@@ -40,21 +40,21 @@ def test_tokens_for_unknown_theme_is_dark() -> None:
 
 
 def test_design_palette_contract() -> None:
-    """The blue-slate web palette (client/src/index.css) must stay stable."""
-    assert DARK["bg"] == "#080a0f"
-    assert DARK["sidebar"] == "#0c0f16"
-    assert DARK["panel"] == "#10141d"
-    assert DARK["surface_alt"] == "#151b27"
-    assert DARK["surface_hover"] == "#1b2332"
-    assert DARK["accent"] == "#3478f6"
-    assert DARK["accent_soft"] == "#5798ff"
-    assert DARK["success"] == "#27c978"
-    assert DARK["warning"] == "#f4b544"
-    assert DARK["error"] == "#f06464"
-    assert DARK["text"] == "#f4f6fa"
-    assert DARK["text_muted"] == "#a3adbd"
-    assert DARK["text_faint"] == "#687487"
-    assert DARK["border"] == "#252d3b"
+    """The Qoder-style palette (neutral charcoal + indigo accent) must stay stable."""
+    assert DARK["bg"] == "#14161c"
+    assert DARK["sidebar"] == "#181b22"
+    assert DARK["panel"] == "#1d212b"
+    assert DARK["surface_alt"] == "#262b37"
+    assert DARK["surface_hover"] == "#2f3542"
+    assert DARK["accent"] == "#4f6bf7"
+    assert DARK["accent_soft"] == "#7d94ff"
+    assert DARK["success"] == "#2fbf71"
+    assert DARK["warning"] == "#f0b23e"
+    assert DARK["error"] == "#ef6464"
+    assert DARK["text"] == "#e9ebf1"
+    assert DARK["text_muted"] == "#9aa3b4"
+    assert DARK["text_faint"] == "#626b7d"
+    assert DARK["border"] == "#2d3340"
     # Light theme mirrors every required key with a different value.
     for key in ("bg", "sidebar", "panel", "text", "border", "accent"):
         assert key in LIGHT
@@ -62,9 +62,9 @@ def test_design_palette_contract() -> None:
 
 
 def test_bevel_depth_tokens_match_web_depth_system() -> None:
-    """Bevel elevation tokens mirror the web depth system (index.css)."""
-    assert DARK["bevel_top"] == "rgba(255, 255, 255, 0.08)"
-    assert DARK["bevel_bottom"] == "rgba(0, 0, 0, 0.40)"
+    """Bevel elevation tokens stay subtle for the flat Qoder chrome."""
+    assert DARK["bevel_top"] == "rgba(255, 255, 255, 0.05)"
+    assert DARK["bevel_bottom"] == "rgba(0, 0, 0, 0.30)"
     assert LIGHT["bevel_top"] == "rgba(255, 255, 255, 0.90)"
     assert LIGHT["bevel_bottom"] == "rgba(15, 23, 42, 0.05)"
 

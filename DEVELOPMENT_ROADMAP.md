@@ -340,3 +340,95 @@ Total planned range: ~16-20 weeks, depending on ARM64 dependency issues and mode
 - Update architecture/technical decisions when boundaries change.
 - Maintain `CHANGELOG.md` from Phase 1 onward.
 - Record known limitations and ARM64-specific workarounds.
+## 8. Phase 11 - Autonomous Agent Upgrade (Desktop)
+
+Goal: bring the desktop coding agent to parity with Cursor/Cline/Devin-class agents:
+autonomous multi-step execution, parallel subagents, first-class git and test tooling,
+and full plan visibility in the chat panel.
+
+### Implemented (this phase, landed in the desktop app)
+
+- `update_plan` tool: agent maintains a visible step plan (pending / in_progress / done)
+  persisted on the TaskRecord; available in all permission modes and Plan/Ask modes;
+  rendered live in the chat panel plan card.
+- Loop-termination guard in `AgentRuntime.run()`: identical tool batches repeated
+  >= 3 times inject a `loop_warning` nudge into the tool result; >= 5 times aborts the
+  run with a clear failure reason instead of burning tokens.
+- Subagents: `spawn_subagents` tool runs 2-4 nested agent runs concurrently
+  (`asyncio.gather`) in a restricted `subagent` mode (read/edit/test tools, no shell,
+  no git writes, no nested fan-out), with per-subagent timeout and result cards in chat.
+- Git write tools: `git_stage`, `git_commit`, `git_branch`, `git_checkout` (never pushes),
+  classified as write-tier tools in the permission model.
+- Test/lint runner tools: `run_tests` (pytest / npm test) and `run_lint` (ruff / eslint)
+  with structured failure/issue parsing (file, line, code, message).
+- Context auto-compaction: when the transcript exceeds ~24k tokens of content, older tool
+  results are replaced by stubs and dangling tool_calls cleared, keeping the system prompt
+  and recent messages verbatim.
+- Chat panel surfaces: native plan card wiring, per-subagent result rows, structured
+  run_tests/run_lint/git_commit result rows.
+
+### 11.1 Subagents and parallel work
+
+- New `spawn_subagents` tool: takes a list of {name, prompt, tools?, max_steps?}.
+- Each subagent runs a nested `AgentRuntime.run()` with a fresh session, a restricted
+  tool allowlist (default: read-only + edit, no exec), and a smaller `max_steps` cap.
+- Subagents execute concurrently via `asyncio.gather`; results return as one tool
+  output block with per-subagent status.
+- UI: chat panel renders subagent cards (name, status, steps used, final summary).
+- Typical fan-out: one agent writes code, one writes tests, one reviews the diff.
+
+### 11.2 Git write tools
+
+- `git_stage(paths)`, `git_commit(message)`, `git_branch(name)`, `git_checkout(ref)`.
+- All routed through the existing permission model (write tier; supervised mode asks).
+- Agent workflow: implement -> `git_diff` self-review -> stage -> commit with a
+  generated conventional-commit message.
+
+### 11.3 Test and lint runner tool
+
+- `run_tests`: detects pytest/unittest/npm test from project config; runs in the
+  existing background command system; parses failures into structured output
+  (file, line, error) that the agent can feed directly into edit loops.
+- `run_lint`: flake8/ruff/eslint with the same structured failure output.
+- Retry loop: run tests -> fix failing file -> re-run, capped by max_steps.
+
+### 11.4 Context management for long runs
+
+- Auto-compaction: when conversation tokens exceed a threshold, summarize older tool
+  outputs (keep last N messages verbatim) before the next model call.
+- Per-tool output truncation is already in place; add a running "context budget"
+  indicator in the chat panel status line.
+
+### 11.5 Chat panel developer surfaces (desktop)
+
+- Plan card: live view of the `update_plan` steps with status icons.
+- Diff review card: before/after snippets for each edit, with accept/reject per hunk
+  (wired to the existing checkpoint system).
+- Inline terminal strip: last command output, expandable (reuses the terminal dock).
+- Git strip: branch, dirty-file count, one-click commit of agent changes.
+
+### 11.6 Later
+
+- ~~MCP client (connect external tool servers) - extends roadmap phase 9.~~
+  Done (Phase 14): `aura.integrations.mcp_client` — stdio MCP client over the
+  ACP JSON-RPC transport, `MCPManager` with config persistence
+  (`<data_dir>/mcp_servers.json`), tool discovery with `mcp_<server>_<tool>`
+  namespacing, schema merge into the model request, dispatch from the tool
+  loop, trusted-server approval bypass (untrusted MCP tools ask), and a
+  `/mcp` status/reload command in the chat panel.
+- ~~Task queue: multiple top-level tasks running concurrently across sessions.~~
+  Done (Phase 12): `aura.agent.task_queue.TaskQueueManager` — FIFO queue of
+  background agent tasks, each with its own child runtime + persisted session,
+  bounded concurrency, live status card in the chat panel, Background toggle
+  in the composer.
+- ~~Memory: project-level facts (conventions, gotchas) auto-extracted and injected.~~
+  Done (Phase 13): `aura.agent.session_memory` — after each run, durable
+  guidance from user messages ("always run pytest", "never touch generated/")
+  is stored as per-project learned facts (deduplicated, capped at 200),
+  injected into future prompts via `memory_context`. `/memory` lists facts,
+  `/forget [keyword]` drops learned ones.
+
+**Acceptance Criteria**
+- Agent completes a fixture task fully autonomously: plan -> edit -> test -> commit,
+  with a loop guard abort demonstrated on a deliberately stuck task.
+- Subagent fan-out demo: 3 concurrent subagents finish faster than sequential.

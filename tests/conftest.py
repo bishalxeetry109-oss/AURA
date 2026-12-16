@@ -28,3 +28,17 @@ def qapp():
         widget.close()
         widget.deleteLater()
     app.processEvents()
+
+
+@pytest.fixture()
+def app_state(tmp_path):
+    """AppState wired to a throwaway workspace and SQLite store for UI tests."""
+    from aura.core.state import AppState
+    from aura.core.workspace import WorkspaceManager
+    from aura.storage.db import Storage
+
+    state = AppState(storage=Storage(tmp_path / "state.db"))
+    workspace = WorkspaceManager()
+    workspace.open(tmp_path)
+    state.workspace = workspace
+    return state

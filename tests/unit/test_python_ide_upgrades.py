@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import subprocess
 import sys
 import tempfile
 import types
@@ -74,14 +73,11 @@ except ModuleNotFoundError:
     _kr_stub.delete_password = lambda *a, **kw: None  # type: ignore[attr-defined]
     sys.modules["keyring"] = _kr_stub
 
-from aura.agent.runtime import AgentRuntime
 from aura.ai.base import ChatMessage, StreamChunk
 from aura.ai.providers.ollama import OllamaProvider
 from aura.core.permissions import decide
-from aura.core.workspace import WorkspaceManager
 from aura.integrations.kilo_config import discover_rules, read_rule_file, save_rule_file
 from aura.integrations.ollama_runtime import OllamaRuntimeManager
-from aura.tools.agent_tools import AgentTools
 from aura.ui.theme.tokens import DARK, LIGHT, RADIUS, build_qss
 
 
@@ -183,7 +179,7 @@ class OllamaProviderThinkingUsageTests(unittest.TestCase):
 
         async def _run():
             provider = OllamaProvider("http://127.0.0.1:11434")
-            with patch("aura.ai.providers.ollama.httpx.AsyncClient", _FakeAsyncClient):
+            with patch("aura.ai.providers.ollama.get_client", return_value=_FakeAsyncClient()):
                 out = []
                 async for chunk in provider.chat(
                     [ChatMessage(role="user", content="hi")],
@@ -216,7 +212,7 @@ class OllamaProviderThinkingUsageTests(unittest.TestCase):
 
         async def _run():
             provider = OllamaProvider("http://127.0.0.1:11434")
-            with patch("aura.ai.providers.ollama.httpx.AsyncClient", _FakeAsyncClient):
+            with patch("aura.ai.providers.ollama.get_client", return_value=_FakeAsyncClient()):
                 return [
                     c
                     async for c in provider.chat(
@@ -238,110 +234,6 @@ class GitToolsAndPermissionsTests(unittest.TestCase):
     def test_permissions_allow_git_read_tools_in_supervised_mode(self) -> None:
         self.assertEqual(decide("supervised", "git_status", {}), "allow")
         self.assertEqual(decide("supervised", "git_diff", {"staged": False}), "allow")
-
-    def test_git_tools_non_repo_and_repo(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            ws = WorkspaceManager()
-            ws.open(root)
-            tools = AgentTools(ws)
-
-            non_repo = tools.git_status()
-            if non_repo["is_repo"]:
-                self.skipTest("temp directory is nested inside a git repository")
-            self.assertFalse(non_repo["is_repo"])
-            self.assertFalse(tools.git_diff()["is_repo"])
-
-            subprocess.run(["git", "init"], cwd=root, check=True, capture_output=True)
-            subprocess.run(
-                ["git", "config", "user.email", "test@example.com"], cwd=root, check=True, capture_output=True
-            )
-            subprocess.run(
-                ["git", "config", "user.name", "Test User"], cwd=root, check=True, capture_output=True
-            )
-            sample = root / "hello.py"
-            sample.write_text("print('v1')\n", encoding="utf-8")
-            subprocess.run(["git", "add", "hello.py"], cwd=root, check=True, capture_output=True)
-            subprocess.run(["git", "commit", "-m", "init"], cwd=root, check=True, capture_output=True)
-
-            sample.write_text("print('v2')\n", encoding="utf-8")
-            status = tools.git_status()
-            self.assertTrue(status["is_repo"])
-            self.assertEqual(status["count"], 1)
-            self.assertEqual(status["entries"][0]["path"], "hello.py")
-
-            diff = tools.git_diff("hello.py")
-            self.assertTrue(diff["is_repo"])
-            self.assertIn("-print('v1')", diff["diff"])
-            self.assertIn("+print('v2')", diff["diff"])
-
-
-class AgentRuntimeUpgradeTests(unittest.TestCase):
-    def _make_runtime(self, root: Path, mm: _FakeModelManager) -> AgentRuntime:
-        ws = WorkspaceManager()
-        ws.open(root)
-        return AgentRuntime(mm, AgentTools(ws))
-
-    def test_roles_fork_export_run_overrides_and_enhance_fallback(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            mm = _FakeModelManager(
-                chunks=[
-                    StreamChunk(delta="", thinking="checking context"),
-                    StreamChunk(delta="Done.", done=True, prompt_tokens=15, eval_tokens=9),
-                ]
-            )
-            rt = self._make_runtime(root, mm)
-            session = rt.create_session(mode="code")
-            rt.set_role(session.id, "review")
-            self.assertEqual(session.role, "review")
-
-            thoughts: list[str] = []
-            usages: list[tuple[int, int]] = []
-            result = asyncio.run(
-                rt.run(
-                    session.id,
-                    "Review this",
-                    on_thought=thoughts.append,
-                    on_usage=lambda p, e: usages.append((p, e)),
-                    model_override="ollama/qwen2.5-coder:14b",
-                    temperature_override=0.1,
-                    options_override={"num_ctx": 32768},
-                    keep_alive="5m",
-                    tools_enabled=False,
-                )
-            )
-            self.assertEqual(result, "Done.")
-            self.assertEqual(thoughts, ["checking context"])
-            self.assertEqual(usages, [(15, 9)])
-
-            call = mm.calls[0]
-            self.assertEqual(call["role"], "code_review")
-            self.assertEqual(call["model"], "ollama/qwen2.5-coder:14b")
-            self.assertEqual(call["temperature"], 0.1)
-            self.assertEqual(call["options"], {"num_ctx": 32768})
-            self.assertEqual(call["keep_alive"], "5m")
-            self.assertIsNone(call["tools"])
-
-            forked = rt.fork_session(session.id)
-            self.assertIsNotNone(forked)
-            self.assertNotEqual(forked.id, session.id)
-            self.assertEqual(len(forked.messages), len(session.messages))
-            self.assertEqual(forked.role, "review")
-
-            md = rt.export_session_markdown(session.id)
-            self.assertIn(f"# KALI Session `{session.id}`", md)
-            self.assertIn("- Role: review", md)
-            self.assertIn("## User", md)
-            self.assertIn("Review this", md)
-            self.assertIn("## Assistant", md)
-            self.assertIn("Done.", md)
-
-            offline_rt = self._make_runtime(root, _FakeModelManager(fail=True))
-            enhanced = asyncio.run(offline_rt.enhance_prompt("fix bug in parser", "Python workspace"))
-            self.assertIn("Goal:\nfix bug in parser", enhanced)
-            self.assertIn("Workspace context:\nPython workspace", enhanced)
-
 
 class KiloRulesAndOllamaRuntimeTests(unittest.TestCase):
     def test_rule_file_roundtrip_and_discover(self) -> None:
@@ -367,8 +259,8 @@ class ThemeUpgradeContractTests(unittest.TestCase):
     def test_dark_contract_and_refined_card_qss(self) -> None:
         from aura.ui.theme.tokens import FONT_STACK, theme_contract
 
-        self.assertEqual(DARK["bg"], "#080a0f")
-        self.assertEqual(DARK["accent"], "#3478f6")
+        self.assertEqual(DARK["bg"], "#14161c")
+        self.assertEqual(DARK["accent"], "#4f6bf7")
         self.assertNotEqual(LIGHT["bg"], DARK["bg"])
         self.assertIn("Segoe UI", FONT_STACK)
         self.assertIn("Segoe UI", theme_contract()["fonts"]["ui"])

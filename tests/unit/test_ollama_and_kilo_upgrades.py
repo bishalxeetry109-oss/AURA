@@ -4,18 +4,14 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
-from aura.agent.modes import MODES, SPECIALIZED_ROLES, get_role_preset
-from aura.agent.runtime import AgentRuntime
 from aura.ai.base import ChatMessage, StreamChunk
 from aura.ai.model_manager import ModelManager
 from aura.ai.providers.ollama import OllamaProvider
 from aura.ai.providers.ollama_openai import OllamaOpenAICompatProvider
 from aura.core.config import AppConfig
-from aura.core.workspace import WorkspaceManager
 from aura.integrations.kilo_acp import ACPCapabilities, AgentThoughtDelta, KiloACPClient
 from aura.integrations.kilo_config import KiloConfigManager, discover_rules
 from aura.integrations.ollama_runtime import OllamaRuntimeManager
-from aura.tools.agent_tools import AgentTools
 from aura.ui.widgets.chat_markdown import prose_to_html, split_markdown_segments
 
 
@@ -75,7 +71,9 @@ def test_ollama_openai_compat_stream_reassembles_split_tool_calls(monkeypatch) -
         async def __aexit__(self, exc_type, exc, tb):
             return False
 
-    monkeypatch.setattr("aura.ai.providers.ollama_openai.httpx.AsyncClient", FakeAsyncClient)
+    monkeypatch.setattr(
+        "aura.ai.providers.ollama_openai.get_client", lambda *a, **kw: FakeAsyncClient()
+    )
 
     async def _collect() -> list[StreamChunk]:
         p = OllamaOpenAICompatProvider("http://127.0.0.1:11434")
@@ -207,29 +205,6 @@ def test_kilo_acp_thought_delta_and_fork_updates_session(monkeypatch) -> None:
     res = client.fork_session("sess_1", str(Path(".").resolve()))
     assert res["sessionId"] == "sess_fork_2"
     assert client.current_session_id == "sess_fork_2"
-
-
-def test_agent_modes_contract_and_role_helpers(tmp_path: Path, monkeypatch) -> None:
-    assert set(MODES) == {"code", "plan", "ask", "debug", "subagent"}
-    assert {"architect", "orchestrator", "review", "docs"}.issubset(set(SPECIALIZED_ROLES))
-    assert get_role_preset("review").name == "review"
-
-    cfg = AppConfig()
-    mm = ModelManager(cfg)
-
-    async def fake_chat(messages, *, role=None, **kwargs):
-        yield StreamChunk(delta=f"role={role};len={len(messages)}", done=True)
-
-    monkeypatch.setattr(mm, "chat", fake_chat)
-    ws = WorkspaceManager()
-    ws.open(tmp_path)
-    rt = AgentRuntime(mm, AgentTools(ws))
-    enhanced = asyncio.run(rt.enhance_prompt("fix bug"))
-    review = asyncio.run(rt.review_code("app.py", "def f(): pass"))
-    docs = asyncio.run(rt.generate_docs("app.py", "def f(): pass"))
-    assert "role=prompt_enhancement" in enhanced
-    assert "role=code_review" in review
-    assert "role=documentation" in docs
 
 
 def test_chat_markdown_segmentation_and_xss_escaping() -> None:
