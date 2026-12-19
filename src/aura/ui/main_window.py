@@ -22,6 +22,7 @@ from aura.ui.qt import (
     QDialog,
     QDockWidget,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QInputDialog,
     QKeySequence,
@@ -185,6 +186,8 @@ class MainWindow(QMainWindow):
         self.state = state
         self.setWindowTitle(APP_DISPLAY_NAME)
         self.setMinimumSize(LAYOUT["min_window_width"], LAYOUT["min_window_height"])
+        self.setWindowFlag(Qt.WindowType.FramelessWindowHint)
+        self._drag_pos = None
         self._current_workspace = "agent"
         self._provider_health_worker: _ProviderHealthWorker | None = None
         self._automation_thread: QThread | None = None
@@ -201,6 +204,7 @@ class MainWindow(QMainWindow):
         self._build_widgets()
         self._build_header()
         self._build_rail()
+        self._build_titlebar()
         self._build_docks()
         self._build_menu()
         self._connect_events()
@@ -278,7 +282,21 @@ class MainWindow(QMainWindow):
         self.workspace_stack = QStackedWidget(self)
         self.workspace_stack.addWidget(self.editor_tabs)
         self.workspace_stack.addWidget(self.settings_workspace)
-        self.setCentralWidget(self.workspace_stack)
+
+        # Wrap the stack + titlebar so the frameless titlebar sits above the
+        # central content area and pushes content down by its height.
+        self.titlebar = QFrame(self)
+        self.titlebar.setObjectName("kali-titlebar")
+        self.titlebar.setFixedHeight(32)
+
+        self._shell_container = QWidget(self)
+        self._shell_container.setObjectName("shellContainer")
+        shell_layout = QVBoxLayout(self._shell_container)
+        shell_layout.setContentsMargins(0, 0, 0, 0)
+        shell_layout.setSpacing(0)
+        shell_layout.addWidget(self.titlebar)
+        shell_layout.addWidget(self.workspace_stack, 1)
+        self.setCentralWidget(self._shell_container)
         self.settings_workspace.settings_saved.connect(self._save_settings)
         self.settings_workspace.cancel_requested.connect(self._cancel_settings)
         self.settings_workspace.model_requested.connect(self.open_model_dialog)
@@ -364,6 +382,90 @@ class MainWindow(QMainWindow):
         menu bar and command palette.
         """
         self.chat_panel.permission_mode_changed.connect(self._set_permission_mode)
+
+    def _build_titlebar(self) -> None:
+        """Cursor-style frameless titlebar: app mark + title + window controls.
+
+        Sits above the left activity rail and spans the full window width.
+        Provides drag-to-move and min/maximize/close since the OS titlebar
+        is removed (FramelessWindowHint).
+        """
+        self.titlebar.setFixedHeight(32)
+
+        lay = QHBoxLayout(self.titlebar)
+        lay.setContentsMargins(10, 0, 8, 0)
+        lay.setSpacing(8)
+
+        # App mark + title
+        self.title_icon = QLabel("K")
+        self.title_icon.setObjectName("kali-title-icon")
+        self.title_icon.setFixedSize(20, 20)
+        self.title_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(self.title_icon)
+
+        self.title_label = QLabel(APP_DISPLAY_NAME)
+        self.title_label.setObjectName("kali-title-label")
+        lay.addWidget(self.title_label)
+        lay.addStretch(1)
+
+        # Window controls
+        self.btn_min = QToolButton()
+        self.btn_min.setObjectName("kali-win-btn")
+        self.btn_min.setText("─")
+        self.btn_min.setFixedSize(32, 32)
+        self.btn_min.setToolTip("Minimize")
+        self.btn_min.clicked.connect(self.showMinimized)
+        lay.addWidget(self.btn_min)
+
+        self.btn_max = QToolButton()
+        self.btn_max.setObjectName("kali-win-btn")
+        self.btn_max.setText("□")
+        self.btn_max.setFixedSize(32, 32)
+        self.btn_max.setToolTip("Maximize")
+        self.btn_max.clicked.connect(self._toggle_maximize)
+        lay.addWidget(self.btn_max)
+
+        self.btn_close = QToolButton()
+        self.btn_close.setObjectName("kali-win-close")
+        self.btn_close.setText("✕")
+        self.btn_close.setFixedSize(32, 32)
+        self.btn_close.setToolTip("Close")
+        self.btn_close.clicked.connect(self.close)
+        lay.addWidget(self.btn_close)
+
+        self.titlebar.raise_()
+
+    def _toggle_maximize(self) -> None:
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+
+    # -- frameless drag support -------------------------------------------
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._titlebar_hit(event.pos()):
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._drag_pos is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+            event.accept()
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self._drag_pos = None
+        super().mouseReleaseEvent(event)
+
+    def _titlebar_hit(self, pos) -> bool:
+        """True if ``pos`` is within the titlebar bounds (for drag initiation)."""
+        if not hasattr(self, "titlebar"):
+            return False
+        tb = self.titlebar
+        return tb.geometry().contains(pos)
 
     def _build_rail(self) -> None:
         """Web AppRail parity: logo, primary views, palette, utility buttons.

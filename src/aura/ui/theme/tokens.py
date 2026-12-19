@@ -1452,6 +1452,60 @@ QProgressBar::chunk {{
 }}
 
 /* ======================================================
+   Frameless titlebar — Cursor-style window chrome
+   ====================================================== */
+QFrame#kali-titlebar {{
+    background: {t["sidebar"]};
+    border: none;
+    border-bottom: 1px solid {t["border"]};
+    min-height: 32px;
+    max-height: 32px;
+}}
+QLabel#kali-title-icon {{
+    background: {t["accent"]};
+    color: {primary_fg};
+    border-radius: {r_xs}px;
+    font-weight: 700;
+    font-size: 10pt;
+    qproperty-alignment: AlignCenter;
+}}
+QLabel#kali-title-label {{
+    color: {t["text_muted"]};
+    font-size: 9.5pt;
+    font-weight: 500;
+    letter-spacing: 0.3px;
+}}
+QToolButton#kali-win-btn {{
+    background: transparent;
+    color: {t["text_muted"]};
+    border: none;
+    border-radius: {r_xs}px;
+    font-size: 11pt;
+    font-weight: 600;
+}}
+QToolButton#kali-win-btn:hover {{
+    background: {t["surface_alt"]};
+    color: {t["text"];
+}}
+QToolButton#kali-win-close {{
+    background: transparent;
+    color: {t["text_muted"]};
+    border: none;
+    border-radius: {r_xs}px;
+    font-size: 11pt;
+    font-weight: 600;
+}}
+QToolButton#kali-win-close:hover {{
+    background: {t["error"]};
+    color: #ffffff;
+}}
+
+/* Shell container holds titlebar + workspace stack */
+QWidget#shellContainer {{
+    background: {t["bg"]};
+}}
+
+/* ======================================================
    KALI shell chrome
    ====================================================== */
 
