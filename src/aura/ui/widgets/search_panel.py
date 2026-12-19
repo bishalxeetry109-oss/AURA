@@ -29,9 +29,9 @@ class SearchSignals(QObject):
 
 
 class SearchWorker(QRunnable):
-    def __init__(self, root: str, query: str) -> None:
+    def __init__(self, roots: list[str], query: str) -> None:
         super().__init__()
-        self.root = root
+        self.roots = roots
         self.query = query
         self.signals = SearchSignals()
         self._cancelled = False
@@ -44,27 +44,30 @@ class SearchWorker(QRunnable):
         try:
             q = self.query.lower()
             skip_dirs = {".git", "__pycache__", "node_modules", ".venv", "venv", "dist", "build"}
-            for dirpath, dirs, files in os.walk(self.root):
-                dirs[:] = [d for d in dirs if d not in skip_dirs]
+            for root in self.roots:
                 if self._cancelled:
                     break
-                for name in files:
+                for dirpath, dirs, files in os.walk(root):
+                    dirs[:] = [d for d in dirs if d not in skip_dirs]
                     if self._cancelled:
                         break
-                    path = Path(dirpath) / name
-                    try:
-                        if path.stat().st_size > 1_000_000:
+                    for name in files:
+                        if self._cancelled:
+                            break
+                        path = Path(dirpath) / name
+                        try:
+                            if path.stat().st_size > 1_000_000:
+                                continue
+                            text = path.read_text(encoding="utf-8", errors="ignore")
+                        except Exception:
                             continue
-                        text = path.read_text(encoding="utf-8", errors="ignore")
-                    except Exception:
-                        continue
-                    for i, line in enumerate(text.splitlines(), 1):
-                        if q in line.lower():
-                            self.signals.result.emit(str(path), i, line.strip()[:300])
-                            count += 1
-                            if count >= 500:
-                                self.signals.finished.emit(count)
-                                return
+                        for i, line in enumerate(text.splitlines(), 1):
+                            if q in line.lower():
+                                self.signals.result.emit(str(path), i, line.strip()[:300])
+                                count += 1
+                                if count >= 500:
+                                    self.signals.finished.emit(count)
+                                    return
             self.signals.finished.emit(count)
         except Exception as exc:
             self.signals.error.emit(str(exc))
@@ -76,6 +79,7 @@ class SearchPanel(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._root = ""
+        self._roots: list[str] = []
         self._pool = QThreadPool.globalInstance()
         self._worker: SearchWorker | None = None
         self._build_ui()
@@ -133,18 +137,23 @@ class SearchPanel(QWidget):
         self.status.style().unpolish(self.status)
         self.status.style().polish(self.status)
 
-    def set_root(self, path: str) -> None:
-        self._root = path
+    def set_root(self, path: str | list[str]) -> None:
+        if isinstance(path, list):
+            self._roots = [p for p in path if p]
+            self._root = self._roots[0] if self._roots else ""
+        else:
+            self._root = path or ""
+            self._roots = [self._root] if self._root else []
 
     def start_search(self) -> None:
         query = self.query_edit.text().strip()
-        if not query or not self._root:
+        if not query or not self._roots:
             self._set_status("Open a workspace and enter a query.", "warn")
             return
         self.results.clear()
         self._set_status("Searching…", "busy")
         self.search_btn.setEnabled(False)
-        worker = SearchWorker(self._root, query)
+        worker = SearchWorker(self._roots, query)
         worker.signals.result.connect(self._add_result)
         worker.signals.finished.connect(self._on_finished)
         worker.signals.error.connect(self._on_error)
@@ -153,7 +162,13 @@ class SearchPanel(QWidget):
 
     @Slot(str, int, str)
     def _add_result(self, path: str, line: int, text: str) -> None:
-        rel = os.path.relpath(path, self._root) if self._root else path
+        rel = path
+        for root in self._roots:
+            try:
+                rel = os.path.relpath(path, root)
+                break
+            except ValueError:
+                continue
         item = QTreeWidgetItem([rel, str(line), text])
         item.setToolTip(0, path)
         item.setData(0, 256, path)

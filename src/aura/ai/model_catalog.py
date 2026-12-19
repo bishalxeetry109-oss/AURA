@@ -5,6 +5,7 @@ agent-validated unless a real validation record says so.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -92,7 +93,7 @@ CATALOG: list[ModelProfile] = [
         disk_gb=5.0,
         ram_gb_min=16.0,
         vram_gb_min=8.0,
-        context_length=32768,
+        context_length=16384,
         output_limit=4096,
         tool_calling="limited",
         intended_use="Balanced local coding model for constrained hardware.",
@@ -108,7 +109,7 @@ CATALOG: list[ModelProfile] = [
         disk_gb=2.5,
         ram_gb_min=8.0,
         vram_gb_min=4.0,
-        context_length=32768,
+        context_length=16384,
         output_limit=4096,
         tool_calling="limited",
         intended_use="Lightweight local assistant for small edits and explanations.",
@@ -124,7 +125,7 @@ CATALOG: list[ModelProfile] = [
         disk_gb=1.1,
         ram_gb_min=4.0,
         vram_gb_min=2.0,
-        context_length=32768,
+        context_length=8192,
         output_limit=2048,
         tool_calling="limited",
         intended_use="Ultra-fast prompt enhancement, quick inline explanations, and CPU fallback.",
@@ -197,6 +198,28 @@ CATALOG: list[ModelProfile] = [
         default=False,
     ),
 ]
+
+
+def default_context_for(model_id: str) -> int:
+    """Recommended num_ctx for a model id (``ollama/`` prefix allowed).
+
+    Sized for CPU/local-first machines: KV-cache prefill cost grows with
+    context, so small models get 8k/16k instead of a blanket 32k. Catalog
+    profiles win; unknown ids fall back to parameter count in the tag.
+    """
+    clean = (model_id or "").strip().removeprefix("ollama/").lower()
+    if "embed" in clean:
+        return 8192
+    for profile in CATALOG:
+        if profile.id == clean:
+            return profile.context_length
+    match = re.search(r"(\d+(?:\.\d+)?)b", clean)
+    billions = float(match.group(1)) if match else None
+    if billions is not None and billions <= 2:
+        return 8192
+    if billions is not None and billions <= 8:
+        return 16384
+    return 32768
 
 
 def recommend_profiles(hardware: HardwareSnapshot) -> list[dict[str, Any]]:

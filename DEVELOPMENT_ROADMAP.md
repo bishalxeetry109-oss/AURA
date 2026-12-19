@@ -342,6 +342,16 @@ Total planned range: ~16-20 weeks, depending on ARM64 dependency issues and mode
 - Record known limitations and ARM64-specific workarounds.
 ## 8. Phase 11 - Autonomous Agent Upgrade (Desktop)
 
+> **Corrected (2026-12-16):** the "Implemented" items below describe the
+> in-house `AgentRuntime`/`spawn_subagents` design that was **removed in
+> `7437c28`**. They are kept as historical record only. Current equivalents:
+> plan visibility → Kilo ACP `PlanUpdate` cards in `chat_panel.py`;
+> subagents → Kilo-native agents in `.kilo/agent/` (`docs/SUBAGENTS.md`);
+> loop guard → `core/verify_loop.py` identical-failure guard + Kilo's own
+> loop protections; test/lint tools → Checks panel + auto-verify loop;
+> compaction → Kilo's compaction agent. Implementation record:
+> `docs/LOCAL_AGENT_PLAN.md` Phases 0–6.
+
 Goal: bring the desktop coding agent to parity with Cursor/Cline/Devin-class agents:
 autonomous multi-step execution, parallel subagents, first-class git and test tooling,
 and full plan visibility in the chat panel.

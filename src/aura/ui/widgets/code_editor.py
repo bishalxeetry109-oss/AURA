@@ -1,8 +1,18 @@
 """Code editor: QPlainTextEdit with line numbers, Pygments highlighting, and find/replace."""
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from pathlib import Path
 
+from aura.core.inline_completion import (
+    DEFAULT_COMPLETION_BASE_URL,
+    DEFAULT_COMPLETION_MODEL,
+    CompletionRequest,
+    InlineCompletionController,
+    make_ollama_fim_poster,
+)
+from aura.core.lsp_client import LSPClient, _uri_to_path, language_server_command
 from aura.ui.qt import (
     QAction,
     QColor,
@@ -16,6 +26,8 @@ from aura.ui.qt import (
     Qt,
     QTextCursor,
     QTextDocument,
+    QThread,
+    QTimer,
     QVBoxLayout,
     QWidget,
     Signal,
@@ -26,6 +38,37 @@ from aura.ui.widgets.highlighter import HAVE_PYGMENTS, PygmentsHighlighter
 MAX_HIGHLIGHT_BYTES = 2_000_000
 
 PAIRS = {"(": ")", "[": "]", "{": "}", '"': '"', "'": "'"}
+
+# File extension -> language id for LSP document sync.
+_LANGUAGE_BY_EXT: dict[str, str] = {
+    ".py": "python",
+    ".ts": "typescript",
+    ".tsx": "typescript",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".go": "go",
+    ".rs": "rust",
+}
+
+
+def _language_id(path: str | Path) -> str | None:
+    return _LANGUAGE_BY_EXT.get(Path(path).suffix.lower())
+
+
+class _CompletionWorker(QThread):
+    """Runs one FIM request off the GUI thread (poster failures yield '')."""
+
+    finished_with_result = Signal(int, str)  # request id, raw completion
+
+    def __init__(
+        self, controller: InlineCompletionController, request: CompletionRequest, parent: QWidget | None = None
+    ) -> None:
+        super().__init__(parent)
+        self._controller = controller
+        self._request = request
+
+    def run(self) -> None:  # noqa: D102 (QThread API)
+        self.finished_with_result.emit(self._request.request_id, self._controller.fetch(self._request))
 
 
 class _LineNumberArea(QWidget):
@@ -65,6 +108,23 @@ class CodeEditorWidget(QPlainTextEdit):
         self._update_gutter_width(0)
         self._highlight_current_line()
 
+        # Inline ghost-text completion (Phase 5): debounced Ollama FIM.
+        self._ghost_text = ""
+        self._ghost_color = QColor(DEFAULT_TOKENS["editor_fg"])
+        self._ghost_color.setAlpha(125)
+        self._completion_enabled = True
+        self._completion_suppressed: Callable[[], bool] | None = None
+        self._completion_controller = InlineCompletionController(
+            make_ollama_fim_poster(DEFAULT_COMPLETION_BASE_URL), DEFAULT_COMPLETION_MODEL
+        )
+        self._completion_anchor: tuple[int, int] | None = None  # (request id, cursor position)
+        self._completion_worker: _CompletionWorker | None = None
+        self._completion_timer = QTimer(self)
+        self._completion_timer.setSingleShot(True)
+        self._completion_timer.setInterval(400)
+        self._completion_timer.timeout.connect(self._request_completion)
+        self.textChanged.connect(self._on_completion_text_changed)
+
     # -- theme ---------------------------------------------------------
     def apply_theme(self, tokens: dict) -> None:
         self._gutter_bg = QColor(tokens["gutter_bg"])
@@ -76,6 +136,8 @@ class CodeEditorWidget(QPlainTextEdit):
             f"border:none; padding:6px 4px; selection-background-color:{tokens['selection']}; "
             f"selection-color:{tokens['text']}; }}"
         )
+        self._ghost_color = QColor(tokens["editor_fg"])
+        self._ghost_color.setAlpha(125)
         self._gutter.update()
         self.viewport().update()
 
@@ -112,6 +174,27 @@ class CodeEditorWidget(QPlainTextEdit):
             painter.fillRect(0, top, self.viewport().width(), height, self._current_line_bg)
         painter.end()
         super().paintEvent(event)
+        self._paint_ghost()
+
+    def _paint_ghost(self) -> None:
+        if not self._ghost_text:
+            return
+        painter = QPainter(self.viewport())
+        painter.setFont(self.font())
+        painter.setPen(self._ghost_color)
+        metrics = self.fontMetrics()
+        rect = self.cursorRect()
+        char_width = max(1, metrics.horizontalAdvance(" "))
+        cursor = self.textCursor()
+        line_start_x = rect.x() - cursor.positionInBlock() * char_width
+        for index, line in enumerate(self._ghost_text.split("\n")):
+            if not line:
+                continue
+            indent = len(line) - len(line.lstrip())
+            x = rect.x() if index == 0 else line_start_x + indent * char_width
+            y = rect.y() + metrics.ascent() + index * metrics.height()
+            painter.drawText(x, y, line if index == 0 else line.lstrip())
+        painter.end()
 
     def paint_line_numbers(self, event) -> None:
         painter = QPainter(self._gutter)
@@ -142,10 +225,98 @@ class CodeEditorWidget(QPlainTextEdit):
         # full-width background by painting behind the cursor's block instead.
         self.viewport().update()
 
+    # -- inline completion (ghost text) --------------------------------
+    @property
+    def ghost_text(self) -> str:
+        return self._ghost_text
+
+    def configure_completion(
+        self,
+        enabled: bool,
+        model: str = DEFAULT_COMPLETION_MODEL,
+        base_url: str = DEFAULT_COMPLETION_BASE_URL,
+        suppressed: Callable[[], bool] | None = None,
+    ) -> None:
+        self._completion_enabled = bool(enabled)
+        self._completion_suppressed = suppressed
+        self._completion_timer.stop()
+        self._clear_ghost()
+        self._completion_controller = InlineCompletionController(
+            make_ollama_fim_poster(base_url or DEFAULT_COMPLETION_BASE_URL),
+            model or DEFAULT_COMPLETION_MODEL,
+        )
+
+    def _clear_ghost(self) -> None:
+        self._ghost_text = ""
+        self._completion_anchor = None
+        self._completion_controller.invalidate()
+        self.viewport().update()
+
+    def _on_completion_text_changed(self) -> None:
+        self._ghost_text = ""
+        if not self._completion_enabled or not self.document().isModified():
+            self._completion_timer.stop()
+            return
+        cursor = self.textCursor()
+        if cursor.hasSelection():
+            self._completion_timer.stop()
+            return
+        text = self.toPlainText()
+        position = cursor.position()
+        request_id = self._completion_controller.schedule(text[:position], text[position:], time.monotonic())
+        if request_id is None:
+            self._completion_timer.stop()
+            return
+        self._completion_timer.start()
+
+    def _request_completion(self) -> None:
+        if not self._completion_enabled:
+            return
+        if self._completion_suppressed is not None and self._completion_suppressed():
+            return
+        if self.textCursor().hasSelection() or not self.document().isModified():
+            return
+        request = self._completion_controller.poll(time.monotonic())
+        if request is None:
+            return
+        self._completion_anchor = (request.request_id, self.textCursor().position())
+        worker = _CompletionWorker(self._completion_controller, request, self)
+        worker.finished_with_result.connect(self._on_completion_finished)
+        worker.finished.connect(worker.deleteLater)
+        self._completion_worker = worker
+        worker.start()
+
+    def _on_completion_finished(self, request_id: int, raw: str) -> None:
+        cleaned = self._completion_controller.accept_result(request_id, raw)
+        if not cleaned:
+            return
+        anchor = self._completion_anchor
+        if anchor is None or anchor[0] != request_id or anchor[1] != self.textCursor().position():
+            return
+        if self._completion_suppressed is not None and self._completion_suppressed():
+            return
+        self._ghost_text = cleaned
+        self.viewport().update()
+
     # -- editing helpers -----------------------------------------------
     def keyPressEvent(self, event):  # noqa: N802
         key = event.key()
         text = event.text()
+
+        # Ghost text: Tab accepts, Esc dismisses, anything else dismisses and
+        # falls through to normal editing (which reschedules completion).
+        if self._ghost_text:
+            if key == int(Qt.Key.Key_Tab) and not event.modifiers():
+                ghost = self._ghost_text
+                self._clear_ghost()
+                self.insertPlainText(ghost)
+                event.accept()
+                return
+            if key == int(Qt.Key.Key_Escape):
+                self._clear_ghost()
+                event.accept()
+                return
+            self._clear_ghost()
 
         # Auto-indent: keep the current indentation, add one level after a block opener
         if key in (int(Qt.Key.Key_Return), int(Qt.Key.Key_Enter)):
@@ -184,6 +355,21 @@ class CodeEditorWidget(QPlainTextEdit):
 
         super().keyPressEvent(event)
 
+    def mouseReleaseEvent(self, event):  # noqa: N802
+        # Ctrl+click: go to definition via LSP.
+        if event.button() == int(Qt.MouseButton.LeftButton) and \
+                event.modifiers() & int(Qt.KeyboardModifier.ControlModifier):
+            cursor = self.cursorForPosition(event.pos())
+            block = cursor.block()
+            line = block.blockNumber()  # 0-based
+            column = cursor.positionInBlock()  # 0-based
+            parent_editor = self.parent()
+            if isinstance(parent_editor, CodeEditor):
+                parent_editor.goto_definition(line, column)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
     def contextMenuEvent(self, event):  # noqa: N802
         menu = self.createStandardContextMenu()
         parent_editor = self.parent()
@@ -212,6 +398,7 @@ class CodeEditor(QWidget):
     cursor_position_changed = Signal(int, int)
     save_requested = Signal()
     ai_action_requested = Signal(str, str, str)  # action, file_path, code
+    definition_reached = Signal(str, int, int)  # file_path, line, column
 
     def __init__(
         self,
@@ -224,6 +411,11 @@ class CodeEditor(QWidget):
         self._dirty = False
         self._tokens = tokens or DEFAULT_TOKENS
         self._highlighter: PygmentsHighlighter | None = None
+        self._lsp_client: LSPClient | None = None
+        self._lsp_change_timer = QTimer(self)
+        self._lsp_change_timer.setSingleShot(True)
+        self._lsp_change_timer.setInterval(800)
+        self._lsp_change_timer.timeout.connect(self._send_lsp_change)
         self._build_ui()
         self.apply_theme(self._tokens)
         if path:
@@ -370,6 +562,82 @@ class CodeEditor(QWidget):
             self._highlighter.set_path(path if size <= MAX_HIGHLIGHT_BYTES else None)
         self._dirty = False
         self.editor.document().setModified(False)
+        self._start_lsp(path, text)
+
+    # -- LSP -------------------------------------------------------------
+
+    def _start_lsp(self, path: str, text: str) -> None:
+        """Start the language server for this file and sync the open document."""
+        lang = _language_id(path)
+        if lang is None:
+            return
+        command = language_server_command(lang)
+        if not command:
+            return
+        try:
+            client = LSPClient(command, cwd=str(Path(path).resolve().parent))
+            client.start(timeout=5.0)
+            client.open_document(path, lang, text)
+            self._lsp_client = client
+        except Exception:
+            # LSP is a best-effort enhancement; never block editing on it.
+            self._lsp_client = None
+
+    def _stop_lsp(self) -> None:
+        if self._lsp_client is not None:
+            try:
+                self._lsp_client.close_document(self.path or "")
+            except Exception:
+                pass
+            try:
+                self._lsp_client.shutdown(timeout=2.0)
+            except Exception:
+                pass
+            self._lsp_client = None
+
+    def _send_lsp_change(self) -> None:
+        if self._lsp_client is None or not self.path:
+            return
+        try:
+            self._lsp_client.change_document(self.path, self.editor.toPlainText())
+        except Exception:
+            pass
+
+    def goto_definition(self, line: int, column: int) -> None:
+        """Send textDocument/definition and emit definition_reached if found."""
+        if self._lsp_client is None or not self.path:
+            return
+        try:
+            result = self._lsp_client.definition(self.path, line, column, timeout=5.0)
+        except Exception:
+            return
+        if not result:
+            return
+        loc = result[0]
+        uri = loc.get("uri", "")
+        rng = loc.get("range", {})
+        start = rng.get("start", {})
+        target_path = _uri_to_path(uri) if uri else self.path
+        target_line = int(start.get("line", 0)) + 1  # LSP is 0-based
+        target_col = int(start.get("character", 0)) + 1
+        self.definition_reached.emit(target_path, target_line, target_col)
+
+    def show_hover(self, line: int, column: int) -> str | None:
+        """Send textDocument/hover and return the plain-text contents, or None."""
+        if self._lsp_client is None or not self.path:
+            return None
+        try:
+            result = self._lsp_client.hover(self.path, line, column, timeout=5.0)
+        except Exception:
+            return None
+        if not result:
+            return None
+        contents = result.get("contents")
+        if isinstance(contents, str):
+            return contents
+        if isinstance(contents, dict):
+            return contents.get("value")
+        return None
 
     def save(self, path: str | None = None) -> str:
         target = path or self.path
@@ -438,12 +706,16 @@ class CodeEditor(QWidget):
             QPlainTextEdit.LineWrapMode.WidgetWidth if enabled else QPlainTextEdit.LineWrapMode.NoWrap
         )
 
+    def configure_completion(self, enabled: bool, model: str, base_url: str, suppressed=None) -> None:
+        self.editor.configure_completion(enabled, model, base_url, suppressed)
+
     # -- signals -------------------------------------------------------
     def _on_changed(self) -> None:
         if not self.editor.document().isModified():
             return
         self._dirty = True
         self.text_changed.emit()
+        self._lsp_change_timer.start()
 
     def _emit_cursor(self) -> None:
         cursor = self.editor.textCursor()

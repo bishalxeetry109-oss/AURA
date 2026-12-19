@@ -44,6 +44,25 @@ class _TerminalSessionWidget(QWidget):
         self._session_id = ""
         self._commands: list[str] = []
         self._build_ui()
+        self.input.installEventFilter(self)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 (Qt API)
+        from aura.ui.qt import Qt
+
+        if obj is self.input and event.type() == event.Type.KeyPress:
+            if (
+                event.key() == Qt.Key.Key_C
+                and event.modifiers() & Qt.KeyboardModifier.ControlModifier
+            ):
+                session = self._supervisor.get(self._session_id)
+                if session is not None and session.finished_at is None:
+                    self._supervisor.stop(self._session_id)
+                    self._append(
+                        "\n[Ctrl+C sent to process]\n",
+                        self._token("warning", "#F4B544"),
+                    )
+                    return True
+        return super().eventFilter(obj, event)
 
     def _token(self, key: str, fallback: str) -> str:
         return str((self._tokens or DEFAULT_TOKENS).get(key, fallback))
@@ -125,17 +144,18 @@ class _TerminalSessionWidget(QWidget):
         cmd = self.input.text().strip()
         if not cmd:
             return
+        active = self._supervisor.get(self._session_id)
+        if active is not None and active.finished_at is None:
+            # A process is running: send the text to its stdin instead of
+            # starting a new command.
+            self._supervisor.write_input(self._session_id, cmd + "\n")
+            self.input.clear()
+            self._append(f"> {cmd}\n", self._token("accent_soft", "#5798FF"))
+            return
         self.input.clear()
         self._append(f"> {cmd}\n", self._token("accent_soft", "#5798FF"))
         if cmd.lower().startswith("cd "):
             self._handle_cd(cmd[3:].strip())
-            return
-        active = self._supervisor.get(self._session_id)
-        if active is not None and active.finished_at is None:
-            self._append(
-                "A process is already running. Stop it before running another.\n",
-                self._token("error", "#F06464"),
-            )
             return
         session = self._supervisor.start(
             cmd,

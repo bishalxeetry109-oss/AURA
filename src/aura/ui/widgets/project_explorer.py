@@ -1,8 +1,9 @@
-"""Project explorer: VS Code-style tree with inline editing and rich context menu.
+"""Project explorer: Kilo/VS Code-style tree with inline editing.
 
-Layout: header (EXPLORER caption + workspace row), action bar (new file/folder,
-expand/collapse, refresh, open project), filter bar, tree, and an empty state
-that invites opening or creating a project when no workspace is open.
+Layout: compact action bar (new file/folder, expand/collapse, refresh),
+filter bar, tree, and an empty state that invites opening or creating a
+project when no workspace is open. The workspace switcher itself lives in
+``ExplorerPanel`` (project selector card above this tree).
 """
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ from aura.ui.qt import (
     QColor,
     QDir,
     QFileSystemModel,
+    QFont,
     QFrame,
     QHBoxLayout,
     QKeySequence,
@@ -104,6 +106,10 @@ class _ExplorerProxyModel(QSortFilterProxyModel):
         file_path = self.sourceModel().filePath(self.mapToSource(index))
         entry = self._status_for(file_path)
         if entry is None:
+            if role == Qt.ItemDataRole.FontRole and Path(file_path).is_dir():
+                font = QFont()
+                font.setBold(True)
+                return font
             return super().data(index, role)
         letters = self._letters(entry)
         if role == Qt.ItemDataRole.DisplayRole and letters:
@@ -115,6 +121,10 @@ class _ExplorerProxyModel(QSortFilterProxyModel):
         if role == Qt.ItemDataRole.ToolTipRole and letters:
             base = super().data(index, role)
             return f"{base}\nGit: {letters}"
+        if role == Qt.ItemDataRole.FontRole and Path(file_path).is_dir():
+            font = QFont()
+            font.setBold(True)
+            return font
         return super().data(index, role)
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
@@ -154,40 +164,17 @@ class ProjectExplorer(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        # ── Header: section caption + workspace switcher ──────────────
-        header = QFrame()
-        header.setObjectName("explorerHeader")
-        head = QVBoxLayout(header)
-        head.setContentsMargins(10, 8, 10, 4)
-        head.setSpacing(2)
-        caption = QLabel("EXPLORER")
-        caption.setObjectName("explorerSectionLabel")
-        head.addWidget(caption)
-
-        workspace_row = QFrame()
-        workspace_row.setObjectName("explorerWorkspaceRow")
-        wr = QHBoxLayout(workspace_row)
-        wr.setContentsMargins(4, 2, 4, 2)
-        wr.setSpacing(4)
+        # Workspace name lives in the ExplorerPanel project selector; this
+        # label is kept (hidden) as the canonical name store for set_root.
         self.workspace_label = QLabel("No project open")
         self.workspace_label.setObjectName("explorerWorkspaceName")
-        self.workspace_label.setToolTip("Click to open a different project folder")
-        wr.addWidget(self.workspace_label, 1)
-        chevron = QToolButton(workspace_row)
-        chevron.setObjectName("explorerActionButton")
-        chevron.setText("⌄")
-        chevron.setToolTip("Change project folder…")
-        chevron.setAutoRaise(True)
-        chevron.clicked.connect(self.project_open_requested.emit)
-        wr.addWidget(chevron)
-        head.addWidget(workspace_row)
-        layout.addWidget(header)
+        self.workspace_label.setVisible(False)
 
-        # ── VS Code-style action bar ──────────────────────────────────
+        # ── Compact action bar (Kilo/VS Code tree actions) ────────────
         actions_row = QFrame()
         actions_row.setObjectName("explorerActionBar")
         actions = QHBoxLayout(actions_row)
-        actions.setContentsMargins(10, 4, 10, 4)
+        actions.setContentsMargins(10, 2, 10, 2)
         actions.setSpacing(2)
 
         def add_action(glyph: str, tip: str, handler) -> QToolButton:
@@ -202,10 +189,10 @@ class ProjectExplorer(QWidget):
             return btn
 
         add_action("＋", "New file", self._new_file_action)
-        add_action("＋⊞", "New folder", self._new_folder_action)
+        add_action("＋▣", "New folder", self._new_folder_action)
         actions.addStretch(1)
-        add_action("⊞", "Expand all folders", lambda: self.tree.expandAll())
-        add_action("⊟", "Collapse all folders", self._collapse_all)
+        add_action("⤢", "Expand all folders", lambda: self.tree.expandAll())
+        add_action("⤡", "Collapse all folders", self._collapse_all)
         add_action("⟳", "Refresh explorer", self.refresh)
         add_action("⌂", "Open project folder…", self.project_open_requested.emit)
         layout.addWidget(actions_row)
@@ -236,8 +223,10 @@ class ProjectExplorer(QWidget):
         self.tree.setObjectName("explorerTree")
         self.tree.setModel(self.proxy)
         self.tree.setHeaderHidden(True)
-        self.tree.setIndentation(14)
+        self.tree.setIndentation(16)
         self.tree.setAnimated(True)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setAllColumnsShowFocus(False)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._on_context_menu)
         for col in range(1, 4):
@@ -264,10 +253,12 @@ class ProjectExplorer(QWidget):
         empty_layout.addWidget(empty_hint)
         open_btn = QPushButton("Open Project…")
         open_btn.setObjectName("explorerEmptyButton")
+        open_btn.setProperty("primary", True)
         open_btn.clicked.connect(self.project_open_requested.emit)
         empty_layout.addWidget(open_btn)
         create_btn = QPushButton("New Project…")
         create_btn.setObjectName("explorerEmptyButton")
+        create_btn.setProperty("secondary", True)
         create_btn.clicked.connect(self.project_create_requested.emit)
         empty_layout.addWidget(create_btn)
         empty_layout.addStretch(2)

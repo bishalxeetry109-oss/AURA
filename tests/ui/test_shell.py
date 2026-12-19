@@ -1,3 +1,4 @@
+import time
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,15 @@ def _window(tmp_path: Path) -> MainWindow:
     return MainWindow(state)
 
 
+def _wait_workspace_index(qapp, win: MainWindow, timeout: float = 5.0) -> None:
+    """Spin the event loop until the background workspace-index scan lands."""
+    deadline = time.monotonic() + timeout
+    while win._workspace_index_pending and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.01)
+    qapp.processEvents()
+
+
 def test_shell_dimensions_come_from_tokens(qapp, tmp_path: Path) -> None:
     win = _window(tmp_path)
     # A wide window keeps the window minimums from the token layout.
@@ -31,18 +41,17 @@ def test_shell_dimensions_come_from_tokens(qapp, tmp_path: Path) -> None:
     assert win.minimumWidth() == LAYOUT["min_window_width"]
     assert win.minimumHeight() == LAYOUT["min_window_height"]
     assert win.nav_rail.width() == PANEL["rail"]
-    # Qoder-style shell: no header bar; the explorer is the left sidebar.
+    # Qoder-style shell: no header bar; the explorer is embedded in the agent page.
     assert not hasattr(win, "header")
-    assert win.explorer_dock.isVisible()
+    assert win.explorer_panel is not None
     # The agent chat is a full-screen central page.
     win._select_workspace("agent")
     qapp.processEvents()
     assert win.workspace_stack.currentWidget() is win.agent_page
-    assert not win.explorer_dock.isVisible()
+    # In agent workspace, the explorer panel is hidden (Devin-style)
     win._select_workspace("editor")
     qapp.processEvents()
     assert win.workspace_stack.currentWidget() is win.editor_tabs
-    assert win.explorer_dock.isVisible()
     win.close()
 
 
@@ -102,12 +111,15 @@ def test_context_toggle_and_actions(qapp, tmp_path: Path) -> None:
     win = _window(tmp_path)
     win.show()
     qapp.processEvents()
+    # Context toggle now toggles the sidebar in the agent page
+    sidebar = win.chat_panel.sessions_sidebar
+    assert sidebar.isVisible()
     win._toggle_context()
     qapp.processEvents()
-    assert not win.explorer_dock.isVisible()
+    assert not sidebar.isVisible()
     win._toggle_context()
     qapp.processEvents()
-    assert win.explorer_dock.isVisible()
+    assert sidebar.isVisible()
 
     calls: list[str] = []
     win.editor_tabs.open_file = lambda path: calls.append(path)  # type: ignore[method-assign]
@@ -130,7 +142,7 @@ def test_agent_sidebar_shows_workspace_index_and_entrypoints(qapp, tmp_path: Pat
     win = _window(tmp_path)
     win.open_workspace(str(ws))
     win._select_workspace("agent")
-    qapp.processEvents()
+    _wait_workspace_index(qapp, win)
 
     texts = win.context_sidebar.label_texts()
     assert "WORKSPACE INDEX" in texts
@@ -162,12 +174,13 @@ def test_workspace_index_cache_invalidates_on_reindex(qapp, tmp_path: Path) -> N
     win = _window(tmp_path)
     win.open_workspace(str(ws))
     win._select_workspace("agent")
-    qapp.processEvents()
+    _wait_workspace_index(qapp, win)
     assert win._workspace_index(ws).file_count == 1
     (ws / "b.py").write_text("y = 2\n", encoding="utf-8")
     # Cached value is stale until the reindex action clears it.
     assert win._workspace_index(ws).file_count == 1
     win._on_context_action("memory.refresh")
+    _wait_workspace_index(qapp, win)
     assert win._workspace_index(ws).file_count == 2
     win.close()
 
@@ -207,10 +220,9 @@ def test_chrome_visible_and_sidebar_explorer_git(qapp, tmp_path: Path) -> None:
     assert win.statusBar().isVisible()
     # The chat page (agent_page wrapper) is the default workspace.
     assert win.workspace_stack.currentWidget() is win.agent_page
-    # The sidebar dock holds Explorer; Git and Search live as tabs inside it.
-    assert win.explorer_dock.isVisible()
+    # The explorer panel is embedded in the agent page (Devin-style).
+    assert win.explorer_panel is not None
     win._select_workspace("git")
     qapp.processEvents()
-    assert win.explorer_dock.isVisible()
     assert win.explorer_panel.current_tab() == TAB_GIT
     win.close()

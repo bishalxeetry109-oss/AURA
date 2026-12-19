@@ -41,6 +41,11 @@ class EditorSettings(BaseModel):
     font_size: int = 11
     tab_width: int = 4
     word_wrap: bool = False
+    # Inline ghost-text completion (Ollama FIM). Disabled automatically while
+    # an agent task runs so completion never competes with the coding model.
+    completion_enabled: bool = True
+    completion_model: str = "qwen2.5-coder:1.5b"
+    completion_base_url: str = ""  # empty -> ai.base_url / loopback default
 
 
 class TerminalSettings(BaseModel):
@@ -62,12 +67,23 @@ class AISettings(BaseModel):
     # When true, block non-local model endpoints (best-effort).
     local_only: bool = False
     # Local Ollama/Kilo model limits (used when writing Kilo config).
-    ollama_context_tokens: int = 32768
+    # 16384 default: CPU-first sizing (see model_catalog.default_context_for);
+    # raise to 32768 on discrete-GPU machines with >16 GB VRAM.
+    ollama_context_tokens: int = 16384
     ollama_output_tokens: int = 8192
     # How long Ollama keeps the model in VRAM/RAM after the last request.
-    # Reloading a model costs tens of seconds; "30m" keeps it warm across
+    # Reloading a model costs tens of seconds; "1h" keeps it warm across
     # agent steps, verification gates and subagent bursts. "0" unloads fast.
-    ollama_keep_alive: str = "30m"
+    ollama_keep_alive: str = "1h"
+    chat_think: bool = False
+    prewarm_on_startup: bool = True
+    test_daemon: bool = True
+    # Semantic embedding cache: local SQLite vector store for code chunks.
+    # embed_model empty => deterministic local embedder (no model download);
+    # set e.g. "nomic-embed-text" to use Ollama /api/embed for real semantics.
+    embed_model: str = ""
+    embed_enabled: bool = True
+    embed_chunk_lines: int = 40
     # Optional role assignments (model IDs/names). Empty means use active model.
     role_coding_agent: str = ""
     role_fast_assistant: str = ""
@@ -77,6 +93,13 @@ class AISettings(BaseModel):
     # Verification gate: after the agent edits files, automatically run lint
     # and tests and feed failures back to the model so it fixes them.
     auto_verify: bool = True
+    auto_verify_max_retries: int = 3
+    # Model resilience: retry transient failures before falling back to a
+    # cheaper resident model (e.g. qwen2.5-coder:1.5b) so a long agent turn
+    # never dies on a single Ollama hiccup.
+    retry_max_attempts: int = 3
+    retry_base_delay: float = 1.0
+    fallback_model: str = "ollama/qwen2.5-coder:1.5b"
 
 
 class ApprovalSettings(BaseModel):
@@ -126,7 +149,7 @@ class AppConfig(BaseModel):
     ai: AISettings = Field(default_factory=AISettings)
     kilo: KiloSettings = Field(default_factory=KiloSettings)
     approval: ApprovalSettings = Field(default_factory=ApprovalSettings)
-    theme: str = "dark"
+    theme: str = "cursor"
 
 
 def apply_env_overrides(config: AppConfig) -> AppConfig:

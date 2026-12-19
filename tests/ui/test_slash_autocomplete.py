@@ -1,6 +1,7 @@
 """UI tests for the slash-command autocomplete popup in the chat composer."""
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,16 @@ from aura.ui.widgets.chat_panel import SLASH_COMMANDS, ChatPanel
 
 def _mode_of(panel: ChatPanel) -> str:
     return str(panel._mode_label or "")
+
+
+def _await_mention_files(panel: ChatPanel, timeout: float = 5.0) -> list[str]:
+    """Mention candidates come from a background scan; poll until it lands."""
+    deadline = time.monotonic() + timeout
+    files = panel._mention_file_candidates()
+    while not files and time.monotonic() < deadline:
+        time.sleep(0.02)
+        files = panel._mention_file_candidates()
+    return files
 
 
 def test_popup_filters_and_executes_command(qapp, app_state, tmp_path: Path) -> None:
@@ -47,6 +58,9 @@ def test_mention_popup_lists_quick_contexts_and_files(qapp, app_state, tmp_path:
     (tmp_path / "app").mkdir()
     (tmp_path / "app" / "main.py").write_text("print('hi')\n", encoding="utf-8")
 
+    panel.input.setPlainText("explain @")
+    _await_mention_files(panel)
+    # Re-typing the token refreshes the popup from the completed scan.
     panel.input.setPlainText("explain @")
     popup = panel.input._mention_popup
     assert popup.isVisible()
@@ -82,7 +96,7 @@ def test_mention_files_scan_skips_ignored_dirs(qapp, app_state, tmp_path: Path) 
     (tmp_path / "__pycache__").mkdir()
     (tmp_path / "__pycache__" / "a.cpython.pyc").write_bytes(b"\x00\x01")
 
-    files = panel._mention_file_candidates()
+    files = _await_mention_files(panel)
     assert "src/a.py" in files
     assert not any("__pycache__" in f for f in files)
 

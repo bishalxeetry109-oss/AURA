@@ -36,6 +36,7 @@ def test_kilo_acp_ollama_smoke_prompt() -> None:
     if not _ollama_ready(model):
         pytest.skip(f"Ollama not reachable or model missing: {model}")
 
+    from aura.ai.model_catalog import default_context_for
     from aura.integrations.kilo_acp import KiloACPClient
     from aura.integrations.kilo_config import KiloConfigManager, default_project_config_path
 
@@ -44,9 +45,10 @@ def test_kilo_acp_ollama_smoke_prompt() -> None:
     mgr.ensure_local_ollama(
         model=model,
         base_url="http://127.0.0.1:11434/v1",
-        context=32768,
+        context=default_context_for(model),
         output=8192,
         tool_call=True,
+        small_model=model,
         allow_sidecar_for_jsonc=True,
     )
 

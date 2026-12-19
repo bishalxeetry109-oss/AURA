@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import difflib
+import re
+from dataclasses import dataclass
 
 from aura.ui.qt import QColor, QFont, QTextCharFormat, QTextEdit, QWidget
 
@@ -32,6 +34,102 @@ def diff_lines(old: str, new: str, context: int = 3, max_lines: int = 200) -> li
     if not out:
         out = [("note", "This change leaves the text the same.")]
     return out
+
+
+@dataclass(frozen=True)
+class Hunk:
+    """One diff hunk with its header and (kind, text) lines."""
+
+    header: str
+    lines: list[tuple[str, str]]
+    start_old: int
+    start_new: int
+    count_old: int
+    count_new: int
+
+
+_HUNK_HEADER_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@")
+
+
+def diff_hunks(old: str, new: str, context: int = 3, max_lines: int = 200) -> list[Hunk]:
+    """Parse a unified diff into a list of :class:`Hunk` objects.
+
+    Returns an empty list when there are no changes.
+    """
+    pairs = diff_lines(old, new, context=context, max_lines=max_lines)
+    hunks: list[Hunk] = []
+    current: list[tuple[str, str]] | None = None
+    header = ""
+    start_old = start_new = count_old = count_new = 0
+    for kind, text in pairs:
+        if kind == "hunk":
+            if current is not None:
+                hunks.append(Hunk(header, current, start_old, start_new, count_old, count_new))
+            m = _HUNK_HEADER_RE.match(text)
+            if m:
+                start_old = int(m.group(1))
+                count_old = int(m.group(2) or 1)
+                start_new = int(m.group(3))
+                count_new = int(m.group(4) or 1)
+            else:
+                start_old = start_new = count_old = count_new = 0
+            header = text
+            current = []
+        elif kind == "note":
+            if current is not None:
+                hunks.append(Hunk(header, current, start_old, start_new, count_old, count_new))
+                current = None
+            hunks.append(Hunk(text, [], 0, 0, 0, 0))
+        else:
+            if current is None:
+                current = []
+            current.append((kind, text))
+    if current is not None:
+        hunks.append(Hunk(header, current, start_old, start_new, count_old, count_new))
+    return hunks
+
+
+def apply_hunks(old: str, hunks: list[Hunk], accept: set[int]) -> str:
+    """Reconstruct ``old`` applying only the hunks whose index is in ``accept``.
+
+    Added lines from accepted hunks are inserted; deleted lines from accepted
+    hunks are removed. Context lines are always preserved. Hunks not in
+    ``accept`` are left as in ``old``.
+    """
+    had_trailing_newline = old.endswith("\n")
+    old_lines = old.splitlines()
+    accepted = sorted(
+        ((i, h) for i, h in enumerate(hunks) if i in accept and h.lines),
+        key=lambda t: t[1].start_old,
+    )
+    result: list[str] = []
+    old_idx = 0
+    for _idx, hunk in accepted:
+        start = max(0, hunk.start_old - 1)
+        while old_idx < start and old_idx < len(old_lines):
+            result.append(old_lines[old_idx])
+            old_idx += 1
+        old_idx = start
+        old_ptr = start
+        new_lines: list[str] = []
+        for kind, text in hunk.lines:
+            if kind == "same":
+                if old_ptr < len(old_lines):
+                    new_lines.append(old_lines[old_ptr])
+                old_ptr += 1
+            elif kind == "del":
+                old_ptr += 1
+            elif kind == "add":
+                new_lines.append(text)
+        old_idx = old_ptr
+        result.extend(new_lines)
+    while old_idx < len(old_lines):
+        result.append(old_lines[old_idx])
+        old_idx += 1
+    text = "\n".join(result)
+    if had_trailing_newline and text and not text.endswith("\n"):
+        text += "\n"
+    return text
 
 
 class DiffView(QTextEdit):

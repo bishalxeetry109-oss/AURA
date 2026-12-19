@@ -62,14 +62,32 @@ class UsageTracker:
         tools: list[dict[str, Any]] | None = None,
         stream: bool = True,
         role: str = "",
+        think: bool | None = None,
+        keep_alive: str | int | None = None,
+        format: str | dict[str, Any] | None = None,
+        cancel=None,
     ) -> AsyncIterator[StreamChunk]:
         resolved_model = model or self.get_model(role)
         provider_name = self._provider_name()
         collected_text: list[str] = []
         last_raw: dict[str, Any] | None = None
 
+        forward: dict[str, Any] = {}
+        if think is not None:
+            forward["think"] = think
+        if keep_alive is not None:
+            forward["keep_alive"] = keep_alive
+        if format is not None:
+            forward["format"] = format
+        if cancel is not None:
+            forward["cancel"] = cancel
         async for chunk in self._mm.chat(
-            messages, model=resolved_model, temperature=temperature, tools=tools, stream=stream
+            messages,
+            model=resolved_model,
+            temperature=temperature,
+            tools=tools,
+            stream=stream,
+            **forward,
         ):
             if chunk.delta:
                 collected_text.append(chunk.delta)

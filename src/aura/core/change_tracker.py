@@ -189,6 +189,36 @@ class AgentChangeTracker:
             self.storage.save_agent_change(record)
         return True, ""
 
+    def apply_hunks(
+        self,
+        record: AgentChangeRecord,
+        new_content: str,
+        project_root: Path,
+    ) -> tuple[bool, str]:
+        """Persist a reconstructed file content as an accepted change.
+
+        ``new_content`` is the file text after applying the user's accepted
+        hunks. Writes it to disk and marks the record accepted.
+        """
+        root = project_root.resolve()
+        target = (root / record.file_path).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError:
+            return False, "The change is outside the project root."
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(new_content, encoding="utf-8")
+        except OSError as exc:
+            return False, str(exc)
+        record.new_content = new_content
+        record.new_hash = self._hash_file(target)
+        record.status = "accepted"
+        record.conflict = False
+        if self.storage is not None:
+            self.storage.save_agent_change(record)
+        return True, ""
+
     def accept_task(self, task_id: str) -> int:
         count = 0
         for record in self.list_changes(task_id=task_id):

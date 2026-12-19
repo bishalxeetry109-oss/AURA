@@ -1,13 +1,16 @@
-"""Unified Explorer panel: Files / Search / Git segmented tabs.
+"""Unified Explorer panel: Kilo-style project sidebar stack.
 
-Kilo-style single right panel that hosts the existing ProjectExplorer,
-SearchPanel and GitPanel instances behind a segmented tab strip, with a
-live git change count on the Git tab and an async git-status provider
-shared with the file tree for status decorations.
+Kilo layout (top to bottom): a project selector card (folder tile,
+workspace name, parent path, change-project chevron), then collapsible
+sections — Explorer (file tree), Source Control (git, with a live
+change-count badge) and Search. The sections stack instead of hiding
+behind tabs, so the git changes sit directly below the file tree, and an
+async git-status provider is shared with the file tree for decorations.
 """
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 from aura.ui.qt import (
     QFrame,
@@ -15,7 +18,6 @@ from aura.ui.qt import (
     QLabel,
     QObject,
     QRunnable,
-    QStackedWidget,
     Qt,
     QThreadPool,
     QToolButton,
@@ -74,6 +76,7 @@ class GitStatusProvider(QObject):
     def __init__(self, ttl_seconds: float = 5.0, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._root = ""
+        self._roots: list[str] = []
         self._ttl = ttl_seconds
         self._last_fetch = 0.0
         self._status: dict[str, tuple[str, str]] = {}
@@ -89,8 +92,13 @@ class GitStatusProvider(QObject):
     def entry_count(self) -> int:
         return len(self._status)
 
-    def set_root(self, root: str, force: bool = False) -> None:
-        self._root = root or ""
+    def set_root(self, root: str | list[str], force: bool = False) -> None:
+        if isinstance(root, list):
+            self._roots = [r or "" for r in root if r]
+            self._root = self._roots[0] if self._roots else ""
+        else:
+            self._root = root or ""
+            self._roots = [self._root] if self._root else []
         self.refresh(force=True) if force else self.refresh()
 
     def refresh(self, force: bool = False) -> None:
@@ -132,12 +140,13 @@ class GitStatusProvider(QObject):
 
 
 class ExplorerPanel(QWidget):
-    """Files / Search / Git panel with a segmented tab strip."""
+    """Project selector + Explorer / Source Control / Search sections."""
 
     tab_changed = Signal(str)
     collapse_requested = Signal()
+    project_open_requested = Signal()
 
-    _TABS = ((TAB_FILES, "Files"), (TAB_SEARCH, "Search"), (TAB_GIT, "Git"))
+    _TABS = ((TAB_FILES, "EXPLORER"), (TAB_SEARCH, "SEARCH"), (TAB_GIT, "SOURCE CONTROL"))
 
     def __init__(
         self,
@@ -152,6 +161,8 @@ class ExplorerPanel(QWidget):
         self._search = search
         self._git = git
         self.git_provider = GitStatusProvider(self)
+        self._current_tab = TAB_FILES
+        self._sections: dict[str, tuple[QToolButton, QWidget, QLabel | None, str]] = {}
         self._build_ui()
         self.git_provider.updated.connect(self._on_git_status)
         if hasattr(files, "set_git_provider"):
@@ -163,64 +174,176 @@ class ExplorerPanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        header = QFrame()
-        header.setObjectName("explorerPanelHeader")
-        h = QHBoxLayout(header)
-        h.setContentsMargins(12, 8, 8, 8)
-        title = QLabel("Explorer")
-        title.setObjectName("panelTitle")
-        h.addWidget(title)
+        layout.addWidget(self._build_project_selector())
+
+        self._files.setMinimumHeight(150)
+        self._git.setMinimumHeight(180)
+        self._search.setMinimumHeight(130)
+        layout.addWidget(self._section(TAB_FILES, "EXPLORER", self._files), 3)
+        layout.addWidget(self._section(TAB_GIT, "SOURCE CONTROL", self._git, badge=True), 2)
+        layout.addWidget(
+            self._section(TAB_SEARCH, "SEARCH", self._search, expanded=False), 1
+        )
+
+        # Legacy handle: callers/tests that reached for the old tab strip
+        # buttons now find the section headers keyed by tab.
+        self._tab_buttons = {k: v[0] for k, v in self._sections.items()}
+
+    def _build_project_selector(self) -> QWidget:
+        """Kilo workspace switcher card: tile + name/path + chevron."""
+        selector = QFrame()
+        selector.setObjectName("projectSelector")
+        selector.setCursor(Qt.CursorShape.PointingHandCursor)
+        row = QHBoxLayout(selector)
+        row.setContentsMargins(10, 8, 8, 8)
+        row.setSpacing(10)
+
+        icon = QLabel("▣")
+        icon.setObjectName("projectSelectorIcon")
+        icon.setFixedSize(32, 32)
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon.setToolTip("Current project folder — click to change")
+        icon.mousePressEvent = lambda _e: self.project_open_requested.emit()  # type: ignore[method-assign]
+        row.addWidget(icon)
+
+        texts = QVBoxLayout()
+        texts.setContentsMargins(0, 0, 0, 0)
+        texts.setSpacing(1)
+        self.project_name_label = QLabel("No project open")
+        self.project_name_label.setObjectName("projectSelectorName")
+        self.project_name_label.setToolTip("Current project — click to change folder")
+        self.project_name_label.mousePressEvent = (  # type: ignore[method-assign]
+            lambda _e: self.project_open_requested.emit()
+        )
+        texts.addWidget(self.project_name_label)
+        self.project_path_label = QLabel("Open a folder to get started")
+        self.project_path_label.setObjectName("projectSelectorPath")
+        self.project_path_label.mousePressEvent = (  # type: ignore[method-assign]
+            lambda _e: self.project_open_requested.emit()
+        )
+        texts.addWidget(self.project_path_label)
+        row.addLayout(texts, 1)
+
+        chevron = QToolButton(selector)
+        chevron.setObjectName("explorerActionButton")
+        chevron.setText("⌄")
+        chevron.setToolTip("Change project folder…")
+        chevron.setAutoRaise(True)
+        chevron.setCursor(Qt.CursorShape.PointingHandCursor)
+        chevron.clicked.connect(self.project_open_requested.emit)
+        row.addWidget(chevron)
+        self._selector = selector
+        return selector
+
+    def _section(
+        self,
+        key: str,
+        title: str,
+        body: QWidget,
+        *,
+        expanded: bool = True,
+        badge: bool = False,
+    ) -> QWidget:
+        wrap = QWidget()
+        wrap.setObjectName(f"explorerSection_{key}")
+        lay = QVBoxLayout(wrap)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        head_row = QWidget()
+        head_row.setObjectName("explorerSectionHeaderRow")
+        h = QHBoxLayout(head_row)
+        h.setContentsMargins(8, 3, 8, 3)
+        h.setSpacing(6)
+
+        btn = QToolButton(head_row)
+        btn.setObjectName("explorerSectionHeader")
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setToolTip(f"Toggle {title.title()} section")
+        btn.clicked.connect(lambda _checked=False, k=key: self._toggle_section(k))
+        h.addWidget(btn)
+
+        badge_label: QLabel | None = None
+        if badge:
+            badge_label = QLabel("")
+            badge_label.setObjectName("explorerBadge")
+            badge_label.setToolTip("Changed files in the working tree")
+            badge_label.setVisible(False)
+            h.addWidget(badge_label)
+
         h.addStretch(1)
-        collapse_btn = QToolButton()
-        collapse_btn.setObjectName("explorerActionButton")
-        collapse_btn.setText("⏵")
-        collapse_btn.setAutoRaise(True)
-        collapse_btn.setToolTip("Hide the Explorer panel")
-        collapse_btn.clicked.connect(self.collapse_requested.emit)
-        h.addWidget(collapse_btn)
-        layout.addWidget(header)
+        lay.addWidget(head_row)
+        body.setVisible(expanded)
+        lay.addWidget(body, 1)
+        self._sections[key] = (btn, body, badge_label, title)
+        self._refresh_section_header(key)
+        return wrap
 
-        self._tab_buttons: dict[str, QToolButton] = {}
-        tab_row = QFrame()
-        tab_row.setObjectName("explorerTabRow")
-        t = QHBoxLayout(tab_row)
-        t.setContentsMargins(8, 0, 8, 0)
-        t.setSpacing(4)
-        for key, label in self._TABS:
-            btn = QToolButton()
-            btn.setObjectName("explorerTabButton")
-            btn.setText(label)
-            btn.setCheckable(True)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(lambda _checked=False, k=key: self.switch_tab(k))
-            t.addWidget(btn)
-            self._tab_buttons[key] = btn
-        t.addStretch(1)
-        layout.addWidget(tab_row)
+    def _refresh_section_header(self, key: str) -> None:
+        btn, body, _badge, title = self._sections[key]
+        chevron = "▾" if body.isVisible() else "▸"
+        btn.setText(f"{chevron}  {title}")
 
-        self.stack = QStackedWidget()
-        self.stack.addWidget(self._files)
-        self.stack.addWidget(self._search)
-        self.stack.addWidget(self._git)
-        layout.addWidget(self.stack, 1)
+    def _expand_section(self, key: str) -> None:
+        _btn, body, _badge, _title = self._sections[key]
+        body.setVisible(True)
+        self._refresh_section_header(key)
+
+    def _toggle_section(self, key: str) -> None:
+        _btn, body, _badge, _title = self._sections[key]
+        body.setVisible(not body.isVisible())
+        self._refresh_section_header(key)
+        if body.isVisible():
+            self._current_tab = key
+            if key == TAB_GIT:
+                self.git_provider.refresh(force=True)
+            self.tab_changed.emit(key)
+
+    def section_body(self, key: str) -> QWidget | None:
+        entry = self._sections.get(key)
+        return entry[1] if entry is not None else None
+
+    def section_header(self, key: str) -> QToolButton | None:
+        entry = self._sections.get(key)
+        return entry[0] if entry is not None else None
 
     # ------------------------------------------------------------- public
     def switch_tab(self, key: str) -> None:
-        index = {TAB_FILES: 0, TAB_SEARCH: 1, TAB_GIT: 2}.get(key, 0)
-        self.stack.setCurrentIndex(index)
-        for k, btn in self._tab_buttons.items():
-            btn.setChecked(k == key)
+        """Focus a section: expand it (others stay stacked below/above)."""
+        if key not in self._sections:
+            key = TAB_FILES
+        self._current_tab = key
+        self._expand_section(key)
         if key == TAB_GIT:
             self.git_provider.refresh(force=True)
         self.tab_changed.emit(key)
 
     def current_tab(self) -> str:
-        return {0: TAB_FILES, 1: TAB_SEARCH, 2: TAB_GIT}.get(self.stack.currentIndex(), TAB_FILES)
+        return self._current_tab
 
-    def set_root(self, root: str) -> None:
+    def set_root(self, root: str | list[str]) -> None:
+        if isinstance(root, list):
+            self._roots = [r or "" for r in root if r]
+            primary = self._roots[0] if self._roots else ""
+        else:
+            primary = root or ""
+            self._roots = [primary] if primary else []
         if hasattr(self._search, "set_root"):
             self._search.set_root(root)
         self.git_provider.set_root(root, force=True)
+        self._update_project_selector(primary)
+
+    def _update_project_selector(self, root: str) -> None:
+        if root:
+            path = Path(root)
+            self.project_name_label.setText(path.name or str(path))
+            parent = str(path.parent) if str(path.parent) not in ("", ".") else root
+            self.project_path_label.setText(parent)
+        else:
+            self.project_name_label.setText("No project open")
+            self.project_path_label.setText("Open a folder to get started")
+        self.project_name_label.setToolTip(root or "No project open — click to open a folder")
+        self._selector.setToolTip(root or "No project open")
 
     def refresh_git(self) -> None:
         self.git_provider.refresh(force=True)
@@ -229,5 +352,7 @@ class ExplorerPanel(QWidget):
     @Slot(dict)
     def _on_git_status(self, entries: dict) -> None:
         count = len(entries)
-        btn = self._tab_buttons[TAB_GIT]
-        btn.setText(f"Git ({count})" if count else "Git")
+        entry = self._sections.get(TAB_GIT)
+        if entry is not None and entry[2] is not None:
+            entry[2].setText(str(count))
+            entry[2].setVisible(count > 0)

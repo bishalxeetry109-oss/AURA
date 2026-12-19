@@ -13,6 +13,7 @@ import subprocess
 import time
 
 from aura.core.diagnostics import Diagnostic, format_diagnostics, parse_diagnostics
+from aura.core.targeted_tests import targeted_pytest_command
 from aura.ui.qt import (
     QFont,
     QHBoxLayout,
@@ -139,6 +140,12 @@ class ChecksPanel(QWidget):
             btn.setToolTip(command)
             btn.clicked.connect(lambda _=False, c=command: self.run_command(c))
             preset_layout.addWidget(btn)
+        changed_btn = QPushButton("Tests (changed)")
+        changed_btn.setObjectName("compactButton")
+        changed_btn.setProperty("secondary", True)
+        changed_btn.setToolTip("pytest on tests derived from git-changed files (full suite if none match)")
+        changed_btn.clicked.connect(self._run_changed_tests)
+        preset_layout.addWidget(changed_btn)
         preset_layout.addStretch()
         layout.addWidget(preset_row)
 
@@ -180,6 +187,36 @@ class ChecksPanel(QWidget):
 
     def _run_from_input(self) -> None:
         self.run_command(self.command_input.text().strip())
+
+    def run_targeted_tests(self, changed_paths: list[str]) -> bool:
+        """Run pytest only on tests derived from ``changed_paths`` (Phase 1)."""
+        root = self._cwd or None
+        return self.run_command(targeted_pytest_command(changed_paths, root))
+
+    def _run_changed_tests(self) -> bool:
+        return self.run_targeted_tests(self._changed_paths_git())
+
+    def _changed_paths_git(self) -> list[str]:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", self._cwd or ".", "status", "--porcelain"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        paths: list[str] = []
+        for line in (proc.stdout or "").splitlines():
+            entry = line[3:].strip() if len(line) > 3 else ""
+            if " -> " in entry:  # rename: keep the new path
+                entry = entry.rsplit(" -> ", 1)[-1].strip()
+            if entry:
+                paths.append(entry.strip('"'))
+        return paths
 
     def run_command(self, command: str) -> bool:
         """Run an allowlisted command; returns False if it was refused."""

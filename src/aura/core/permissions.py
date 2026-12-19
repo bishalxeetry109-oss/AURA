@@ -324,6 +324,76 @@ def decide(mode: str, tool: str, args: dict, deny_patterns: list[str] | None = N
     return "allow"
 
 
+def kilo_command_text(tool_call: dict) -> str:
+    """Best-effort shell command text from an ACP toolCall payload."""
+    raw = tool_call.get("rawInput") or tool_call.get("raw_input") or tool_call.get("input") or {}
+    if isinstance(raw, dict):
+        command = command_text(raw)
+        if command:
+            return command
+        nested = raw.get("args")
+        if isinstance(nested, dict):
+            command = command_text(nested)
+            if command:
+                return command
+    return ""
+
+
+def decide_kilo_permission(
+    mode: str,
+    tool_call: dict,
+    *,
+    auto_approve_tools=(),
+    deny_patterns: list[str] | None = None,
+) -> str:
+    """Return ``allow``/``ask``/``deny`` for a Kilo ACP permission request.
+
+    ``tool_call`` is the ACP payload (``name``/``kind``/``title``/``rawInput``).
+    ACP kinds (read/edit/delete/execute/search/...) and tool names are mapped
+    onto the canonical tool sets used by :func:`decide`; shell executions are
+    classified by :func:`check_command_policy` so pytest/git-status run
+    automatically in trusted mode while installs and destructive commands ask
+    (or are denied when blocked). Unknown actions ask.
+    """
+    mode = normalize_mode(mode)
+    name = str(tool_call.get("name") or "")
+    kind = str(tool_call.get("kind") or "")
+    title = str(tool_call.get("title") or "")
+    command = kilo_command_text(tool_call)
+
+    if is_blocked(command or title, deny_patterns):
+        return "deny"
+
+    auto = {str(t).strip().lower() for t in auto_approve_tools or ()}
+    if name.lower() in auto or kind.lower() in auto:
+        return "allow"
+
+    hay = f"{name} {kind} {title}".lower()
+    kind_low = kind.lower()
+    if kind_low == "delete" or "delete" in hay or "remove_file" in hay:
+        canonical = "delete_file"
+    elif kind_low == "execute" or any(tok in hay for tok in ("bash", "shell", "terminal", "run_command", "execute")):
+        canonical = "run_command"
+    elif kind_low == "edit" or any(tok in hay for tok in ("edit_file", "write_file", "patch", "apply_patch")):
+        canonical = "edit_file"
+    elif kind_low in ("read", "search") or any(
+        tok in hay for tok in ("read_file", "search", "list_files", "get_file", "grep", "glob")
+    ):
+        canonical = "read_file"
+    elif kind_low == "move":
+        canonical = "move_file"
+    else:
+        canonical = name or "kilo_tool"
+
+    if canonical == "run_command":
+        decision, _reason = check_command_policy(mode, command or title, deny_patterns)
+        return decision
+
+    raw = tool_call.get("rawInput") or tool_call.get("raw_input") or tool_call.get("input") or {}
+    args = raw if isinstance(raw, dict) else {}
+    return decide(mode, canonical, args, deny_patterns)
+
+
 def describe(mode: str) -> str:
     return {
         "supervised": "Read tools run. Edits, deletes and commands ask first.",

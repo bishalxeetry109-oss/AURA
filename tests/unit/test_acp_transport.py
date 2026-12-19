@@ -173,7 +173,9 @@ def test_server_request_is_delivered_and_can_be_answered() -> None:
             )
             + "\n"
         )
-        _wait_for(lambda: len(received) == 1)
+        # The handler appends to `received` before writing the response to
+        # stdin, so wait for the actual side effect the assertion checks.
+        _wait_for(lambda: len(process.stdin.messages) == 1)
         assert process.stdin.messages == [
             {
                 "jsonrpc": "2.0",

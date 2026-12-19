@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from aura.integrations.git import GitAdapter
+from aura.integrations.git import GitAdapter, GitError
 
 
 def _git_available() -> bool:
@@ -99,3 +99,49 @@ def test_status_degrades_gracefully_outside_repo(tmp_path: Path) -> None:
     status = adapter.status()
     assert status.entries == []
     assert "not a git repository" in status.branch
+
+
+def _repo_with_commit(path: Path) -> Path:
+    repo = _init_repo(path)
+    (repo / "tracked.txt").write_text("hello\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, capture_output=True, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, capture_output=True, check=True)
+    return repo
+
+
+def test_worktree_add_list_remove(tmp_path: Path) -> None:
+    repo = _repo_with_commit(tmp_path / "repo")
+    adapter = GitAdapter(repo)
+    target = tmp_path / "wt-task1"
+
+    created = adapter.add_worktree(target, branch="task/one")
+    assert Path(created) == target
+    assert (target / "tracked.txt").read_text(encoding="utf-8") == "hello\n"
+    assert "task/one" in adapter.branches()
+
+    worktrees = adapter.worktrees()
+    assert len(worktrees) == 2
+    linked = [w for w in worktrees if w.branch == "task/one"]
+    assert len(linked) == 1
+    assert Path(linked[0].path) == target
+    assert linked[0].head
+
+    adapter.remove_worktree(target, delete_branch=True)
+    assert not target.exists()
+    assert "task/one" not in adapter.branches()
+    assert len(adapter.worktrees()) == 1
+
+
+def test_worktree_dirty_remove_requires_force(tmp_path: Path) -> None:
+    repo = _repo_with_commit(tmp_path / "repo")
+    adapter = GitAdapter(repo)
+    target = tmp_path / "wt-dirty"
+    adapter.add_worktree(target, branch="task/dirty")
+    (target / "tracked.txt").write_text("changed\n", encoding="utf-8")
+
+    with pytest.raises(GitError):
+        adapter.remove_worktree(target)
+    assert target.exists()
+
+    adapter.remove_worktree(target, force=True)
+    assert not target.exists()

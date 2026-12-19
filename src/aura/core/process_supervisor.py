@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import queue
 import subprocess
 import threading
 import time
@@ -33,6 +34,8 @@ class ProcessSession:
     cancelled: bool = False
     timed_out: bool = False
     _done: threading.Event = field(default_factory=threading.Event, repr=False)
+    _stdin_queue: queue.Queue[str | None] = field(default_factory=queue.Queue, repr=False)
+    _stdin_writer: threading.Thread | None = field(default=None, repr=False)
 
 
 class ProcessSupervisor:
@@ -86,6 +89,36 @@ class ProcessSupervisor:
         thread.start()
         return session
 
+    def write_input(self, session_id: str, text: str) -> bool:
+        """Send text to a running process's stdin.
+
+        Returns False if the session doesn't exist, is finished, or has no stdin.
+        """
+        session = self.get(session_id)
+        if session is None or session.finished_at is not None or session.process is None:
+            return False
+        if session.process.stdin is None:
+            return False
+        try:
+            session._stdin_queue.put_nowait(text)
+            return True
+        except (ValueError, OSError):
+            return False
+
+    def write_eof(self, session_id: str) -> bool:
+        """Close a running process's stdin (send EOF).
+
+        Returns False if the session doesn't exist or is finished.
+        """
+        session = self.get(session_id)
+        if session is None or session.finished_at is not None:
+            return False
+        try:
+            session._stdin_queue.put_nowait(None)
+            return True
+        except (ValueError, OSError):
+            return False
+
     def _run(
         self,
         session: ProcessSession,
@@ -109,7 +142,7 @@ class ProcessSupervisor:
                     list(session.argv),
                     cwd=session.cwd,
                     shell=False,
-                    stdin=subprocess.DEVNULL,
+                    stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -123,7 +156,7 @@ class ProcessSupervisor:
                     _shell_command(session.command, session.shell),
                     cwd=session.cwd,
                     shell=not bool(session.shell),
-                    stdin=subprocess.DEVNULL,
+                    stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -135,6 +168,33 @@ class ProcessSupervisor:
             session.process = proc
             if session.cancelled:
                 terminate_process(proc)
+
+            # Start stdin writer thread so input can be sent while the process runs.
+            def _stdin_writer() -> None:
+                while True:
+                    try:
+                        chunk = session._stdin_queue.get()
+                    except (ValueError, OSError):
+                        return
+                    if chunk is None:
+                        # EOF sentinel
+                        try:
+                            if proc.stdin is not None:
+                                proc.stdin.close()
+                        except (OSError, ValueError):
+                            pass
+                        return
+                    try:
+                        if proc.stdin is not None:
+                            proc.stdin.write(chunk)
+                            proc.stdin.flush()
+                    except (OSError, ValueError, BrokenPipeError):
+                        return
+
+            writer = threading.Thread(target=_stdin_writer, name=f"kali-stdin-{session.id}", daemon=True)
+            writer.start()
+            session._stdin_writer = writer
+
             stdout_thread = threading.Thread(
                 target=self._drain,
                 args=(session, proc.stdout, "stdout", on_output),
@@ -155,6 +215,13 @@ class ProcessSupervisor:
                     terminate_process(proc)
                     break
                 time.sleep(0.05)
+
+            # Close stdin queue to signal the writer to stop.
+            try:
+                session._stdin_queue.put_nowait(None)
+            except (ValueError, OSError):
+                pass
+            session._stdin_writer = None
 
             stdout_thread.join(timeout=2)
             stderr_thread.join(timeout=2)
@@ -254,8 +321,26 @@ class ProcessSupervisor:
         if session is None or session.finished_at is not None:
             return False
         session.cancelled = True
+        # Close stdin so the process can terminate cleanly instead of blocking
+        # on a read.
+        try:
+            session._stdin_queue.put_nowait(None)
+        except (ValueError, OSError):
+            pass
         if session.process is not None:
             terminate_process(session.process)
+        return True
+
+    def resize(self, session_id: str, cols: int, rows: int) -> bool:
+        """Request a terminal resize for the session.
+
+        On Windows this is a no-op (no PTY); on Unix it sets the window size
+        via ioctl if a PTY is in use. Returns True if the session exists.
+        """
+        session = self.get(session_id)
+        if session is None or session.process is None:
+            return False
+        # PTY-based resize would go here; plain pipes don't support it.
         return True
 
 

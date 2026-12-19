@@ -20,6 +20,8 @@ class EditorTabs(QTabWidget):
         self.setObjectName("editorTabs")
         self._tokens = DEFAULT_TOKENS
         self._editor_preferences = ("JetBrains Mono", 11, 4, False)
+        self._completion_settings: tuple[bool, str, str] | None = None
+        self._completion_suppressed = None
         self.setTabsClosable(True)
         self.setMovable(True)
         self.setDocumentMode(True)
@@ -37,6 +39,13 @@ class EditorTabs(QTabWidget):
         self._editor_preferences = (font_family, font_size, tab_width, word_wrap)
         for editor in self._editors():
             self._apply_preferences(editor)
+
+    def set_completion_settings(self, enabled: bool, model: str, base_url: str, suppressed=None) -> None:
+        """Ghost-text settings for current and future editors (Phase 5)."""
+        self._completion_settings = (bool(enabled), model, base_url)
+        self._completion_suppressed = suppressed
+        for editor in self._editors():
+            editor.configure_completion(enabled, model, base_url, suppressed)
 
     # -- open / create -------------------------------------------------
     def open_file(self, path: str, line: int | None = None) -> CodeEditor:
@@ -71,12 +80,16 @@ class EditorTabs(QTabWidget):
         editor.text_changed.connect(lambda e=editor: self._update_tab_title(e))
         editor.cursor_position_changed.connect(self.cursor_position_changed.emit)
         editor.ai_action_requested.connect(self.ai_action_requested.emit)
+        editor.definition_reached.connect(self._on_definition_reached)
 
     def _apply_preferences(self, editor: CodeEditor) -> None:
         family, size, tab_width, word_wrap = self._editor_preferences
         editor.set_font(family, size)
         editor.set_tab_width(tab_width)
         editor.set_word_wrap(word_wrap)
+        if self._completion_settings is not None:
+            enabled, model, base_url = self._completion_settings
+            editor.configure_completion(enabled, model, base_url, self._completion_suppressed)
 
     # -- lookup --------------------------------------------------------
     def current_editor(self) -> CodeEditor | None:
@@ -118,6 +131,7 @@ class EditorTabs(QTabWidget):
                 return
         path = editor.path
         self.removeTab(index)
+        editor._stop_lsp()
         editor.deleteLater()
         if path:
             self.file_closed.emit(path)
@@ -166,6 +180,10 @@ class EditorTabs(QTabWidget):
         for editor in self._editors():
             if editor.is_dirty():
                 self.save_editor(editor)
+
+    def _on_definition_reached(self, path: str, line: int, column: int) -> None:
+        """Jump to a definition: open the target file at the given location."""
+        self.open_file(path, line)
 
     def any_dirty(self) -> bool:
         return any(e.is_dirty() for e in self._editors())

@@ -26,10 +26,15 @@ DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 # Kali's own providers (via /api) share this server; OLLAMA_KEEP_ALIVE keeps
 # the model resident across idle gaps so neither engine pays a reload, and
 # OLLAMA_NUM_PARALLEL=2 lets the two engines' requests overlap on small local
-# models instead of strictly queueing. User-set env vars always win.
+# models instead of strictly queueing. FLASH_ATTENTION + quantized KV cache
+# cut long-context memory/prefill cost on CPU-bound machines. User-set env
+# vars always win (setdefault below).
 MANAGED_OLLAMA_ENV = {
     "OLLAMA_KEEP_ALIVE": "1h",
     "OLLAMA_NUM_PARALLEL": "2",
+    "OLLAMA_FLASH_ATTENTION": "1",
+    "OLLAMA_KV_CACHE_TYPE": "q8_0",
+    "OLLAMA_MAX_LOADED_MODELS": "2",
 }
 
 

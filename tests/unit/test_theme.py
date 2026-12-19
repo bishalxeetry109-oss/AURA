@@ -1,12 +1,14 @@
 from aura.core.config import AppConfig
 from aura.ui.theme.tokens import (
     BREAKPOINTS,
+    CURSOR,
     DARK,
     LIGHT,
     MOTION_MS,
     PANEL,
     RADIUS,
     SPACE,
+    THEMES,
     build_qss,
     resolve_theme,
     theme_contract,
@@ -14,8 +16,8 @@ from aura.ui.theme.tokens import (
 )
 
 
-def test_default_theme_is_dark() -> None:
-    assert AppConfig().theme == "dark"
+def test_default_theme_is_cursor() -> None:
+    assert AppConfig().theme == "cursor"
 
 
 def test_resolve_theme_names() -> None:
@@ -24,6 +26,7 @@ def test_resolve_theme_names() -> None:
     # Unknown values fall back to dark instead of failing.
     assert resolve_theme("nonsense") == "dark"
     assert resolve_theme("system") in ("dark", "light")
+    assert resolve_theme("cursor") == "cursor"
 
 
 def test_stylesheets_differ_and_use_tokens() -> None:
@@ -77,3 +80,22 @@ def test_theme_uses_shared_scales() -> None:
     assert contract["panel"]["rail"] == PANEL["rail"]
     assert BREAKPOINTS["tablet"] == 900
     assert "breakpoints" in contract and "typography" in contract
+
+
+def test_cursor_theme_contract() -> None:
+    """The Cursor IDE palette: near-black, off-white, one blue AI accent."""
+    assert "cursor" in THEMES
+    assert tokens_for("cursor") is CURSOR
+    assert CURSOR["bg"] == "#14161a"
+    assert CURSOR["text"] == "#ececec"
+    assert CURSOR["accent"] == "#3b82f6"
+    assert CURSOR["success"] == "#1f8a65"
+    assert CURSOR["error"] == "#cf2d56"
+    # Flat elevation vs the 3D Qoder chrome.
+    assert CURSOR["bevel_top"] == "rgba(255, 255, 255, 0.03)"
+    assert CURSOR["bevel_top"] != DARK["bevel_top"]
+    qss = build_qss("cursor")
+    assert CURSOR["bg"] in qss
+    assert CURSOR["accent"] in qss
+    # Cursor radii are tighter than the default (r_md=6 vs 8, r_lg=8 vs 10).
+    assert "border-radius: 6px" in qss

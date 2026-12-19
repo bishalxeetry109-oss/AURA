@@ -38,7 +38,7 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
-addopts = "-q"
+addopts = "-q --tb=short"
 
 [tool.ruff]
 line-length = 120
@@ -51,6 +51,5 @@ select = ["E", "F", "I", "B", "UP"]
 
 [tool.ruff.lint.per-file-ignores]
 # Long single-line tool and model description strings; wrapping them hurts readability.
-"src/aura/tools/agent_tools.py" = ["E501"]
 "src/aura/ai/model_registry.py" = ["E501"]
 "src/aura/ui/theme/tokens.py" = ["E501"]

@@ -57,7 +57,7 @@ def test_chat_default_keep_alive_keeps_model_resident() -> None:
             pass
 
     asyncio.run(_run())
-    assert captured.get("keep_alive") == "30m"
+    assert captured.get("keep_alive") == "1h"
 
 
 def test_chat_explicit_keep_alive_wins() -> None:

@@ -149,6 +149,8 @@ class KiloConfigManager:
         context: int | None = None,
         output: int | None = None,
         tool_call: bool | None = None,
+        keep_alive: str | None = None,
+        small_model: str = "",
         allow_sidecar_for_jsonc: bool = False,
     ) -> KiloConfigChange:
         data = self.load()
@@ -163,8 +165,11 @@ class KiloConfigManager:
 
         model_id = model.removeprefix("ollama/") if model.startswith("ollama/") else model
         data["model"] = f"ollama/{model_id}"
+        if small_model.strip():
+            small_id = small_model.strip().removeprefix("ollama/")
+            data["small_model"] = f"ollama/{small_id}"
 
-        if context is not None or output is not None or tool_call is not None:
+        if context is not None or output is not None or tool_call is not None or keep_alive is not None:
             models = ollama.setdefault("models", {})
             if not isinstance(models, dict):
                 raise ValueError("Kilo config 'provider.ollama.models' must be an object")
@@ -181,6 +186,8 @@ class KiloConfigManager:
                 limit["context"] = int(context)
             if output is not None:
                 limit["output"] = int(output)
+            if keep_alive is not None:
+                limit["keep_alive"] = keep_alive
 
         changed = json.dumps(data, sort_keys=True) != before
         if not changed:

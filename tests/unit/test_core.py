@@ -55,7 +55,7 @@ def test_workspace_sandbox(tmp_path: Path) -> None:
 
 def test_app_config_defaults() -> None:
     cfg = AppConfig()
-    assert cfg.theme == "dark"
+    assert cfg.theme == "cursor"
     assert cfg.editor.tab_width == 4
     assert cfg.ai.temperature == 0.2
 

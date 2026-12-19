@@ -1,6 +1,7 @@
 """Provider factory and model manager."""
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -188,6 +189,9 @@ class ModelManager:
         stream: bool = True,
         options: dict[str, Any] | None = None,
         keep_alive: str | int | None = None,
+        think: bool | None = None,
+        format: str | dict[str, Any] | None = None,
+        cancel=None,
     ) -> AsyncIterator[StreamChunk]:
         pc = self._provider_config()
         provider = self.get_provider()
@@ -203,8 +207,32 @@ class ModelManager:
             merged_opts: dict[str, Any] = {}
             num_ctx = getattr(self.config.ai, "ollama_context_tokens", None)
             num_predict = getattr(self.config.ai, "ollama_output_tokens", None)
+            from aura.core.context_budget import estimate_tokens
+            from aura.core.prompt_layout import CompactedMessage, compact_history, dynamic_num_ctx
+
+            estimated = sum(
+                estimate_tokens(m.content) for m in messages if isinstance(getattr(m, "content", None), str)
+            )
             if isinstance(num_ctx, int) and num_ctx > 0:
+                if estimated * 3 // 2 > num_ctx:
+                    num_ctx = max(num_ctx, dynamic_num_ctx(estimated))
                 merged_opts["num_ctx"] = num_ctx
+                if estimated > max(4096, num_ctx // 2) and len(messages) > 6:
+                    compacted = compact_history(
+                        [CompactedMessage(role=m.role, content=m.content) for m in messages],
+                        max_tokens=max(2048, num_ctx // 2),
+                    )
+                    if len(compacted) == len(messages):
+                        messages = [
+                            type(original)(
+                                role=compacted_msg.role,
+                                content=compacted_msg.content,
+                                name=getattr(original, "name", ""),
+                                tool_call_id=getattr(original, "tool_call_id", ""),
+                                tool_calls=getattr(original, "tool_calls", []) or [],
+                            )
+                            for original, compacted_msg in zip(messages, compacted, strict=True)
+                        ]
             if isinstance(num_predict, int) and num_predict > 0:
                 merged_opts["num_predict"] = num_predict
             if options:
@@ -219,36 +247,78 @@ class ModelManager:
                 effective_keep_alive = configured or None
             if effective_keep_alive is not None:
                 kwargs["keep_alive"] = effective_keep_alive
-        try:
-            async for chunk in provider.chat(messages, **kwargs):
-                yield chunk
-        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
-            if pc.provider in ("ollama", "ollama_v1"):
-                hint = self._ollama_help(use_model)
-            else:
-                hint = (
-                    "Check the provider service, base URL, network connection, and credentials "
-                    "with Tools > AI Model > Test Connection."
+            if isinstance(provider, OllamaProvider):
+                effective_think = think
+                if effective_think is None:
+                    effective_think = bool(getattr(self.config.ai, "chat_think", False))
+                import inspect
+
+                params = inspect.signature(provider.chat).parameters
+                accepts = "think" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
                 )
-            raise ModelConnectionError(
-                f"Cannot connect to {pc.provider} at {pc.base_url}. {hint}"
-            ) from exc
-        except httpx.HTTPStatusError as exc:
-            detail = self._http_error_detail(exc)
-            if pc.provider in ("ollama", "ollama_v1") and exc.response.status_code == 404:
+                if accepts:
+                    kwargs["think"] = effective_think
+                if format is not None and (
+                    "format" in params
+                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                ):
+                    kwargs["format"] = format
+                if cancel is not None and (
+                    "cancel" in params
+                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                ):
+                    kwargs["cancel"] = cancel
+        max_attempts = max(1, int(getattr(self.config.ai, "retry_max_attempts", 3) or 3))
+        base_delay = float(getattr(self.config.ai, "retry_base_delay", 1.0) or 1.0)
+        fallback_model = str(getattr(self.config.ai, "fallback_model", "") or "").strip()
+
+        models_to_try = [use_model]
+        if fallback_model and fallback_model != use_model:
+            models_to_try.append(fallback_model)
+
+        last_error: Exception | None = None
+        for try_model in models_to_try:
+            kwargs["model"] = try_model
+            for attempt in range(max_attempts):
+                try:
+                    async for chunk in provider.chat(messages, **kwargs):
+                        yield chunk
+                    return  # Success — stream fully consumed
+                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout) as exc:
+                    last_error = exc
+                    if attempt < max_attempts - 1:
+                        await asyncio.sleep(base_delay * (2 ** attempt))
+                        continue
+                    break  # Move to next model (fallback)
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code >= 500:
+                        last_error = exc
+                        if attempt < max_attempts - 1:
+                            await asyncio.sleep(base_delay * (2 ** attempt))
+                            continue
+                        break
+                    # Client errors (4xx) — no retry
+                    detail = self._http_error_detail(exc)
+                    raise ModelConnectionError(
+                        f"{pc.provider} request failed ({exc.response.status_code}) for '{try_model}'. {detail}"
+                    ) from exc
+
+        if last_error:
+            if pc.provider in ("ollama", "ollama_v1") and isinstance(
+                last_error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout)
+            ):
                 raise ModelConnectionError(
-                    f"Ollama model '{use_model}' was not found at {pc.base_url}. "
-                    f"Pull it with `ollama pull {use_model}` or pick an installed model in Tools > AI Model. "
-                    f"{detail}"
-                ) from exc
-            if pc.provider in ("ollama", "ollama_v1"):
-                raise ModelConnectionError(
-                    f"Ollama request failed ({exc.response.status_code}) for '{use_model}'. {detail} "
-                    f"{self._ollama_help(use_model)}"
-                ) from exc
+                    f"Cannot connect to {pc.provider} at {pc.base_url}. {self._ollama_help(use_model)}"
+                ) from last_error
+            raise last_error
+        if pc.provider in ("ollama", "ollama_v1"):
             raise ModelConnectionError(
-                f"{pc.provider} request failed ({exc.response.status_code}) for '{use_model}'. {detail}"
-            ) from exc
+                f"Ollama model '{use_model}' unavailable at {pc.base_url}. "
+                f"Pull it with `ollama pull {use_model}` or pick an installed model. "
+                f"{self._ollama_help(use_model)}"
+            )
+        raise ModelConnectionError("Model unavailable after retries and fallback")
 
     @staticmethod
     def _is_local_url(url: str) -> bool:

@@ -1,10 +1,15 @@
-"""Git source control panel: staging, commit, branches, history, remotes."""
+"""Git source control panel: Kilo-style SCM (branch, commit, changes)."""
 from __future__ import annotations
+
+import re
+from pathlib import Path
 
 from aura.integrations.git import GitAdapter, GitStatusEntry
 from aura.ui.qt import (
     QColor,
     QComboBox,
+    QFileIconProvider,
+    QFileInfo,
     QFont,
     QHBoxLayout,
     QHeaderView,
@@ -25,7 +30,6 @@ from aura.ui.qt import (
     Signal,
 )
 from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
-from aura.ui.widgets.primitives import SectionHeader
 
 ROLE_INDEX = 256
 ROLE_STAGED = 257
@@ -75,6 +79,7 @@ class GitPanel(QWidget):
     """Source control view: stage, commit, branches, history, remote sync."""
 
     review_requested_signal = Signal(str)
+    worktree_open_requested = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -93,109 +98,164 @@ class GitPanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        layout.addWidget(self._build_header())
-        layout.addWidget(self._build_commit_row())
         layout.addWidget(self._build_branch_row())
+        layout.addWidget(self._build_commit_row())
+        layout.addWidget(self._build_branch_tools_row())
+
+        self.status_label = QLabel("No git repository")
+        self.status_label.setObjectName("gitStatusLine")
+        self.status_label.setContentsMargins(12, 0, 12, 4)
+        layout.addWidget(self.status_label)
 
         splitter = QSplitter(self)
         splitter.setOrientation(Qt.Orientation.Vertical)
         splitter.addWidget(self._build_status_tree())
         splitter.addWidget(self._build_history_section())
-        splitter.setSizes([260, 140])
+        splitter.setSizes([280, 130])
         layout.addWidget(splitter, 1)
 
         self.diff_view = QPlainTextEdit()
+        self.diff_view.setObjectName("gitDiffView")
         self.diff_view.setReadOnly(True)
         font = QFont("JetBrains Mono", 9)
         font.setStyleHint(QFont.StyleHint.Monospace)
         self.diff_view.setFont(font)
+        self.diff_view.setMinimumHeight(84)
+        self.diff_view.setMaximumHeight(260)
         self.diff_view.setPlaceholderText("Select a changed file to view its diff.")
         self._diff_highlighter = _DiffHighlighter(self.diff_view.document(), self._tokens)
-        layout.addWidget(self.diff_view, 1)
+        layout.addWidget(self.diff_view)
+
+    def _icon_button(self, glyph: str, tip: str, slot) -> QToolButton:
+        btn = QToolButton()
+        btn.setObjectName("explorerActionButton")
+        btn.setText(glyph)
+        btn.setToolTip(tip)
+        btn.setAccessibleName(tip)
+        btn.setAutoRaise(True)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.clicked.connect(slot)
+        return btn
 
     def _build_header(self) -> QWidget:
-        header_bar = QWidget()
-        header_bar.setObjectName("panelToolbar")
-        header = QHBoxLayout(header_bar)
-        header.setContentsMargins(12, 8, 12, 8)
-        header.setSpacing(6)
-        header.addWidget(SectionHeader("Source Control"))
-        self.status_label = QLabel("No git repository")
-        self.status_label.setObjectName("mutedLabel")
-        header.addWidget(self.status_label)
-        header.addStretch()
-        self.fetch_btn = self._tool_button("Fetch", self._fetch)
-        self.pull_btn = self._tool_button("Pull", self._pull)
-        self.push_btn = self._tool_button("Push", self._push)
-        self.review_btn = self._tool_button("Review with AI", self._request_review)
-        for btn in (self.fetch_btn, self.pull_btn, self.push_btn, self.review_btn):
-            header.addWidget(btn)
-        refresh_btn = QPushButton("Refresh")
-        refresh_btn.setObjectName("compactButton")
-        refresh_btn.setProperty("secondary", True)
-        refresh_btn.clicked.connect(self.refresh)
-        header.addWidget(refresh_btn)
-        return header_bar
+        # Kept for compatibility: the branch row is the panel header now.
+        return self._build_branch_row()
+
+    def _build_branch_row(self) -> QWidget:
+        """Kilo SCM top row: ⎇ branch picker + sync actions."""
+        row = QWidget()
+        row.setObjectName("gitBranchRow")
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(12, 6, 12, 2)
+        row_layout.setSpacing(4)
+
+        branch_glyph = QLabel("⎇")
+        branch_glyph.setObjectName("gitBranchGlyph")
+        row_layout.addWidget(branch_glyph)
+
+        self.branch_combo = QComboBox()
+        self.branch_combo.setObjectName("flatCombo")
+        self.branch_combo.setToolTip("Current branch — pick another, then Switch")
+        row_layout.addWidget(self.branch_combo, 1)
+
+        switch_btn = self._icon_button("⇄", "Switch to the selected branch", self._switch_branch)
+        switch_btn.setObjectName("explorerActionButton")
+        row_layout.addWidget(switch_btn)
+        self.switch_btn = switch_btn
+
+        self.fetch_btn = self._icon_button("⤓", "Fetch from remotes", self._fetch)
+        self.pull_btn = self._icon_button("↓", "Pull (fast-forward)", self._pull)
+        self.push_btn = self._icon_button("↑", "Push to remote", self._push)
+        self.refresh_btn = self._icon_button("⟳", "Refresh git status", self.refresh)
+        for btn in (self.fetch_btn, self.pull_btn, self.push_btn, self.refresh_btn):
+            row_layout.addWidget(btn)
+        return row
 
     def _build_commit_row(self) -> QWidget:
-        row = QWidget()
-        row.setObjectName("panelToolbar")
-        row_layout = QHBoxLayout(row)
-        row_layout.setContentsMargins(12, 0, 12, 8)
-        row_layout.setSpacing(6)
+        """Kilo commit box: message field, then staging + commit actions."""
+        box = QWidget()
+        box.setObjectName("gitCommitBox")
+        box_layout = QVBoxLayout(box)
+        box_layout.setContentsMargins(12, 4, 12, 4)
+        box_layout.setSpacing(6)
+
         self.commit_input = QLineEdit()
-        self.commit_input.setPlaceholderText("Commit message (staged files only)")
+        self.commit_input.setObjectName("gitCommitInput")
+        self.commit_input.setPlaceholderText("Message…  (Enter commits staged files)")
         self.commit_input.returnPressed.connect(self._commit)
-        row_layout.addWidget(self.commit_input, 1)
-        self.commit_btn = QPushButton("Commit Staged")
-        self.commit_btn.setObjectName("compactButton")
-        self.commit_btn.setProperty("primary", True)
-        self.commit_btn.clicked.connect(self._commit)
-        row_layout.addWidget(self.commit_btn)
+        box_layout.addWidget(self.commit_input)
+
+        actions = QHBoxLayout()
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setSpacing(6)
         stage_all_btn = QPushButton("Stage All")
         stage_all_btn.setObjectName("compactButton")
         stage_all_btn.setProperty("secondary", True)
-        stage_all_btn.clicked.connect(lambda: self._run_git(self._adapter.stage_all if self._adapter else None))
-        row_layout.addWidget(stage_all_btn)
+        stage_all_btn.setToolTip("Stage every change")
+        stage_all_btn.clicked.connect(
+            lambda: self._run_git(self._adapter.stage_all if self._adapter else None)
+        )
+        actions.addWidget(stage_all_btn)
         unstage_all_btn = QPushButton("Unstage All")
         unstage_all_btn.setObjectName("compactButton")
         unstage_all_btn.setProperty("secondary", True)
-        unstage_all_btn.clicked.connect(lambda: self._run_git(self._adapter.unstage_all if self._adapter else None))
-        row_layout.addWidget(unstage_all_btn)
-        return row
+        unstage_all_btn.setToolTip("Unstage every staged file")
+        unstage_all_btn.clicked.connect(
+            lambda: self._run_git(self._adapter.unstage_all if self._adapter else None)
+        )
+        actions.addWidget(unstage_all_btn)
+        actions.addStretch(1)
+        self.review_btn = QPushButton("Review with AI")
+        self.review_btn.setObjectName("compactButton")
+        self.review_btn.setProperty("secondary", True)
+        self.review_btn.setToolTip("Send the working-tree diff to the agent for review")
+        self.review_btn.clicked.connect(self._request_review)
+        actions.addWidget(self.review_btn)
+        self.commit_btn = QPushButton("✓ Commit")
+        self.commit_btn.setObjectName("compactButton")
+        self.commit_btn.setProperty("primary", True)
+        self.commit_btn.setToolTip("Commit staged files with this message")
+        self.commit_btn.clicked.connect(self._commit)
+        actions.addWidget(self.commit_btn)
+        box_layout.addLayout(actions)
+        return box
 
-    def _build_branch_row(self) -> QWidget:
+    def _build_branch_tools_row(self) -> QWidget:
+        """New-branch / worktree creation, kept to one slim muted row."""
         row = QWidget()
-        row.setObjectName("panelToolbar")
+        row.setObjectName("gitBranchToolsRow")
         row_layout = QHBoxLayout(row)
-        row_layout.setContentsMargins(12, 0, 12, 8)
+        row_layout.setContentsMargins(12, 0, 12, 6)
         row_layout.setSpacing(6)
-        label = QLabel("Branch:")
-        label.setObjectName("mutedLabel")
-        row_layout.addWidget(label)
-        self.branch_combo = QComboBox()
-        self.branch_combo.setObjectName("flatCombo")
-        row_layout.addWidget(self.branch_combo, 1)
-        switch_btn = QPushButton("Switch")
-        switch_btn.setObjectName("compactButton")
-        switch_btn.setProperty("secondary", True)
-        switch_btn.clicked.connect(self._switch_branch)
-        row_layout.addWidget(switch_btn)
         self.new_branch_input = QLineEdit()
-        self.new_branch_input.setPlaceholderText("New branch name")
+        self.new_branch_input.setObjectName("gitNewBranchInput")
+        self.new_branch_input.setPlaceholderText("New branch / worktree name…")
+        self.new_branch_input.returnPressed.connect(self._create_branch)
         row_layout.addWidget(self.new_branch_input, 1)
         create_btn = QPushButton("Create")
         create_btn.setObjectName("compactButton")
         create_btn.setProperty("secondary", True)
+        create_btn.setToolTip("Create and switch to this branch")
         create_btn.clicked.connect(self._create_branch)
         row_layout.addWidget(create_btn)
+        worktree_btn = QPushButton("Worktree")
+        worktree_btn.setObjectName("compactButton")
+        worktree_btn.setProperty("secondary", True)
+        worktree_btn.setToolTip("Create .worktrees/<name> on a new branch named above and open it as workspace")
+        worktree_btn.clicked.connect(self._create_worktree)
+        row_layout.addWidget(worktree_btn)
         return row
 
     def _build_status_tree(self) -> QWidget:
         self.tree = QTreeWidget()
         self.tree.setObjectName("flatTree")
         self.tree.setHeaderHidden(True)
-        self.tree.setColumnCount(1)
+        # Column 0: file name (+ icon); column 1: right-aligned status letter.
+        self.tree.setColumnCount(2)
+        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.tree.setIndentation(12)
+        self.tree.setUniformRowHeights(True)
         self.tree.itemClicked.connect(self._show_diff)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._show_context_menu)
@@ -226,8 +286,9 @@ class GitPanel(QWidget):
         self.history_tree = QTreeWidget()
         self.history_tree.setObjectName("flatTree")
         self.history_tree.setHeaderHidden(True)
-        self.history_tree.setColumnCount(1)
+        self.history_tree.setColumnCount(2)
         self.history_tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.history_tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.history_tree.itemClicked.connect(self._show_commit_diff)
         layout.addWidget(self.history_tree, 1)
         return container
@@ -245,7 +306,8 @@ class GitPanel(QWidget):
         self._tokens = tokens
         self.diff_view.setStyleSheet(
             f"QPlainTextEdit {{ background:{tokens['editor_bg']}; color:{tokens['text']}; "
-            f"border:1px solid {tokens['border']}; border-radius:8px; padding:10px; }}"
+            f"border:1px solid {tokens['border_subtle'] if 'border_subtle' in tokens else tokens['border']}; "
+            f"border-radius:8px; padding:8px; }}"
         )
         if hasattr(self, "_diff_highlighter"):
             self._diff_highlighter.set_tokens(tokens)
@@ -316,6 +378,42 @@ class GitPanel(QWidget):
         self._run_git(lambda: self._adapter.create_branch(name))
         self._run_git(lambda: self._adapter.switch_branch(name))
 
+    def _create_worktree(self) -> None:
+        """Create an isolated per-task worktree and open it as the workspace."""
+        if not self._adapter or not self._cwd:
+            self._set_status_style("Open a workspace first", "mutedLabel")
+            return
+        name = self.new_branch_input.text().strip()
+        if not name:
+            self._set_status_style("Enter a task/branch name, then click Worktree", "mutedLabel")
+            self.new_branch_input.setFocus()
+            return
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-") or "task"
+        root = Path(self._cwd)
+        target = root / ".worktrees" / slug
+        try:
+            self._adapter.add_worktree(target, branch=name)
+        except Exception as exc:
+            self._set_status_style(f"Worktree failed: {exc}", "chip", "fail")
+            return
+        self._ensure_worktree_ignored(root)
+        self.new_branch_input.clear()
+        self._set_status_style(f"Worktree ready: .worktrees/{slug}", "branchBadge")
+        self.refresh()
+        self.worktree_open_requested.emit(str(target))
+
+    def _ensure_worktree_ignored(self, root: Path) -> None:
+        ignore = root / ".gitignore"
+        try:
+            text = ignore.read_text(encoding="utf-8", errors="replace") if ignore.is_file() else ""
+            if ".worktrees/" not in text.splitlines():
+                with ignore.open("a", encoding="utf-8") as handle:
+                    if text and not text.endswith("\n"):
+                        handle.write("\n")
+                    handle.write(".worktrees/\n")
+        except OSError:
+            pass
+
     def _toggle_history(self) -> None:
         checked = self.history_toggle.isChecked()
         self.history_tree.setVisible(checked)
@@ -361,35 +459,86 @@ class GitPanel(QWidget):
         self._set_status_style(f"⎇ {branch_text}", "branchBadge")
 
         if not status.entries:
-            item = QTreeWidgetItem(["Working tree clean"])
+            item = QTreeWidgetItem(["Working tree clean", ""])
+            item.setForeground(0, QColor(self._tokens.get("text_faint", "#888888")))
             self.tree.addTopLevelItem(item)
             return
 
         staged_items = []
         unstaged_items = []
         for e in status.entries:
-            label = self._label_for(e)
-            item = QTreeWidgetItem([label])
-            item.setData(0, ROLE_INDEX, e.path)
-            item.setData(0, ROLE_STAGED, e.index_status not in (" ", "?"))
+            item = self._status_item(e, staged=True)
             if e.index_status not in (" ", "?"):
                 staged_items.append(item)
                 self._staged_paths.append(e.path)
             if e.worktree_status != " " or e.index_status == "?":
-                unstaged_items.append(item)
+                if e.index_status not in (" ", "?"):
+                    unstaged_items.append(self._status_item(e, staged=False))
+                else:
+                    unstaged_items.append(self._status_item(e, staged=False))
                 self._unstaged_paths.append(e.path)
         if staged_items:
-            root = QTreeWidgetItem([f"Staged ({len(staged_items)})"])
-            for item in staged_items:
-                root.addChild(item)
+            root = self._group_item(f"Staged Changes ({len(staged_items)})")
+            for child in staged_items:
+                root.addChild(child)
             self.tree.addTopLevelItem(root)
             root.setExpanded(True)
         if unstaged_items:
-            root = QTreeWidgetItem([f"Unstaged ({len(unstaged_items)})"])
-            for item in unstaged_items:
-                root.addChild(item)
+            root = self._group_item(f"Changes ({len(unstaged_items)})")
+            for child in unstaged_items:
+                root.addChild(child)
             self.tree.addTopLevelItem(root)
             root.setExpanded(True)
+
+    def _group_item(self, label: str) -> QTreeWidgetItem:
+        item = QTreeWidgetItem([label, ""])
+        font = QFont()
+        font.setBold(True)
+        font.setPointSize(8)
+        item.setFont(0, font)
+        item.setForeground(0, QColor(self._tokens.get("text_faint", "#888888")))
+        item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+        return item
+
+    def _status_letter(self, e: GitStatusEntry) -> str:
+        if e.worktree_status not in (" ", ""):
+            return e.worktree_status
+        return e.index_status if e.index_status not in (" ", "") else "?"
+
+    def _status_color(self, letter: str) -> str:
+        tokens = self._tokens
+        return {
+            "M": tokens.get("warning", "#f0b23e"),
+            "A": tokens.get("success", "#2fbf71"),
+            "D": tokens.get("error", "#ef6464"),
+            "R": tokens.get("accent_soft", "#7d94ff"),
+            "C": tokens.get("accent_soft", "#7d94ff"),
+            "U": tokens.get("warning", "#f0b23e"),
+            "?": tokens.get("text_faint", "#888888"),
+        }.get(letter, tokens.get("text_muted", "#999999"))
+
+    def _status_item(self, e: GitStatusEntry, *, staged: bool | None = None) -> QTreeWidgetItem:
+        name = Path(e.path).name or e.path
+        if staged is True:
+            letter = e.index_status if e.index_status not in (" ", "") else "?"
+        elif staged is False:
+            letter = e.worktree_status if e.worktree_status not in (" ", "") else "?"
+        else:
+            letter = self._status_letter(e)
+        item = QTreeWidgetItem([name, letter])
+        item.setData(0, ROLE_INDEX, e.path)
+        item.setData(
+            0, ROLE_STAGED, (e.index_status not in (" ", "?")) if staged is None else staged
+        )
+        item.setToolTip(0, f"{e.path}\n{self._label_for(e)}")
+        item.setTextAlignment(1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        item.setForeground(1, QColor(self._status_color(letter)))
+        try:
+            icon_path = str(Path(self._cwd) / e.path) if self._cwd else e.path
+            item.setIcon(0, QFileIconProvider().icon(QFileInfo(icon_path)))
+        except Exception:
+            pass
+        return item
 
     def _refresh_branches(self) -> None:
         self.branch_combo.clear()
@@ -417,10 +566,11 @@ class GitPanel(QWidget):
         except Exception:
             return
         for c in commits:
-            label = f"{c['hash'][:7]}  {c['subject']}  ({c['author']}, {c['date']})"
-            item = QTreeWidgetItem([label])
+            item = QTreeWidgetItem([c["subject"] or c["hash"][:7], c["hash"][:7]])
             item.setData(0, ROLE_INDEX, c["hash"])
             item.setToolTip(0, f"{c['hash']}\n{c['author']} · {c['date']}\n{c['subject']}")
+            item.setForeground(1, QColor(self._tokens.get("text_faint", "#888888")))
+            item.setTextAlignment(1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.history_tree.addTopLevelItem(item)
 
     def _label_for(self, e: GitStatusEntry) -> str:

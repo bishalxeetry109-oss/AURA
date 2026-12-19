@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from aura.ai.model_capabilities import ModelCapabilityStore
-from aura.ai.model_catalog import recommend_profiles
+from aura.ai.model_catalog import default_context_for, recommend_profiles
 from aura.ai.model_manager import ModelManager
 from aura.ai.tool_call_validation import validate_tool_call_sync
 from aura.core.compatibility import build_compatibility_report
@@ -262,7 +262,7 @@ class LocalModelsPanel(QWidget):
         self.keep_alive_combo.addItem("30m", "30m")
         self.keep_alive_combo.addItem("1h", "1h")
         self.keep_alive_combo.addItem("Always (-1)", "-1")
-        self.keep_alive_combo.setCurrentIndex(1)
+        self.keep_alive_combo.setCurrentIndex(3)
         self.keep_alive_combo.setToolTip("Keep-alive duration when loading a model into Ollama memory")
         self.copy_btn = QPushButton("Copy / Alias")
         self.copy_btn.clicked.connect(self.copy_selected)
@@ -1081,7 +1081,7 @@ class LocalModelsPanel(QWidget):
             )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        keep_alive = str(self.keep_alive_combo.currentData() or "10m") if hasattr(self, "keep_alive_combo") else "10m"
+        keep_alive = str(self.keep_alive_combo.currentData() or "1h") if hasattr(self, "keep_alive_combo") else "1h"
         try:
             res = self._mgr.load_model(name, keep_alive=keep_alive)
             self.log_line(f"Load {name} (keep_alive={keep_alive}): {res}")
@@ -1175,12 +1175,17 @@ class LocalModelsPanel(QWidget):
             return
         try:
             mgr = KiloConfigManager(cfg_path)
+            keep_alive = (
+                str(self.keep_alive_combo.currentData() or "1h") if hasattr(self, "keep_alive_combo") else "1h"
+            )
             change = mgr.ensure_local_ollama(
                 model=name,
                 base_url="http://127.0.0.1:11434/v1",
-                context=32768,
+                context=default_context_for(name),
                 output=8192,
                 tool_call=True,
+                keep_alive=keep_alive,
+                small_model=name,
                 allow_sidecar_for_jsonc=sidecar,
             )
             msg = f"Updated {change.path}" if change.changed else f"No changes needed for {change.path}"

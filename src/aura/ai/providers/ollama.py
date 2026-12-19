@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import AsyncIterator
 from typing import Any
 
 from aura.ai.base import ChatMessage, ModelInfo, StreamChunk
 from aura.ai.http_pool import get_client
+
+
+class OllamaCancelled(Exception):
+    """Raised when the consumer cancels an in-flight Ollama stream."""
 
 
 class OllamaProvider:
@@ -116,6 +121,9 @@ class OllamaProvider:
         stream: bool = True,
         options: dict[str, Any] | None = None,
         keep_alive: str | int | None = None,
+        think: bool | None = None,
+        format: str | dict[str, Any] | None = None,  # noqa: A002 - Ollama API field name
+        cancel: threading.Event | None = None,
     ) -> AsyncIterator[StreamChunk]:
         merged_options: dict[str, Any] = {"temperature": temperature}
         if options:
@@ -130,6 +138,10 @@ class OllamaProvider:
         }
         if keep_alive is not None:
             payload["keep_alive"] = keep_alive
+        if think is not None:
+            payload["think"] = think
+        if format is not None:
+            payload["format"] = format
         if tools:
             payload["tools"] = tools
         url = f"{self.base_url}/api/chat"
@@ -164,6 +176,8 @@ class OllamaProvider:
             async for line in r.aiter_lines():
                 if not line:
                     continue
+                if cancel is not None and cancel.is_set():
+                    raise OllamaCancelled("request cancelled by user")
                 try:
                     evt = json.loads(line)
                 except Exception:

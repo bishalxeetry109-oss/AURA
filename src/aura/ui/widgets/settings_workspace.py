@@ -122,9 +122,10 @@ class SettingsWorkspace(QWidget):
         form.setSpacing(10)
         self.theme = QComboBox()
         self.theme.addItem("Dark", "dark")
-        self.theme.addItem("Cyber", "cyber")
         self.theme.addItem("Light", "light")
+        self.theme.addItem("Cyber", "cyber")
         self.theme.addItem("System", "system")
+        self.theme.addItem("Cursor", "cursor")
         form.addRow("Theme", self.theme)
         layout.addLayout(form)
 

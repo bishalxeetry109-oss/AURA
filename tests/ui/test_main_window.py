@@ -162,6 +162,9 @@ def test_kilo_discovery_selects_available_local_ollama_model(
     qapp, tmp_path: Path
 ) -> None:
     win = MainWindow(_isolated_state(tmp_path))
+    cfg = win.state.config_service.config
+    cfg.ai.model_name = ""
+    cfg.ai.model_path = ""
 
     win.chat_panel._on_kilo_discovery_complete(
         KiloStatus(True, version="7.8.12", acp_supported=True),

@@ -22,6 +22,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from aura.core.ripgrep_search import format_hits, ripgrep_search
+
 MCP_PROTOCOL_VERSION = "2024-11-05"
 _MAX_SEARCH_FILES = 400
 _MAX_SEARCH_HITS = 50
@@ -67,6 +69,10 @@ class IdeContext:
 
     def __init__(self, root: Path) -> None:
         self.root = root.resolve()
+        self._symbol_index = None
+        self._symbols_indexed_at = 0.0
+        self._embedding_cache = None
+        self._embeddings_indexed_at = 0.0
 
     # -- filesystem walk -------------------------------------------------
     def _iter_files(self, max_files: int = _MAX_SEARCH_FILES):
@@ -123,7 +129,138 @@ class IdeContext:
             _log(f"project_memory failed: {exc}")
             return []
 
+    def _symbol_store(self):
+        if self._symbol_index is None:
+            try:
+                from aura.core.config import data_dir
+                from aura.core.symbol_index import SymbolIndex
+
+                self._symbol_index = SymbolIndex(data_dir() / "symbols.db")
+            except Exception as exc:
+                _log(f"symbol index unavailable: {exc}")
+                return None
+        if time.monotonic() - self._symbols_indexed_at > 30.0:
+            try:
+                self._symbol_index.index_project(self.root)
+            except Exception as exc:
+                _log(f"symbol index build failed: {exc}")
+                return None
+            self._symbols_indexed_at = time.monotonic()
+        return self._symbol_index
+
+    def _embedding_store(self):
+        if self._embedding_cache is None:
+            try:
+                from aura.core.config import AppConfig, data_dir
+                from aura.core.embedding_cache import get_embedding_cache
+
+                cfg = AppConfig()
+                embed_model = ""
+                try:
+                    embed_model = cfg.ai.embed_model or ""
+                except Exception:
+                    embed_model = ""
+                self._embedding_cache = get_embedding_cache(
+                    self.root,
+                    model=embed_model,
+                    chunk_lines=getattr(cfg.ai, "embed_chunk_lines", 40) or 40,
+                    data_dir=data_dir(),
+                )
+            except Exception as exc:
+                _log(f"embedding cache unavailable: {exc}")
+                return None
+        if time.monotonic() - self._embeddings_indexed_at > 30.0:
+            try:
+                self._embedding_cache.index_project(self.root)
+            except Exception as exc:
+                _log(f"embedding index build failed: {exc}")
+                return None
+            self._embeddings_indexed_at = time.monotonic()
+        return self._embedding_cache
+
     # -- tools -------------------------------------------------------------
+    def symbol_search(self, query: str, limit: int = 25) -> str:
+        index = self._symbol_store()
+        if index is None:
+            return "Error: symbol index unavailable."
+        try:
+            cap = max(1, min(int(limit), 50))
+        except (TypeError, ValueError):
+            cap = 25
+        symbols = index.search(self.root, query or "", limit=cap)
+        if not symbols:
+            return f"No symbols matching {query!r}."
+        lines = [
+            f"{s.path}:{s.line_start}-{s.line_end} {s.kind} {s.qualified} — {s.signature}"
+            for s in sorted(symbols, key=lambda s: (s.path, s.line_start))
+        ]
+        return "\n".join(lines)
+
+    def repo_map(self, query: str = "", limit: int = 25) -> str:
+        index = self._symbol_store()
+        if index is None:
+            return "Error: symbol index unavailable."
+        try:
+            cap = max(1, min(int(limit), 50))
+        except (TypeError, ValueError):
+            cap = 25
+        text = index.repo_map(self.root, query or "", limit=cap)
+        return text or "No symbols indexed for this project yet."
+
+    def semantic_search(self, query: str, limit: int = 8, min_score: float = 0.0) -> str:
+        cache = self._embedding_store()
+        if cache is None:
+            return "Error: embedding cache unavailable."
+        try:
+            cap = max(1, min(int(limit), 25))
+            threshold = float(min_score or 0.0)
+        except (TypeError, ValueError):
+            cap, threshold = 8, 0.0
+        hits = cache.search(self.root, query or "", limit=cap, min_score=threshold)
+        if not hits:
+            return f"No semantic matches for {query!r}. Try a different query or run an index build."
+        lines = [
+            f"{h.path}:{h.line_start}-{h.line_end} (score {h.score:.3f}) — {h.text[:160]}"
+            for h in hits
+        ]
+        return "\n".join(lines)
+
+    def preview_search_replace(self, path: str, patch: str) -> str:
+        """Dry-run a SEARCH/REPLACE patch against a file; never writes."""
+        if not path.strip():
+            return "Error: 'path' is required."
+        if not patch.strip():
+            return "Error: 'patch' is required."
+        target = (self.root / path).resolve()
+        try:
+            target.relative_to(self.root)
+        except ValueError:
+            return f"Error: path {path!r} is outside the workspace."
+        if not target.is_file():
+            return f"Error: file not found: {path}"
+        content = self._read(target)
+        if not content:
+            return f"Error: could not read text file: {path}"
+        from aura.core.fast_apply import apply_search_replace
+
+        result = apply_search_replace(content, patch)
+        if not result.ok:
+            return f"Preview FAILED for {path} after {result.applied} block(s): {result.error}"
+        import difflib
+
+        diff = list(
+            difflib.unified_diff(
+                content.splitlines(keepends=True),
+                result.content.splitlines(keepends=True),
+                fromfile=path,
+                tofile=path + " (patched)",
+            )
+        )
+        preview = "".join(diff[:120])
+        if len(diff) > 120:
+            preview += f"... [{len(diff) - 120} more diff lines]\n"
+        return f"Preview OK for {path}: {result.applied} block(s) via {result.match_kind}\n{preview}"
+
     def outline(self) -> str:
         from aura.core.project_index import LANGUAGE_BY_SUFFIX
 
@@ -182,30 +319,19 @@ class IdeContext:
         return "\n".join(lines)
 
     def search(self, query: str, limit: int = 20) -> str:
-        needle = query.strip().lower()
-        if not needle:
+        if not query.strip():
             return "Error: 'query' is required."
         try:
             cap = max(1, min(int(limit), _MAX_SEARCH_HITS))
         except (TypeError, ValueError):
             cap = 20
-        hits: list[str] = []
-        scanned = 0
-        for path, rel in self._iter_files():
-            if not _is_text_path(path):
-                continue
-            scanned += 1
-            text = self._read(path)
-            if not text:
-                continue
-            for lineno, line in enumerate(text.splitlines(), 1):
-                if needle in line.lower():
-                    hits.append(f"{rel}:{lineno}: {line.strip()[:200]}")
-                    if len(hits) >= cap:
-                        return "\n".join(hits) + f"\n[stopped at {cap} hits]"
+        hits = ripgrep_search(self.root, query, limit=cap, max_files=_MAX_SEARCH_FILES)
         if not hits:
-            return f"No matches for {query!r} in {scanned} text files under {self.root}."
-        return "\n".join(hits)
+            return f"No matches for {query!r}."
+        out = format_hits(hits, query)
+        if len(hits) > cap:
+            out += f"\n[stopped at {cap} hits]"
+        return out
 
     def git_status(self) -> str:
         try:
@@ -248,9 +374,9 @@ class IdeContext:
             return f"Error: {exc}"
         if not diff.strip():
             return "No diff."
-        if len(diff) > _MAX_DIFF_CHARS:
-            diff = diff[:_MAX_DIFF_CHARS] + "\n[diff truncated]"
-        return diff
+        from aura.core.output_truncate import truncate_output
+
+        return truncate_output(diff, max_lines=400, max_chars=_MAX_DIFF_CHARS)
 
     def checkpoints(self) -> str:
         try:
@@ -324,6 +450,75 @@ _TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "ide_symbol_search",
+        "description": (
+            "FTS5 symbol search over the local AST index (classes, functions, "
+            "methods with line ranges). Use this to find where something is "
+            "defined instead of grepping the whole tree."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Symbol name or keywords"},
+                "limit": {"type": "integer", "description": "Max hits (default 25, cap 50)"},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "ide_repo_map",
+        "description": (
+            "Compact signature map of the most relevant symbols for a query "
+            "(path:lines kind name — signature). Cheap orientation in one call."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Optional ranking keywords"},
+                "limit": {"type": "integer", "description": "Max symbols (default 25, cap 50)"},
+            },
+        },
+    },
+    {
+        "name": "ide_preview_search_replace",
+        "description": (
+            "Dry-run a SEARCH/REPLACE patch against a workspace file and return "
+            "a unified-diff preview (exact/normalized/fuzzy match). Never writes "
+            "files; verify a patch here before applying it with your edit tool."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Workspace-relative file path"},
+                "patch": {"type": "string", "description": "SEARCH/REPLACE block(s) text"},
+            },
+            "required": ["path", "patch"],
+        },
+    },
+    {
+        "name": "ide_semantic_search",
+        "description": (
+            "Hybrid semantic+keyword search over the local embedding cache (SQLite vectors "
+            "and FTS5 keyword index). Fuses vector similarity with BM25 keyword ranks via "
+            "reciprocal rank fusion, so paraphrases and exact identifiers both hit. "
+            "Finds code by meaning ('where is the retry logic?') or exact token. "
+            "Requires the cache to be indexed (index on first use). "
+            "Returns top chunks with path:line and a normalized score in [0,1]."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Natural-language or keyword query"},
+                "limit": {"type": "integer", "description": "Max results (default 8, cap 25)"},
+                "min_score": {
+                    "type": "number",
+                    "description": "Min fused score in [0,1] (default 0.0)",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+    {
         "name": "ide_list_checkpoints",
         "description": "IDE checkpoints (pre-change snapshots) for this project, newest first.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -345,6 +540,20 @@ def _call_tool(ctx: IdeContext, name: str, arguments: dict[str, Any]) -> str:
     if name == "ide_git_diff":
         return ctx.git_diff(
             str(arguments.get("path") or ""), bool(arguments.get("staged", False))
+        )
+    if name == "ide_symbol_search":
+        return ctx.symbol_search(str(arguments.get("query") or ""), arguments.get("limit", 25))
+    if name == "ide_repo_map":
+        return ctx.repo_map(str(arguments.get("query") or ""), arguments.get("limit", 25))
+    if name == "ide_semantic_search":
+        return ctx.semantic_search(
+            str(arguments.get("query") or ""),
+            arguments.get("limit", 8),
+            float(arguments.get("min_score") or 0.0),
+        )
+    if name == "ide_preview_search_replace":
+        return ctx.preview_search_replace(
+            str(arguments.get("path") or ""), str(arguments.get("patch") or "")
         )
     if name == "ide_list_checkpoints":
         return ctx.checkpoints()
@@ -401,7 +610,9 @@ def _dispatch(ctx: IdeContext, message: dict[str, Any]) -> dict[str, Any] | None
                 {"content": [{"type": "text", "text": text}], "isError": True},
             )
         if len(text) > _MAX_OUTPUT_CHARS:
-            text = text[:_MAX_OUTPUT_CHARS] + "\n[output truncated]"
+            from aura.core.output_truncate import truncate_chars
+
+            text = truncate_chars(text, _MAX_OUTPUT_CHARS)
         return _result(
             request_id,
             {"content": [{"type": "text", "text": text}], "isError": False},

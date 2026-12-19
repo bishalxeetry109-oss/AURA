@@ -21,7 +21,7 @@ from aura.ui.qt import (
     Signal,
 )
 from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
-from aura.ui.widgets.diff_view import DiffView, diff_lines
+from aura.ui.widgets.diff_view import DiffView, Hunk, apply_hunks, diff_hunks, diff_lines
 from aura.ui.widgets.primitives import SectionHeader
 
 
@@ -41,6 +41,8 @@ class ChangesPanel(QWidget):
         self.tracker = AgentChangeTracker(storage)
         self._records: list[AgentChangeRecord] = []
         self._tokens = DEFAULT_TOKENS
+        self._current_hunks: list[Hunk] = []
+        self._hunk_decisions: dict[int, bool] = {}
         self._build_ui()
         self.apply_theme(self._tokens)
         self.refresh()
@@ -103,6 +105,13 @@ class ChangesPanel(QWidget):
         self.diff.setMaximumHeight(16777215)
         self.diff.setVisible(True)
         bottom_layout.addWidget(self.diff, 1)
+
+        self.hunk_review = QWidget()
+        hunk_layout = QVBoxLayout(self.hunk_review)
+        hunk_layout.setContentsMargins(0, 6, 0, 0)
+        hunk_layout.setSpacing(4)
+        self.hunk_review.setVisible(False)
+        bottom_layout.addWidget(self.hunk_review)
 
         actions = QHBoxLayout()
         actions.setSpacing(8)
@@ -171,6 +180,9 @@ class ChangesPanel(QWidget):
 
     def _on_selection_changed(self, current: QListWidgetItem | None, _previous: QListWidgetItem | None) -> None:
         record = current.data(Qt.ItemDataRole.UserRole) if current is not None else None
+        self._current_hunks = []
+        self._hunk_decisions = {}
+        self._clear_hunk_review()
         if not isinstance(record, AgentChangeRecord):
             self.summary.setText("")
             self.diff.clear()
@@ -192,6 +204,68 @@ class ChangesPanel(QWidget):
             f"{additions} additions · {deletions} deletions · {record.status}"
         )
         self.diff.set_diff(old, new)
+        self._build_hunk_review(old, new)
+
+    def _clear_hunk_review(self) -> None:
+        while self.hunk_review.layout().count():
+            child = self.hunk_review.layout().takeAt(0)
+            widget = child.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+    def _build_hunk_review(self, old: str, new: str) -> None:
+        self._clear_hunk_review()
+        layout = self.hunk_review.layout()
+        hunks = diff_hunks(old, new)
+        real_hunks = [h for h in hunks if h.lines]
+        self._current_hunks = real_hunks
+        if len(real_hunks) <= 1:
+            self.hunk_review.setVisible(False)
+            return
+        self.hunk_review.setVisible(True)
+        for idx, hunk in enumerate(real_hunks):
+            row = QWidget()
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.setSpacing(6)
+            label = QLabel(f"Hunk {idx + 1}: {hunk.header}")
+            label.setObjectName("mutedLabel")
+            accept_btn = QPushButton("Accept")
+            accept_btn.setObjectName("compactButton")
+            accept_btn.setProperty("primary", True)
+            reject_btn = QPushButton("Reject")
+            reject_btn.setObjectName("compactButton")
+            reject_btn.setProperty("danger", True)
+            accept_btn.clicked.connect(lambda checked, i=idx: self._set_hunk_decision(i, True))
+            reject_btn.clicked.connect(lambda checked, i=idx: self._set_hunk_decision(i, False))
+            row_layout.addWidget(label, 1)
+            row_layout.addWidget(accept_btn)
+            row_layout.addWidget(reject_btn)
+            layout.addWidget(row)
+        apply_btn = QPushButton("Apply Accepted Hunks")
+        apply_btn.setObjectName("compactButton")
+        apply_btn.setProperty("primary", True)
+        apply_btn.clicked.connect(self.apply_accepted_hunks)
+        layout.addWidget(apply_btn)
+
+    def _set_hunk_decision(self, idx: int, accept: bool) -> None:
+        self._hunk_decisions[idx] = accept
+
+    def apply_accepted_hunks(self) -> None:
+        record = self._selected_record()
+        if record is None or not self.project_root:
+            return
+        accepted = {i for i, v in self._hunk_decisions.items() if v}
+        old = record.original_content or ""
+        if record.change_type == "created":
+            old = ""
+        reconstructed = apply_hunks(old, self._current_hunks, accepted)
+        ok, error = self.tracker.apply_hunks(record, reconstructed, Path(self.project_root))
+        if not ok:
+            QMessageBox.warning(self, "Cannot Apply Hunks", error)
+            return
+        self.refresh()
+        self.changes_changed.emit()
 
     def open_selected(self) -> None:
         record = self._selected_record()
@@ -201,6 +275,8 @@ class ChangesPanel(QWidget):
     def accept_selected(self) -> None:
         record = self._selected_record()
         if record is not None and self.tracker.accept(record):
+            self._current_hunks = []
+            self._hunk_decisions = {}
             self.refresh()
             self.changes_changed.emit()
 
@@ -211,6 +287,8 @@ class ChangesPanel(QWidget):
         ok, error = self.tracker.reject(record, Path(self.project_root))
         if not ok:
             QMessageBox.warning(self, "Cannot Reject Change", error)
+        self._current_hunks = []
+        self._hunk_decisions = {}
         self.refresh()
         self.changes_changed.emit()
 

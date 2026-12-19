@@ -27,6 +27,16 @@ class GitStatus:
     entries: list[GitStatusEntry] = field(default_factory=list)
 
 
+@dataclass
+class GitWorktree:
+    path: str
+    head: str = ""
+    branch: str = ""
+    bare: bool = False
+    locked: bool = False
+    detached: bool = False
+
+
 class GitAdapter:
     def __init__(self, cwd: str | Path) -> None:
         self.cwd = Path(cwd)
@@ -228,3 +238,68 @@ class GitAdapter:
         self._ensure_repo()
         args = ["push"] if not remote else ["push", remote]
         self._run(args)
+
+    # -- worktrees (parallel per-task checkouts) -------------------------
+    def worktrees(self) -> list[GitWorktree]:
+        self._ensure_repo()
+        proc = self._run(["worktree", "list", "--porcelain"])
+        out: list[GitWorktree] = []
+        current: GitWorktree | None = None
+        for line in proc.stdout.splitlines():
+            if line.startswith("worktree "):
+                if current is not None:
+                    out.append(current)
+                current = GitWorktree(path=line[len("worktree ") :].strip())
+            elif current is None:
+                continue
+            elif line.startswith("HEAD "):
+                current.head = line[len("HEAD ") :].strip()
+            elif line.startswith("branch "):
+                ref = line[len("branch ") :].strip()
+                current.branch = ref[len("refs/heads/") :] if ref.startswith("refs/heads/") else ref
+            elif line == "bare":
+                current.bare = True
+            elif line == "detached":
+                current.detached = True
+            elif line.startswith("locked"):
+                current.locked = True
+        if current is not None:
+            out.append(current)
+        return out
+
+    def add_worktree(self, path: str | Path, branch: str | None = None, *, create_branch: bool = True) -> str:
+        """Create a linked worktree at ``path``; new branch unless told otherwise."""
+        self._ensure_repo()
+        target = Path(path)
+        args = ["worktree", "add"]
+        if branch:
+            if create_branch:
+                args += ["-b", branch, str(target)]
+            else:
+                args += [str(target), branch]
+        else:
+            args.append(str(target))
+        self._run(args, timeout=120)
+        return str(target)
+
+    def remove_worktree(self, path: str | Path, *, force: bool = False, delete_branch: bool = False) -> None:
+        """Remove a linked worktree; optionally delete its branch afterwards."""
+        self._ensure_repo()
+        branch = ""
+        if delete_branch:
+            match = next((w for w in self.worktrees() if Path(w.path) == Path(path)), None)
+            branch = match.branch if match else ""
+        args = ["worktree", "remove"]
+        if force:
+            args.append("--force")
+        args.append(str(path))
+        self._run(args, timeout=120)
+        if branch:
+            try:
+                self._run(["branch", "-D", branch])
+            except GitError:
+                pass  # worktree is gone; an unmerged branch may remain by design
+
+    def prune_worktrees(self) -> None:
+        self._ensure_repo()
+        self._run(["worktree", "prune"])
