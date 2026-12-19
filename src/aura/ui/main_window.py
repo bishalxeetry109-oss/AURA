@@ -482,7 +482,8 @@ class MainWindow(QMainWindow):
         rail.setFixedWidth(PANEL["rail"])
         rail_layout = rail.layout()
         if rail_layout is not None:
-            rail_layout.setContentsMargins(4, 8, 4, 8)
+            rail_layout.setContentsMargins(4, 6, 4, 6)
+            rail_layout.setSpacing(4)
         self.addToolBar(Qt.ToolBarArea.LeftToolBarArea, rail)
         self.nav_rail = rail
         self._rail_buttons: dict[str, QToolButton] = {}
@@ -496,7 +497,6 @@ class MainWindow(QMainWindow):
         def add_button(label: str, glyph: str, tip: str, key: str) -> None:
             btn = QToolButton()
             btn.setObjectName("railButton")
-            # D7: icon-only rail — glyph only, label lives in the tooltip.
             btn.setText(glyph)
             btn.setToolTip(tip)
             btn.setAccessibleName(tip)
@@ -524,7 +524,7 @@ class MainWindow(QMainWindow):
         logo.setObjectName("railLogo")
         logo.setText("K")
         logo.setToolTip(f"{APP_DISPLAY_NAME} — Agent workspace")
-        logo.setFixedSize(34, 34)
+        logo.setFixedSize(28, 28)
         logo.clicked.connect(lambda: self._select_workspace("agent"))
         rail.addWidget(logo)
 
