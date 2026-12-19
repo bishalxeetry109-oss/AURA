@@ -43,21 +43,21 @@ def test_tokens_for_unknown_theme_is_dark() -> None:
 
 
 def test_design_palette_contract() -> None:
-    """The Qoder-style palette (neutral charcoal + indigo accent) must stay stable."""
-    assert DARK["bg"] == "#14161c"
-    assert DARK["sidebar"] == "#181b22"
-    assert DARK["panel"] == "#1d212b"
-    assert DARK["surface_alt"] == "#262b37"
-    assert DARK["surface_hover"] == "#2f3542"
-    assert DARK["accent"] == "#4f6bf7"
-    assert DARK["accent_soft"] == "#7d94ff"
-    assert DARK["success"] == "#2fbf71"
-    assert DARK["warning"] == "#f0b23e"
-    assert DARK["error"] == "#ef6464"
+    """The default near-black palette (Cursor-inspired) must stay stable."""
+    assert DARK["bg"] == "#0f1115"
+    assert DARK["sidebar"] == "#13151b"
+    assert DARK["panel"] == "#181a1f"
+    assert DARK["surface_alt"] == "#1f222a"
+    assert DARK["surface_hover"] == "#242731"
+    assert DARK["accent"] == "#3b82f6"
+    assert DARK["accent_soft"] == "#5b9bf7"
+    assert DARK["success"] == "#1f8a65"
+    assert DARK["warning"] == "#d9a441"
+    assert DARK["error"] == "#cf2d56"
     assert DARK["text"] == "#e9ebf1"
-    assert DARK["text_muted"] == "#9aa3b4"
-    assert DARK["text_faint"] == "#626b7d"
-    assert DARK["border"] == "#2d3340"
+    assert DARK["text_muted"] == "#8b8e96"
+    assert DARK["text_faint"] == "#5c5f66"
+    assert DARK["border"] == "#2a2d33"
     # Light theme mirrors every required key with a different value.
     for key in ("bg", "sidebar", "panel", "text", "border", "accent"):
         assert key in LIGHT
@@ -65,9 +65,9 @@ def test_design_palette_contract() -> None:
 
 
 def test_bevel_depth_tokens_match_web_depth_system() -> None:
-    """Bevel elevation tokens stay subtle for the flat Qoder chrome."""
-    assert DARK["bevel_top"] == "rgba(255, 255, 255, 0.05)"
-    assert DARK["bevel_bottom"] == "rgba(0, 0, 0, 0.30)"
+    """Bevel elevation tokens stay subtle for the flat near-black chrome."""
+    assert DARK["bevel_top"] == "rgba(255, 255, 255, 0.03)"
+    assert DARK["bevel_bottom"] == "rgba(0, 0, 0, 0.20)"
     assert LIGHT["bevel_top"] == "rgba(255, 255, 255, 0.90)"
     assert LIGHT["bevel_bottom"] == "rgba(15, 23, 42, 0.05)"
 
@@ -86,13 +86,13 @@ def test_cursor_theme_contract() -> None:
     """The Cursor IDE palette: near-black, off-white, one blue AI accent."""
     assert "cursor" in THEMES
     assert tokens_for("cursor") is CURSOR
-    assert CURSOR["bg"] == "#14161a"
+    assert CURSOR["bg"] == "#0e1014"
     assert CURSOR["text"] == "#ececec"
     assert CURSOR["accent"] == "#3b82f6"
     assert CURSOR["success"] == "#1f8a65"
     assert CURSOR["error"] == "#cf2d56"
-    # Flat elevation vs the 3D Qoder chrome.
-    assert CURSOR["bevel_top"] == "rgba(255, 255, 255, 0.03)"
+    # Flat elevation with a tighter bevel than the dark theme.
+    assert CURSOR["bevel_top"] == "rgba(255, 255, 255, 0.02)"
     assert CURSOR["bevel_top"] != DARK["bevel_top"]
     qss = build_qss("cursor")
     assert CURSOR["bg"] in qss

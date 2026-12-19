@@ -1573,6 +1573,9 @@ class MainWindow(QMainWindow):
         self.state.events.status_message.connect(self.statusBar().showMessage)
         self.chat_panel.run_finished.connect(self.refresh_usage_indicator)
         self.chat_panel.run_finished.connect(self.git_panel.refresh)
+        self.chat_panel.open_git_requested.connect(
+            lambda _=None: self._select_workspace("git")
+        )
         self.chat_panel.run_finished.connect(self.explorer_panel.refresh_git)
         self.chat_panel.run_finished.connect(self._refresh_open_editors)
         self.chat_panel.activity.connect(self._on_agent_activity)

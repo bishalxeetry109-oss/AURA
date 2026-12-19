@@ -259,8 +259,8 @@ class ThemeUpgradeContractTests(unittest.TestCase):
     def test_dark_contract_and_refined_card_qss(self) -> None:
         from aura.ui.theme.tokens import FONT_STACK, theme_contract
 
-        self.assertEqual(DARK["bg"], "#14161c")
-        self.assertEqual(DARK["accent"], "#4f6bf7")
+        self.assertEqual(DARK["bg"], "#0f1115")
+        self.assertEqual(DARK["accent"], "#3b82f6")
         self.assertNotEqual(LIGHT["bg"], DARK["bg"])
         self.assertIn("Segoe UI", FONT_STACK)
         self.assertIn("Segoe UI", theme_contract()["fonts"]["ui"])

@@ -54,6 +54,7 @@ from aura.ui.qt import (
     QCheckBox,
     QColor,
     QComboBox,
+    QDesktopServices,
     QDoubleSpinBox,
     QDragEnterEvent,
     QDropEvent,
@@ -78,6 +79,7 @@ from aura.ui.qt import (
     QThreadPool,
     QTimer,
     QToolButton,
+    QUrl,
     QVBoxLayout,
     QWidget,
     Signal,
@@ -1491,6 +1493,9 @@ def _format_token_count(count: int) -> str:
 class ChatPanel(QWidget):
     # Emitted after a run completes so the shell can refresh token/cost totals.
     run_finished = Signal()
+    # Emitted when the chat footer's Git pill is clicked so the shell can
+    # open the Git panel for the active workspace.
+    open_git_requested = Signal()
     agent_changes_updated = Signal()
     agent_files_changed = Signal(object)
     # Real agent events for the execution timeline: (phase, title, detail).
@@ -1571,6 +1576,10 @@ class ChatPanel(QWidget):
         self._role_models: dict[str, str] = {}
         self._active_role: str = ""
         self._build_ui()
+        self.state.events.workspace_opened.connect(
+            lambda _root: QTimer.singleShot(0, self._refresh_git_strip)
+        )
+        self.run_finished.connect(self._refresh_git_strip)
         self._timer = QTimer(self)
         self._timer.setInterval(1000)
         self._timer.timeout.connect(self._update_elapsed)
@@ -1833,19 +1842,36 @@ class ChatPanel(QWidget):
         self.permission_combo.currentIndexChanged.connect(self._on_permission_mode_changed)
         tbl.addWidget(self.permission_combo)
 
-        # Git strip — branch name + dirty count, one-click commit of agent changes.
-        self.git_strip_label = QLabel("git —")
-        self.git_strip_label.setObjectName("kali-chip-3d")
-        self.git_strip_label.setToolTip("Git branch and dirty-file count")
-        self.git_strip_label.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.git_strip_label.setVisible(False)
-        self.git_strip_label.mousePressEvent = lambda _e: self._commit_agent_changes()  # noqa: N802
-        tbl.addWidget(self.git_strip_label)
+        # Workspace footer — local project and Git state shown below the
+        # composer, matching the chat shell's status strip.
+        self.workspace_footer = QFrame()
+        self.workspace_footer.setObjectName("chatWorkspaceFooter")
+        self.workspace_footer.setMinimumHeight(30)
+        footer_lay = QHBoxLayout(self.workspace_footer)
+        footer_lay.setContentsMargins(4, 3, 4, 3)
+        footer_lay.setSpacing(2)
+
+        self.project_pill = QToolButton()
+        self.project_pill.setObjectName("chatFooterPill")
+        self.project_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.project_pill.setToolTip("Open the local project folder")
+        self.project_pill.clicked.connect(self._open_project_folder)
+        footer_lay.addWidget(self.project_pill)
+
+        footer_lay.addStretch(1)
+
+        self.git_pill = QToolButton()
+        self.git_pill.setObjectName("chatFooterPill")
+        self.git_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.git_pill.setToolTip("Git branch and working-tree changes")
+        self.git_pill.clicked.connect(lambda: self.open_git_requested.emit())
+        footer_lay.addWidget(self.git_pill)
 
         self._git_refresh_timer = QTimer(self)
         self._git_refresh_timer.setInterval(10000)
         self._git_refresh_timer.timeout.connect(self._refresh_git_strip)
         self._git_refresh_timer.start()
+        self._refresh_git_strip()
 
         # Right side of the pill row: workspace graph, export, params.
         tbl.addStretch(1)
@@ -2177,8 +2203,9 @@ class ChatPanel(QWidget):
         # Kilo composer: model/mode selector pills live inside the same
         # rounded card, under the input row.
         composer_layout.addWidget(selector_row)
-
         wrapper_layout.addWidget(composer)
+        wrapper_layout.addWidget(self.workspace_footer)
+
         layout.addWidget(composer_wrapper, 0, Qt.AlignmentFlag.AlignHCenter)
 
         # Selector row + params bar sit directly under the composer.
@@ -2640,34 +2667,47 @@ class ChatPanel(QWidget):
             self._update_placeholder()
 
     def _refresh_git_strip(self) -> None:
-        """Update the git strip with branch name and dirty-file count."""
-        if not hasattr(self, "git_strip_label"):
+        """Update the workspace footer with project name and Git state."""
+        if not hasattr(self, "git_pill"):
             return
         root = self.state.workspace.root
         if root is None:
-            self.git_strip_label.setText("git —")
-            self.git_strip_label.setVisible(False)
+            self.project_pill.setText("⌂ Local project  —")
+            self.project_pill.setToolTip("Open a workspace to see its folder.")
+            self.git_pill.setText("⎇ Git  —")
+            self.git_pill.setToolTip("Open a Git repository to see its branch.")
             return
+        name = Path(root).name or str(root)
+        self.project_pill.setText(f"⌂ Local project  {name}")
+        self.project_pill.setToolTip(str(root))
         try:
             git = GitAdapter(str(root))
             if not git.is_repo():
-                self.git_strip_label.setText("git (no repo)")
-                self.git_strip_label.setVisible(True)
+                self.git_pill.setText("⎇ Git  no repo")
+                self.git_pill.setToolTip(f"{root}\nNot a Git repository")
                 return
             status = git.status()
-            branch = status.branch or "main"
+            branch = status.branch or "HEAD"
+            if branch.lower().startswith("no commits yet"):
+                branch = branch.rsplit(" on ", 1)[-1] or "HEAD"
             dirty = len(status.entries)
+            text = f"⎇ Git  {branch}"
             if dirty:
-                self.git_strip_label.setText(f"git {branch} · {dirty}")
-            else:
-                self.git_strip_label.setText(f"git {branch}")
-            self.git_strip_label.setToolTip(
-                f"Branch: {branch}\nDirty files: {dirty}\nClick to commit agent changes"
+                text += f" · {dirty}"
+            self.git_pill.setText(text)
+            self.git_pill.setToolTip(
+                f"Branch: {branch}\nDirty files: {dirty}\nClick to open the Git panel"
             )
-            self.git_strip_label.setVisible(True)
         except Exception:
-            self.git_strip_label.setText("git —")
-            self.git_strip_label.setVisible(False)
+            self.git_pill.setText("⎇ Git  unavailable")
+            self.git_pill.setToolTip(f"Could not read Git status for {root}")
+
+    def _open_project_folder(self) -> None:
+        root = self.state.workspace.root
+        if root is None:
+            self._set_status("Open a workspace first")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(root)))
 
     def _commit_agent_changes(self) -> None:
         """Stage and commit all agent change-tracker records."""
