@@ -3,9 +3,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from aura.ui.qt import QFileDialog, QMessageBox, Qt, QTabWidget, QWidget, Signal
+from aura.ui.qt import QFileDialog, QMessageBox, QSize, Qt, QTabWidget, QWidget, Signal
 from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
 from aura.ui.widgets.code_editor import CodeEditor
+from aura.ui.widgets.file_icons import file_icon
 
 
 class EditorTabs(QTabWidget):
@@ -26,6 +27,7 @@ class EditorTabs(QTabWidget):
         self.setMovable(True)
         self.setDocumentMode(True)
         self.setElideMode(Qt.TextElideMode.ElideMiddle)
+        self.tabBar().setIconSize(QSize(16, 16))
         self.tabCloseRequested.connect(self.close_tab)
         self.currentChanged.connect(self._on_current_changed)
 
@@ -61,6 +63,7 @@ class EditorTabs(QTabWidget):
         self._apply_preferences(editor)
         self._wire_editor(editor)
         index = self.addTab(editor, Path(normalized).name)
+        self.setTabIcon(index, file_icon(normalized, 16))
         self.setCurrentIndex(index)
         self.setTabToolTip(index, normalized)
         self.current_file_changed.emit(normalized)
@@ -73,6 +76,7 @@ class EditorTabs(QTabWidget):
         self._apply_preferences(editor)
         self._wire_editor(editor)
         index = self.addTab(editor, "Untitled")
+        self.setTabIcon(index, file_icon("Untitled", 16))
         self.setCurrentIndex(index)
         return editor
 
@@ -109,6 +113,35 @@ class EditorTabs(QTabWidget):
 
     def _editors(self) -> list[CodeEditor]:
         return [self.widget(i) for i in range(self.count()) if isinstance(self.widget(i), CodeEditor)]
+
+    def workspace_diagnostics(self, *, limit: int = 40) -> list[dict]:
+        """Aggregate LSP diagnostics across all open editors.
+
+        Returns dicts with ``path``, 1-based ``line``/``column``, ``severity``
+        (LSP: 1=error, 2=warning, 3=info, 4=hint), ``message`` and ``source``.
+        Errors sort before warnings/infos.
+        """
+        out: list[dict] = []
+        for editor in self._editors():
+            path = editor.path or ""
+            for diag in editor.lsp_diagnostics():
+                out.append({"path": path, **diag})
+        out.sort(key=lambda d: (d["severity"] != 1, d["path"], d["line"]))
+        return out[:limit]
+
+    def workspace_diagnostics_text(self, *, limit: int = 40, max_chars: int = 4000) -> str:
+        """Render aggregated LSP diagnostics as compact text for prompts."""
+        rows = self.workspace_diagnostics(limit=limit)
+        if not rows:
+            return ""
+        sev_names = {1: "error", 2: "warning", 3: "info", 4: "hint"}
+        lines = [
+            f"{r['path']}:{r['line']}:{r['column']} "
+            f"{sev_names.get(r['severity'], 'info')}: {r['message']}"
+            for r in rows
+        ]
+        text = "\n".join(lines)
+        return text[:max_chars]
 
     # -- close / save --------------------------------------------------
     def close_tab(self, index: int) -> None:

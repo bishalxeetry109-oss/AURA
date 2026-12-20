@@ -85,8 +85,8 @@ class SessionRow(QWidget):
         self.setProperty("active", "true" if record.id == active_id else "false")
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(4, 5, 6, 5)
-        layout.setSpacing(6)
+        layout.setContentsMargins(3, 3, 6, 3)
+        layout.setSpacing(4)
 
         self.accent = QFrame()
         self.accent.setObjectName("sessionAccent")
@@ -100,7 +100,7 @@ class SessionRow(QWidget):
         title = QLabel(record.title or "Untitled session")
         title.setObjectName("sessionTitle")
         title.setWordWrap(True)
-        title.setMaximumHeight(32)
+        title.setMaximumHeight(26)
         content.addWidget(title)
 
         meta = f"{record.mode or 'agent'} · {len(record.messages or [])} msg" 
@@ -188,8 +188,8 @@ class SessionsSidebar(QWidget):
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 8, 8)
-        layout.setSpacing(8)
+        layout.setContentsMargins(8, 6, 6, 4)
+        layout.setSpacing(5)
 
         header = QHBoxLayout()
         header.setSpacing(4)
@@ -203,7 +203,7 @@ class SessionsSidebar(QWidget):
         header.addWidget(self.count_label)
         layout.addLayout(header)
 
-        self.new_button = QPushButton("＋  New chat")
+        self.new_button = QPushButton("+  New chat")
         self.new_button.setObjectName("sessionsNewButton")
         self.new_button.setToolTip("New chat (Ctrl+N)")
         self.new_button.clicked.connect(self.new_session_requested.emit)
@@ -225,13 +225,13 @@ class SessionsSidebar(QWidget):
         self.scroll.setObjectName("sessionsScroll")
         self.scroll_layout = QVBoxLayout(self.scroll)
         self.scroll_layout.setContentsMargins(0, 0, 0, 0)
-        self.scroll_layout.setSpacing(6)
+        self.scroll_layout.setSpacing(4)
         self.scroll_layout.addStretch(1)
 
         self.container = QWidget()
         self.container_layout = QVBoxLayout(self.container)
         self.container_layout.setContentsMargins(0, 0, 0, 0)
-        self.container_layout.setSpacing(6)
+        self.container_layout.setSpacing(4)
         self.scroll_layout.insertWidget(0, self.container, 1)
 
         self.empty_label = QLabel("No sessions yet.")
@@ -337,8 +337,8 @@ class SessionsSidebar(QWidget):
         for name in groups:
             section = QWidget()
             section_layout = QVBoxLayout(section)
-            section_layout.setContentsMargins(0, 4, 0, 0)
-            section_layout.setSpacing(2)
+            section_layout.setContentsMargins(0, 2, 0, 0)
+            section_layout.setSpacing(1)
             heading = QLabel(name.upper())
             heading.setObjectName("sessionsSectionLabel")
             section_layout.addWidget(heading)

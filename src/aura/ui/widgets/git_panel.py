@@ -104,7 +104,7 @@ class GitPanel(QWidget):
 
         self.status_label = QLabel("No git repository")
         self.status_label.setObjectName("gitStatusLine")
-        self.status_label.setContentsMargins(12, 0, 12, 4)
+        self.status_label.setContentsMargins(8, 0, 8, 2)
         layout.addWidget(self.status_label)
 
         splitter = QSplitter(self)
@@ -146,8 +146,8 @@ class GitPanel(QWidget):
         row = QWidget()
         row.setObjectName("gitBranchRow")
         row_layout = QHBoxLayout(row)
-        row_layout.setContentsMargins(12, 6, 12, 2)
-        row_layout.setSpacing(4)
+        row_layout.setContentsMargins(8, 4, 8, 2)
+        row_layout.setSpacing(3)
 
         branch_glyph = QLabel("⎇")
         branch_glyph.setObjectName("gitBranchGlyph")
@@ -176,8 +176,8 @@ class GitPanel(QWidget):
         box = QWidget()
         box.setObjectName("gitCommitBox")
         box_layout = QVBoxLayout(box)
-        box_layout.setContentsMargins(12, 4, 12, 4)
-        box_layout.setSpacing(6)
+        box_layout.setContentsMargins(8, 3, 8, 3)
+        box_layout.setSpacing(4)
 
         self.commit_input = QLineEdit()
         self.commit_input.setObjectName("gitCommitInput")
@@ -187,7 +187,7 @@ class GitPanel(QWidget):
 
         actions = QHBoxLayout()
         actions.setContentsMargins(0, 0, 0, 0)
-        actions.setSpacing(6)
+        actions.setSpacing(4)
         stage_all_btn = QPushButton("Stage All")
         stage_all_btn.setObjectName("compactButton")
         stage_all_btn.setProperty("secondary", True)
@@ -225,8 +225,8 @@ class GitPanel(QWidget):
         row = QWidget()
         row.setObjectName("gitBranchToolsRow")
         row_layout = QHBoxLayout(row)
-        row_layout.setContentsMargins(12, 0, 12, 6)
-        row_layout.setSpacing(6)
+        row_layout.setContentsMargins(8, 0, 8, 4)
+        row_layout.setSpacing(4)
         self.new_branch_input = QLineEdit()
         self.new_branch_input.setObjectName("gitNewBranchInput")
         self.new_branch_input.setPlaceholderText("New branch / worktree name…")
@@ -268,12 +268,13 @@ class GitPanel(QWidget):
         layout.setSpacing(0)
 
         toggle_row = QWidget()
+        toggle_row.setObjectName("gitHistoryHeader")
         toggle_layout = QHBoxLayout(toggle_row)
-        toggle_layout.setContentsMargins(12, 4, 12, 4)
-        toggle_layout.setSpacing(6)
+        toggle_layout.setContentsMargins(8, 1, 8, 1)
+        toggle_layout.setSpacing(4)
         self.history_toggle = QToolButton()
-        self.history_toggle.setObjectName("ghostButton")
-        self.history_toggle.setText("History")
+        self.history_toggle.setObjectName("explorerSectionHeader")
+        self.history_toggle.setText("HISTORY")
         self.history_toggle.setCheckable(True)
         self.history_toggle.setChecked(True)
         self.history_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
@@ -307,7 +308,7 @@ class GitPanel(QWidget):
         self.diff_view.setStyleSheet(
             f"QPlainTextEdit {{ background:{tokens['editor_bg']}; color:{tokens['text']}; "
             f"border:1px solid {tokens['border_subtle'] if 'border_subtle' in tokens else tokens['border']}; "
-            f"border-radius:8px; padding:8px; }}"
+            f"border-radius:6px; padding:6px; }}"
         )
         if hasattr(self, "_diff_highlighter"):
             self._diff_highlighter.set_tokens(tokens)
@@ -478,13 +479,13 @@ class GitPanel(QWidget):
                     unstaged_items.append(self._status_item(e, staged=False))
                 self._unstaged_paths.append(e.path)
         if staged_items:
-            root = self._group_item(f"Staged Changes ({len(staged_items)})")
+            root = self._group_item(f"STAGED CHANGES ({len(staged_items)})")
             for child in staged_items:
                 root.addChild(child)
             self.tree.addTopLevelItem(root)
             root.setExpanded(True)
         if unstaged_items:
-            root = self._group_item(f"Changes ({len(unstaged_items)})")
+            root = self._group_item(f"CHANGES ({len(unstaged_items)})")
             for child in unstaged_items:
                 root.addChild(child)
             self.tree.addTopLevelItem(root)

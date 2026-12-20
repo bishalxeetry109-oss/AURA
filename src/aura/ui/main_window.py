@@ -19,11 +19,15 @@ from aura.ui.qt import (
     QAction,
     QActionGroup,
     QApplication,
+    QByteArray,
     QDialog,
     QDockWidget,
     QFileDialog,
+    QFileSystemWatcher,
     QFrame,
     QHBoxLayout,
+    QIcon,
+    QImage,
     QInputDialog,
     QKeySequence,
     QLabel,
@@ -31,6 +35,9 @@ from aura.ui.qt import (
     QMenu,
     QMessageBox,
     QObject,
+    QPainter,
+    QPixmap,
+    QRectF,
     QRunnable,
     QStackedWidget,
     Qt,
@@ -44,6 +51,14 @@ from aura.ui.qt import (
     QWidget,
     Signal,
 )
+
+try:
+    from PySide6.QtSvg import QSvgRenderer  # type: ignore
+except Exception:  # pragma: no cover - PyQt6 fallback
+    try:
+        from PyQt6.QtSvg import QSvgRenderer  # type: ignore
+    except Exception:
+        QSvgRenderer = None  # type: ignore
 from aura.ui.theme.tokens import LAYOUT, PANEL, build_qss, resolve_theme, tokens_for
 from aura.ui.widgets.activity_panel import ActivityPanel
 from aura.ui.widgets.automation_panel import AutomationPanel
@@ -66,6 +81,95 @@ from aura.ui.widgets.spatial_map import SpatialArchitectureWidget
 from aura.ui.widgets.terminal_panel import TerminalPanel
 
 _PROVIDER_HEALTH_TIMEOUT_SECONDS = 8.0
+
+# VS Code-style outline icons (Feather-style 24x24 stroke paths) rendered to
+# QIcons and tinted with the theme's muted text color.
+_RAIL_ICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
+    'stroke="{color}" stroke-width="2" stroke-linecap="round" '
+    'stroke-linejoin="round">{body}</svg>'
+)
+_RAIL_ICONS: dict[str, str] = {
+    # Agent chat (message circle)
+    "agent": (
+        '<path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 '
+        '8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 '
+        '8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>'
+    ),
+    # Explorer (file with folded corner)
+    "files": (
+        '<path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/>'
+        '<polyline points="13 2 13 9 20 9"/>'
+    ),
+    # Search (magnifier)
+    "search": (
+        '<circle cx="11" cy="11" r="8"/>'
+        '<line x1="21" y1="21" x2="16.65" y2="16.65"/>'
+    ),
+    # Git (branch)
+    "git": (
+        '<line x1="6" y1="3" x2="6" y2="15"/>'
+        '<circle cx="18" cy="6" r="3"/>'
+        '<circle cx="6" cy="18" r="3"/>'
+        '<path d="M18 9a9 9 0 0 1-9 9"/>'
+    ),
+    # Plan (clipboard with check)
+    "plan": (
+        '<path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/>'
+        '<rect x="8" y="2" width="8" height="4" rx="1" ry="1"/>'
+        '<path d="M9 12.5l2 2 4-4.5"/>'
+    ),
+    # Models (cpu)
+    "models": (
+        '<rect x="4" y="4" width="16" height="16" rx="2"/>'
+        '<rect x="9" y="9" width="6" height="6"/>'
+        '<line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/>'
+        '<line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/>'
+        '<line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/>'
+        '<line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/>'
+    ),
+    # History (clock)
+    "history": (
+        '<circle cx="12" cy="12" r="10"/>'
+        '<polyline points="12 6 12 12 16 14"/>'
+    ),
+    # Command palette (⌘)
+    "palette": (
+        '<path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/>'
+    ),
+    # Theme cycle (moon)
+    "theme": '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>',
+    # Privacy (shield)
+    "privacy": '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
+    # Settings (gear)
+    "settings": (
+        '<circle cx="12" cy="12" r="3"/>'
+        '<path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>'
+    ),
+}
+# Text fallbacks used only if SVG rendering is unavailable.
+_RAIL_ICON_GLYPHS = {
+    "agent": "◈", "files": "▣", "search": "⌕", "git": "⑂", "plan": "☰",
+    "models": "◉", "history": "≡", "palette": "⌘", "theme": "◐",
+    "privacy": "⛨", "settings": "⚙",
+}
+
+
+def _rail_icon(name: str, color: str = "#8b8e96") -> QIcon:
+    """Render a named rail icon to a QIcon tinted ``color``."""
+    if QSvgRenderer is None:
+        return QIcon()
+    body = _RAIL_ICONS.get(name, "")
+    svg = _RAIL_ICON_SVG.replace("{color}", color).replace("{body}", body)
+    renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
+    if not renderer.isValid():
+        return QIcon()
+    image = QImage(48, 48, QImage.Format.Format_ARGB32)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    renderer.render(painter, QRectF(0, 0, 48, 48))
+    painter.end()
+    return QIcon(QPixmap.fromImage(image))
 
 
 class _ProviderHealthSignals(QObject):
@@ -158,6 +262,175 @@ class _IndexFileWorker(QRunnable):
             pass
 
 
+class _WatchIndexSignals(QObject):
+    done = Signal()
+
+
+class _WatchIndexWorker(QRunnable):
+    """Re-index symbols after external workspace changes.
+
+    ``paths`` lists changed files; an empty list means a directory-level
+    event where the exact file is unknown, so a full Merkle diff runs.
+    """
+
+    def __init__(self, root: str, paths: list[str]) -> None:
+        super().__init__()
+        self._root = root
+        self._paths = paths
+        self.signals = _WatchIndexSignals()
+
+    def run(self) -> None:
+        try:
+            from aura.core.config import data_dir
+            from aura.core.symbol_index import _LANG_BY_SUFFIX, SymbolIndex, _is_secret
+
+            index = SymbolIndex(data_dir() / "symbols.db")
+            base = Path(self._root).resolve()
+            if not self._paths:
+                index.index_merkle(base)
+            else:
+                touched = False
+                for raw in self._paths:
+                    path = Path(raw)
+                    if not path.is_absolute():
+                        path = base / raw
+                    if not path.exists():
+                        if index.remove_file(base, path):
+                            touched = True
+                        continue
+                    if path.suffix.lower() not in _LANG_BY_SUFFIX or _is_secret(path.name):
+                        continue
+                    if index.index_file(base, path, rebuild_fts=False):
+                        touched = True
+                if touched:
+                    index.rebuild_fts()
+        except Exception:
+            pass
+        finally:
+            self.signals.done.emit()
+
+
+_WATCH_MAX_DIRS = 800
+_WATCH_MAX_FILES = 2500
+
+
+class _WorkspaceWatcher(QObject):
+    """QFileSystemWatcher wrapper that reports debounced workspace changes.
+
+    The watcher is not recursive, so every non-ignored directory (capped) and
+    every indexable source file is subscribed. ``files_changed`` emits a list
+    of changed paths; an empty list means "rescan everything" (a directory
+    event where the exact entry is unknown).
+    """
+
+    files_changed = Signal(list)
+
+    def __init__(self, parent: QObject | None = None, *, debounce_ms: int = 400) -> None:
+        super().__init__(parent)
+        self._fs = QFileSystemWatcher(self)
+        self._fs.directoryChanged.connect(self._on_directory_changed)
+        self._fs.fileChanged.connect(self._on_file_changed)
+        self._root: Path | None = None
+        self._pending: set[str] = set()
+        self._pending_rescan = False
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(debounce_ms)
+        self._timer.timeout.connect(self._flush)
+
+    # -- public API ----------------------------------------------------
+    def watch(self, root) -> None:
+        self.stop()
+        base = Path(root).resolve()
+        if not base.is_dir():
+            return
+        self._root = base
+        self._add_tree(base)
+
+    def stop(self) -> None:
+        self._timer.stop()
+        self._pending.clear()
+        self._pending_rescan = False
+        watched = self._fs.files() + self._fs.directories()
+        if watched:
+            self._fs.removePaths(watched)
+        self._root = None
+
+    # -- internals -----------------------------------------------------
+    def _indexable(self, path: Path) -> bool:
+        from aura.core.symbol_index import _LANG_BY_SUFFIX, _is_secret
+
+        return (
+            path.is_file()
+            and path.suffix.lower() in _LANG_BY_SUFFIX
+            and not _is_secret(path.name)
+        )
+
+    def _add_tree(self, base: Path) -> None:
+        from aura.core.project_index import IGNORE_DIRS
+
+        dirs: list[Path] = []
+        files: list[Path] = []
+        stack = [base]
+        while stack and len(dirs) < _WATCH_MAX_DIRS and len(files) < _WATCH_MAX_FILES:
+            current = stack.pop()
+            try:
+                entries = sorted(current.iterdir(), key=lambda p: p.name)
+            except OSError:
+                continue
+            dirs.append(current)
+            for entry in entries:
+                if entry.is_dir():
+                    if entry.name not in IGNORE_DIRS and len(dirs) < _WATCH_MAX_DIRS:
+                        stack.append(entry)
+                elif len(files) < _WATCH_MAX_FILES and self._indexable(entry):
+                    files.append(entry)
+        paths = [str(p) for p in dirs] + [str(p) for p in files]
+        if paths:
+            self._fs.addPaths(paths)
+
+    def _on_directory_changed(self, path: str) -> None:
+        # A directory event does not identify the changed entry; schedule a
+        # Merkle rescan. Also pick up newly created subdirectories.
+        self._pending_rescan = True
+        self._arm_timer()
+        changed = Path(path)
+        if self._root is not None and changed.is_dir():
+            try:
+                for child in changed.iterdir():
+                    if child.is_dir() and str(child) not in self._fs.directories():
+                        self._add_tree(child)
+                        break
+            except OSError:
+                pass
+
+    def _on_file_changed(self, path: str) -> None:
+        target = Path(path)
+        if not target.exists():
+            self._pending.add(path)
+        elif self._root is not None and self._indexable(target):
+            self._pending.add(path)
+            # Some platforms drop file watches after a modification.
+            if path not in self._fs.files():
+                self._fs.addPath(path)
+        self._arm_timer()
+
+    def _arm_timer(self) -> None:
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def _flush(self) -> None:
+        if self._pending_rescan:
+            self._pending_rescan = False
+            self._pending.clear()
+            self.files_changed.emit([])
+            return
+        if self._pending:
+            paths = sorted(self._pending)
+            self._pending.clear()
+            self.files_changed.emit(paths)
+
+
 class _AutomationWorker(QObject):
     finished = Signal(object)
     failed = Signal(str)
@@ -180,6 +453,7 @@ class MainWindow(QMainWindow):
     # Emitted from worker threads when background scans finish.
     _workspace_index_ready = Signal()
     _reindex_finished = Signal(int)
+    _repo_rules_generated = Signal(str)
 
     def __init__(self, state: AppState) -> None:
         super().__init__()
@@ -198,6 +472,9 @@ class MainWindow(QMainWindow):
         self._workspace_index_pending: set[str] = set()
         self._reindex_quiet = False
         self._reindex_error = ""
+        self._workspace_watcher = _WorkspaceWatcher(self)
+        self._workspace_watcher.files_changed.connect(self._on_workspace_files_changed)
+        self._watch_index_worker: _WatchIndexWorker | None = None
         self.resize(state.config_service.config.window.width, state.config_service.config.window.height)
         if state.config_service.config.window.maximized:
             self.showMaximized()
@@ -210,6 +487,7 @@ class MainWindow(QMainWindow):
         self._connect_events()
         self._workspace_index_ready.connect(self._refresh_context)
         self._reindex_finished.connect(self._on_reindex_finished)
+        self._repo_rules_generated.connect(self._on_repo_rules_generated)
         self._apply_window_icon()
         self._apply_theme()
         self._apply_settings()
@@ -228,6 +506,30 @@ class MainWindow(QMainWindow):
             root = str(self.state.workspace.root or "")
             if root and path:
                 QThreadPool.globalInstance().start(_IndexFileWorker(root, path))
+        except Exception:
+            pass
+
+    def _on_workspace_files_changed(self, paths: list) -> None:
+        """External file change: incrementally re-index symbols in background."""
+        try:
+            root = str(self.state.workspace.root or "")
+            if not root or self._watch_index_worker is not None:
+                return
+            worker = _WatchIndexWorker(root, list(paths or []))
+            worker.signals.done.connect(self._on_watch_index_done)
+            self._watch_index_worker = worker
+            QThreadPool.globalInstance().start(worker)
+        except Exception:
+            pass
+
+    def _on_watch_index_done(self) -> None:
+        self._watch_index_worker = None
+        # Keep git/branch indicators fresh after external edits too.
+        try:
+            self._update_branch_label()
+            refresh = getattr(self.chat_panel, "_refresh_git_strip", None)
+            if callable(refresh):
+                refresh()
         except Exception:
             pass
 
@@ -308,7 +610,7 @@ class MainWindow(QMainWindow):
         self.git_panel = GitPanel(self)
         self.search_panel = SearchPanel(self)
         self.explorer_panel = ExplorerPanel(self.explorer, self.search_panel, self.git_panel, self)
-        self.chat_panel = ChatPanel(self.state, self)
+        self.chat_panel = ChatPanel(self.state, self, explorer_panel=self.explorer_panel)
         self.activity_panel = ActivityPanel(self)
         self.automation_panel = AutomationPanel(self.state, self)
         self.preview_panel = PreviewPanel(self)
@@ -468,11 +770,11 @@ class MainWindow(QMainWindow):
         return tb.geometry().contains(pos)
 
     def _build_rail(self) -> None:
-        """Web AppRail parity: logo, primary views, palette, utility buttons.
+        """VS Code-style activity bar: views on top, utilities at the bottom.
 
-        Top: Agent, Editor, Models, History and the command palette.
-        Middle: Files and Git dock toggles. Bottom: theme cycle, privacy
-        toggle and settings.
+        Top: app logo, the Agent workspace, the sidebar views (Files,
+        Search, Git, Plan) and the Models/History workspaces. Bottom:
+        command palette, theme cycle, privacy toggle and settings.
         """
         rail = QToolBar("Navigation", self)
         rail.setObjectName("navRail")
@@ -487,6 +789,8 @@ class MainWindow(QMainWindow):
         self.addToolBar(Qt.ToolBarArea.LeftToolBarArea, rail)
         self.nav_rail = rail
         self._rail_buttons: dict[str, QToolButton] = {}
+        self._rail_view_buttons: dict[str, QToolButton] = {}
+        self._rail_icon_buttons: list[QToolButton] = []
 
         def spacer() -> None:
             pad = QWidget()
@@ -494,28 +798,66 @@ class MainWindow(QMainWindow):
             pad.setFixedWidth(PANEL["rail"] - 10)
             rail.addWidget(pad)
 
-        def add_button(label: str, glyph: str, tip: str, key: str) -> None:
+        def separator() -> None:
+            sep = QFrame()
+            sep.setObjectName("railSeparator")
+            sep.setFixedSize(PANEL["rail"] - 18, 1)
+            rail.addWidget(sep)
+
+        def style_icon_button(btn: QToolButton, icon_name: str) -> None:
+            glyph = _RAIL_ICON_GLYPHS.get(icon_name, "")
+            icon = _rail_icon(icon_name, self._rail_icon_color())
+            if icon.isNull():
+                btn.setText(glyph)
+            else:
+                btn.setIcon(icon)
+                btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+                btn.setProperty("railIcon", icon_name)
+                self._rail_icon_buttons.append(btn)
+
+        def add_button(label: str, icon_name: str, tip: str, key: str) -> QToolButton:
             btn = QToolButton()
             btn.setObjectName("railButton")
-            btn.setText(glyph)
             btn.setToolTip(tip)
             btn.setAccessibleName(tip)
             btn.setAccessibleDescription(label)
             size = PANEL["rail_button"]
             btn.setFixedSize(size, size)
             btn.setCheckable(True)
+            btn.setAutoRaise(True)
+            style_icon_button(btn, icon_name)
             btn.clicked.connect(lambda _checked=False, k=key: self._select_workspace(k))
             rail.addWidget(btn)
             self._rail_buttons[key] = btn
+            return btn
 
-        def add_action_button(label: str, glyph: str, tip: str, callback) -> QToolButton:
+        def add_view_button(label: str, icon_name: str, tip: str, view: str) -> QToolButton:
+            """Activity-bar button that opens a sidebar view on the agent page."""
             btn = QToolButton()
             btn.setObjectName("railButton")
-            btn.setText(glyph)
+            btn.setToolTip(tip)
+            btn.setAccessibleName(tip)
+            btn.setAccessibleDescription(label)
+            size = PANEL["rail_button"]
+            btn.setFixedSize(size, size)
+            btn.setCheckable(True)
+            btn.setAutoRaise(True)
+            style_icon_button(btn, icon_name)
+            btn.clicked.connect(lambda _checked=False, v=view: self._open_sidebar_view(v))
+            rail.addWidget(btn)
+            self._rail_view_buttons[view] = btn
+            return btn
+
+        def add_action_button(label: str, icon_name: str, tip: str, callback, checkable: bool = False) -> QToolButton:
+            btn = QToolButton()
+            btn.setObjectName("railButton")
             btn.setToolTip(tip)
             btn.setAccessibleName(tip)
             size = PANEL["rail_button"]
             btn.setFixedSize(size, size)
+            btn.setCheckable(checkable)
+            btn.setAutoRaise(True)
+            style_icon_button(btn, icon_name)
             btn.clicked.connect(callback)
             rail.addWidget(btn)
             return btn
@@ -529,22 +871,33 @@ class MainWindow(QMainWindow):
         rail.addWidget(logo)
 
         spacer()
-        add_button("Agent", "◈", "Agent workspace (Ctrl+Shift+A)", "agent")
-        add_button("Editor", "</>", "Editor (Ctrl+E)", "editor")
-        add_button("Models", "◉", "Ollama & Kilo models", "models")
-        add_button("History", "≡", "Session history", "history")
+        add_button("Agent", "agent", "Agent workspace (Ctrl+Shift+A)", "agent")
+        separator()
+        add_view_button("Files", "files", "Explorer (Ctrl+Shift+E)", "files")
+        add_view_button("Search", "search", "Search in files", "search")
+        self._rail_git_button = add_view_button("Git", "git", "Source control", "git")
+        add_view_button("Plan", "plan", "Agent plan", "plan")
+        separator()
+        add_button("Models", "models", "Ollama & Kilo models", "models")
+        add_button("History", "history", "Session history", "history")
+        spacer()
         self.palette_button = add_action_button(
-            "Palette", "⌘", "Command Palette (Ctrl+K)", self.show_command_palette
+            "Palette", "palette", "Command Palette (Ctrl+K)", self.show_command_palette
         )
-        spacer()
-        add_button("Files", "▣", "Explorer (Ctrl+Shift+E)", "repository")
-        add_button("Git", "⑂", "Git changes", "git")
-        spacer()
-        self.theme_button = add_action_button("Theme", "◐", "Cycle theme", self._cycle_theme)
-        self.privacy_button = add_action_button("Privacy", "⛨", "Toggle local-only privacy", self._toggle_privacy_mode)
-        self.privacy_button.setCheckable(True)
-        add_button("Settings", "⚙", "Settings", "settings")
+        self.theme_button = add_action_button("Theme", "theme", "Cycle theme", self._cycle_theme)
+        self.privacy_button = add_action_button(
+            "Privacy", "privacy", "Toggle local-only privacy", self._toggle_privacy_mode, checkable=True
+        )
+        add_button("Settings", "settings", "Settings", "settings")
         self._update_privacy_button()
+
+        # Pending-changes badge on the Git activity icon (VS Code parity).
+        self._rail_git_badge = QLabel(self._rail_git_button)
+        self._rail_git_badge.setObjectName("railBadge")
+        self._rail_git_badge.setFixedSize(16, 16)
+        self._rail_git_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._rail_git_badge.move(24, 24)
+        self._rail_git_badge.hide()
 
     # -- workspace switching -------------------------------------------
     def _select_workspace(self, key: str) -> None:
@@ -558,6 +911,7 @@ class MainWindow(QMainWindow):
             self._show_settings_workspace()
             for name, button in self._rail_buttons.items():
                 button.setChecked(name == key)
+            self._sync_dock_rail()
             return
         if self._current_workspace == "settings":
             self._leave_settings()
@@ -576,18 +930,55 @@ class MainWindow(QMainWindow):
         elif key == "history":
             self.workspace_stack.setCurrentWidget(self.history_page)
             self._refresh_sessions_sidebar()
+        elif key in ("repository", "git"):
+            # Files/Git are views inside the agent sidebar's activity strip
+            # now (VS Code single-sidebar), so these rail entries open them.
+            self._select_workspace("agent")
+            self.chat_panel.select_sidebar_view(
+                "files" if key == "repository" else "git"
+            )
         else:
             self.workspace_stack.setCurrentWidget(self.editor_tabs)
             if key == "editor":
                 self.editor_tabs.setFocus()
-            elif key == "repository":
-                self._focus_explorer_tab(TAB_FILES)
-            elif key == "git":
-                self._focus_explorer_tab(TAB_GIT)
 
         for name, button in self._rail_buttons.items():
-            button.setChecked(name == key)
+            button.setChecked(name == self._current_workspace)
+        self._sync_dock_rail()
         self._refresh_context()
+
+    def _rail_icon_color(self) -> str:
+        """Current theme's muted text color for rail icons."""
+        try:
+            name = resolve_theme(self.state.config_service.config.theme)
+            return str(tokens_for(name).get("text_muted") or "#8b8e96")
+        except Exception:
+            return "#8b8e96"
+
+    def _refresh_rail_icons(self, tokens: dict[str, Any] | None = None) -> None:
+        """Re-render rail SVG icons with the active theme color."""
+        if tokens is not None:
+            color = str(tokens.get("text_muted") or "#8b8e96")
+        else:
+            color = self._rail_icon_color()
+        for btn in getattr(self, "_rail_icon_buttons", []):
+            name = btn.property("railIcon")
+            if name:
+                btn.setIcon(_rail_icon(str(name), color))
+
+    def _open_sidebar_view(self, view: str) -> None:
+        """Activity-bar entry: open the agent page on the requested view."""
+        self._select_workspace("agent")
+        self.chat_panel.select_sidebar_view(view)
+        self._sync_dock_rail()
+
+    def _on_rail_git_count(self, count: int) -> None:
+        """Show the pending-changes count on the Git activity icon."""
+        badge = getattr(self, "_rail_git_badge", None)
+        if badge is None:
+            return
+        badge.setText(str(count) if 0 < count <= 99 else "")
+        badge.setVisible(0 < count <= 99)
 
     def _show_settings_workspace(self) -> None:
         if self._current_workspace != "settings":
@@ -717,25 +1108,14 @@ class MainWindow(QMainWindow):
 
     # -- dock rail ---------------------------------------------------------
     def _focus_explorer_tab(self, tab: str) -> None:
-        """Focus the explorer tab in the persistent left explorer dock.
+        """Open the agent sidebar on the requested view (files/search/git).
 
-        The explorer now lives in a global left dock (Cursor-style) instead
-        of being embedded in the agent sidebar, so this shows the dock and
-        switches its tab without forcing the agent workspace.
+        The explorer dock was removed; files, search and git are now views
+        inside the chat sidebar's VS Code-style activity strip.
         """
-        dock = getattr(self, "explorer_dock", None)
-        if dock is not None:
-            dock.show()
-            dock.raise_()
-        self.explorer_panel.switch_tab(tab)
-        if self._current_workspace == "agent":
-            stack = getattr(self.chat_panel, "sidebar_stack", None)
-            if stack is not None:
-                stack.setVisible(True)
-            self.chat_panel.sessions_sidebar.setVisible(True)
-            plan = getattr(self.chat_panel, "plan_sidebar", None)
-            if plan is not None:
-                plan.setVisible(False)
+        self._select_workspace("agent")
+        view = tab if tab in ("files", "search", "git") else "files"
+        self.chat_panel.select_sidebar_view(view)
 
     def _build_dock_titlebar(
         self,
@@ -770,16 +1150,18 @@ class MainWindow(QMainWindow):
             self.terminal_dock.setVisible(not self.terminal_dock.isVisible())
 
     def _sync_dock_rail(self) -> None:
-        """Reflect dock visibility onto the right rail."""
-        if not hasattr(self, "explorer_rail_button"):
-            return
-        self.docks_toggle_button.setChecked(
-            self.terminal_dock is not None and self.terminal_dock.isVisible()
-        )
-        self.explorer_rail_button.setChecked(
-            bool(getattr(self, "explorer_dock", None) and self.explorer_dock.isVisible())
-        )
-        self.git_rail_button.setChecked(False)
+        """Reflect dock + sidebar-view state onto the rails."""
+        chat_panel = getattr(self, "chat_panel", None)
+        view = "files"
+        if chat_panel is not None and hasattr(chat_panel, "current_sidebar_view"):
+            view = chat_panel.current_sidebar_view()
+        on_agent = getattr(self, "_current_workspace", "") == "agent"
+        for v, btn in getattr(self, "_rail_view_buttons", {}).items():
+            btn.setChecked(on_agent and view == v)
+        if hasattr(self, "docks_toggle_button"):
+            self.docks_toggle_button.setChecked(
+                self.terminal_dock is not None and self.terminal_dock.isVisible()
+            )
 
     def _set_context_visible(self, visible: bool) -> None:
         """Show or hide the Kilo sidebar in the agent page."""
@@ -823,24 +1205,6 @@ class MainWindow(QMainWindow):
                 git_modified = set()
         model_text = self._model_status_text()
         self.spatial_widget.set_workspace(root, git_modified_paths=git_modified, model_text=model_text)
-
-    def _toggle_explorer(self) -> None:
-        self._toggle_explorer_dock(TAB_FILES)
-
-    def _toggle_git(self) -> None:
-        self._toggle_explorer_dock(TAB_GIT)
-
-    def _toggle_explorer_dock(self, tab: str) -> None:
-        dock = getattr(self, "explorer_dock", None)
-        if dock is None:
-            return
-        if dock.isVisible():
-            dock.setVisible(False)
-        else:
-            dock.show()
-            dock.raise_()
-            self.explorer_panel.switch_tab(tab)
-        self._sync_dock_rail()
 
     def _toggle_context(self) -> None:
         """Toggle the Kilo sidebar in the agent page (Ctrl+B)."""
@@ -1331,11 +1695,12 @@ class MainWindow(QMainWindow):
         The explorer panel now lives below the chat section instead of as a
         right-side dock. Only the terminal remains as a bottom dock.
         """
-        # Explorer panel moved into the chat page (Devin-style project selector)
+        # Explorer dock removed: files/search/git now live as views inside
+        # the chat sidebar's activity strip (VS Code single-sidebar style).
         self.explorer_dock = None
 
         # Bottom panel (Cursor-style): Terminal | Output tabs under a flat
-        # title bar, docked to the bottom and visible by default.
+        # title bar, docked to the bottom and hidden by default.
         self.terminal_dock = QDockWidget("Panel", self)
         self.terminal_dock.setObjectName("dock_terminal")
         panel_tabs = QTabWidget()
@@ -1354,27 +1719,7 @@ class MainWindow(QMainWindow):
         panel_tabs.currentChanged.connect(lambda _i: self._sync_panel_title(panel_tabs))
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.terminal_dock)
         self.terminal_dock.setMinimumHeight(150)
-        self.terminal_dock.show()
         self.terminal_dock.resize(self.width() or 1400, 200)
-
-        # Persistent left Explorer dock (Cursor-style): the explorer lives
-        # here in every workspace instead of being embedded in the agent page.
-        self.explorer_dock = QDockWidget("Explorer", self)
-        self.explorer_dock.setObjectName("dock_explorer")
-        self.explorer_dock.setWidget(self.explorer_panel)
-        self.explorer_dock.setMinimumWidth(PANEL["sidebar"])
-        self._build_dock_titlebar(
-            self.explorer_dock,
-            QLabel("Explorer"),
-            "Hide explorer",
-            self._toggle_explorer_dock,
-        )
-        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.explorer_dock)
-        self.explorer_dock.show()
-
-        # Sidebar width comes from the PANEL tokens, never from literals.
-        self.explorer.setMinimumWidth(PANEL["sidebar"])
-        self.git_panel.setMinimumWidth(PANEL["sidebar"])
 
         # -- dock rail (web DevDocks strip) --------------------------------
         dock_rail = QToolBar("Docks", self)
@@ -1405,14 +1750,7 @@ class MainWindow(QMainWindow):
         self.docks_toggle_button = dock_button(
             "", "◧", "Toggle dock panel", self._toggle_dock_panel, checkable=True
         )
-        self.docks_toggle_button.setChecked(True)
-        self.explorer_rail_button = dock_button(
-            "", "▣", "Explorer files", self._toggle_explorer, checkable=True
-        )
-        self.explorer_rail_button.setChecked(True)
-        self.git_rail_button = dock_button(
-            "", "⑂", "Git changes", self._toggle_git, checkable=True
-        )
+        self.docks_toggle_button.setChecked(False)
         more_btn = QToolButton()
         more_btn.setObjectName("dockRailButton")
         more_btn.setText("…")
@@ -1565,6 +1903,9 @@ class MainWindow(QMainWindow):
         self.explorer.file_context_requested.connect(self._attach_file_to_agent_chat)
         self.explorer.open_in_terminal_requested.connect(self._open_terminal_at)
         self.explorer_panel.project_open_requested.connect(self.open_folder_dialog)
+        git_count_signal = getattr(self.explorer_panel, "git_count_changed", None)
+        if git_count_signal is not None:
+            git_count_signal.connect(self._on_rail_git_count)
         self.search_panel.file_open_requested.connect(self._open_file_at_line)
         self.editor_tabs.cursor_position_changed.connect(self._update_cursor_status)
         self.editor_tabs.file_saved.connect(lambda p: self.statusBar().showMessage(f"Saved: {p}", 3000))
@@ -1601,6 +1942,8 @@ class MainWindow(QMainWindow):
         self.chat_panel.code_insert_requested.connect(self._insert_code_into_editor)
         self.chat_panel.context_requested.connect(self._attach_workspace_context)
         self.chat_panel.fullscreen_toggled.connect(self._on_chat_fullscreen)
+        self.chat_panel.sidebar_view_changed.connect(lambda _v: self._sync_dock_rail())
+        self.chat_panel.open_workspace_requested.connect(self._open_agent_worktree)
         self.chat_panel.model_selected.connect(self._on_local_model_selected)
         self.chat_panel.run_checks_requested.connect(self._on_chat_run_checks)
         self.chat_panel.spatial_map_requested.connect(self._show_spatial_map_dialog)
@@ -1805,6 +2148,7 @@ class MainWindow(QMainWindow):
         if app is not None:
             app.setStyleSheet(build_qss(name))
         tokens = tokens_for(name)
+        self._refresh_rail_icons(tokens)
         self.editor_tabs.set_theme(tokens)
         self.terminal.apply_theme(tokens)
         self.chat_panel.apply_theme(tokens)
@@ -1932,6 +2276,53 @@ class MainWindow(QMainWindow):
         self._update_branch_label()
         self._reindex_project(quiet=True)
         self._refresh_context()
+        self._maybe_generate_repo_rules(root)
+        try:
+            self._workspace_watcher.watch(root)
+        except Exception:
+            pass
+
+    def _maybe_generate_repo_rules(self, root) -> None:
+        """Spawn AGENTS.md / .kilocode rules on a worker when none exist."""
+        try:
+            from aura.core import repo_rules
+
+            if not bool(getattr(self.state.config_service.config.ai, "repo_rules_autogen", True)):
+                return
+            needs_rules = not repo_rules.has_agent_rules(root)
+            needs_agents = not repo_rules.has_agent_templates(root)
+            if not (needs_rules or needs_agents):
+                return
+        except Exception:
+            return
+
+        def _run() -> None:
+            try:
+                written = repo_rules.ensure_repo_rules(root) if needs_rules else []
+                written += repo_rules.ensure_agent_templates(root) if needs_agents else []
+            except Exception:
+                return
+            if written:
+                names = ", ".join(str(p.relative_to(root)) for p in written)
+                self._repo_rules_generated.emit(
+                    f"Generated agent rules for {root.name}: {names}"
+                )
+
+        threading.Thread(target=_run, daemon=True, name="repo-rules").start()
+
+    def _on_repo_rules_generated(self, message: str) -> None:
+        self.output_panel.log(message, "Output")
+        self.statusBar().showMessage(message, 5000)
+
+    def _open_agent_worktree(self, path: str) -> None:
+        """Open a worktree path as the primary workspace for an agent run.
+
+        ``WorkspaceManager.open`` only sets the primary root when none exists,
+        so reset roots first — otherwise the worktree would land as a
+        secondary root while Kilo sessions stay scoped to the old checkout.
+        """
+        self.state.workspace.close_all()
+        self.open_workspace(path)
 
     def open_additional_workspace(self, path: str) -> None:
         """Add ``path`` as an additional workspace root (non-primary)."""
@@ -2184,6 +2575,9 @@ class MainWindow(QMainWindow):
         if not self.editor_tabs.close_all():
             event.ignore()
             return
+        watcher = getattr(self, "_workspace_watcher", None)
+        if watcher is not None:
+            watcher.stop()
         if self._provider_health_worker is not None:
             self._provider_health_worker.cancel()
         mcp_manager = getattr(self.state, "mcp_manager", None)

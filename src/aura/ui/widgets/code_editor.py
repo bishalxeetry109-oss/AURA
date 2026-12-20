@@ -449,7 +449,7 @@ class CodeEditor(QWidget):
         bar = QWidget()
         bar.setObjectName("find_bar")
         row = QHBoxLayout(bar)
-        row.setContentsMargins(10, 6, 10, 6)
+        row.setContentsMargins(8, 4, 8, 4)
         row.setSpacing(6)
 
         self.find_edit = QLineEdit()
@@ -602,6 +602,37 @@ class CodeEditor(QWidget):
             self._lsp_client.change_document(self.path, self.editor.toPlainText())
         except Exception:
             pass
+
+    def lsp_diagnostics(self) -> list[dict]:
+        """Latest LSP diagnostics for this file, lines/columns made 1-based."""
+        if self._lsp_client is None or not self.path:
+            return []
+        try:
+            raw = self._lsp_client.diagnostics_for(self.path)
+        except Exception:
+            return []
+        out: list[dict] = []
+        for diag in raw:
+            start = diag.get("range", {}).get("start", {})
+            try:
+                line = int(start.get("line", 0)) + 1
+                column = int(start.get("character", 0)) + 1
+            except (TypeError, ValueError):
+                continue
+            try:
+                severity = int(diag.get("severity", 1) or 1)
+            except (TypeError, ValueError):
+                severity = 1
+            out.append(
+                {
+                    "line": line,
+                    "column": column,
+                    "severity": severity,
+                    "message": str(diag.get("message", ""))[:300],
+                    "source": str(diag.get("source", "") or "lsp"),
+                }
+            )
+        return out
 
     def goto_definition(self, line: int, column: int) -> None:
         """Send textDocument/definition and emit definition_reached if found."""

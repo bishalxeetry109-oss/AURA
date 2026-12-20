@@ -279,6 +279,12 @@ class SymbolIndex:
             self._conn.executescript(_SCHEMA)
             self._conn.commit()
 
+    def rebuild_fts(self) -> None:
+        """Rebuild the FTS5 index after a batch of index_file calls."""
+        with self._lock:
+            self._conn.execute("INSERT INTO symbols_fts(symbols_fts) VALUES('rebuild')")
+            self._conn.commit()
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()

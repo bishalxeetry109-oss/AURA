@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from aura.ui.qt import (
+    QButtonGroup,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -26,6 +27,7 @@ from aura.ui.qt import (
     Signal,
     Slot,
 )
+from aura.ui.widgets.file_icons import folder_icon
 
 TAB_FILES = "files"
 TAB_SEARCH = "search"
@@ -145,8 +147,16 @@ class ExplorerPanel(QWidget):
     tab_changed = Signal(str)
     collapse_requested = Signal()
     project_open_requested = Signal()
+    git_count_changed = Signal(int)
 
     _TABS = ((TAB_FILES, "EXPLORER"), (TAB_SEARCH, "SEARCH"), (TAB_GIT, "SOURCE CONTROL"))
+
+    # VS Code-style view switcher: icon tabs pick which section is visible.
+    _VIEW_TABS = (
+        (TAB_FILES, "Explorer", "📁"),
+        (TAB_SEARCH, "Search", "⌕"),
+        (TAB_GIT, "Source Control", "⑂"),
+    )
 
     def __init__(
         self,
@@ -163,6 +173,10 @@ class ExplorerPanel(QWidget):
         self.git_provider = GitStatusProvider(self)
         self._current_tab = TAB_FILES
         self._sections: dict[str, tuple[QToolButton, QWidget, QLabel | None, str]] = {}
+        self._wraps: dict[str, QWidget] = {}
+        self._view_buttons: dict[str, QToolButton] = {}
+        self._view_row: QWidget | None = None
+        self._git_badge: QLabel | None = None
         self._build_ui()
         self.git_provider.updated.connect(self._on_git_status)
         if hasattr(files, "set_git_provider"):
@@ -175,19 +189,74 @@ class ExplorerPanel(QWidget):
         layout.setSpacing(0)
 
         layout.addWidget(self._build_project_selector())
+        self._view_row = self._build_view_switcher()
+        layout.addWidget(self._view_row)
 
         self._files.setMinimumHeight(150)
         self._git.setMinimumHeight(180)
         self._search.setMinimumHeight(130)
-        layout.addWidget(self._section(TAB_FILES, "EXPLORER", self._files), 3)
-        layout.addWidget(self._section(TAB_GIT, "SOURCE CONTROL", self._git, badge=True), 2)
+        layout.addWidget(self._section(TAB_FILES, "EXPLORER", self._files, expanded=False), 1)
+        layout.addWidget(
+            self._section(TAB_GIT, "SOURCE CONTROL", self._git, expanded=False, badge=True), 1
+        )
         layout.addWidget(
             self._section(TAB_SEARCH, "SEARCH", self._search, expanded=False), 1
         )
 
+        # One view at a time, like the VS Code sidebar.
+        self._apply_view(TAB_FILES)
+
         # Legacy handle: callers/tests that reached for the old tab strip
-        # buttons now find the section headers keyed by tab.
-        self._tab_buttons = {k: v[0] for k, v in self._sections.items()}
+        # buttons now find the view switcher buttons keyed by tab.
+        self._tab_buttons = dict(self._view_buttons)
+
+    def _build_view_switcher(self) -> QWidget:
+        """Slim icon tab row — VS Code activity-bar style view picker."""
+        row = QWidget()
+        row.setObjectName("explorerTabRow")
+        h = QHBoxLayout(row)
+        h.setContentsMargins(6, 2, 10, 2)
+        h.setSpacing(2)
+
+        group = QButtonGroup(row)
+        group.setExclusive(True)
+        for key, tip, glyph in self._VIEW_TABS:
+            btn = QToolButton(row)
+            btn.setObjectName("explorerTabButton")
+            btn.setText(glyph)
+            btn.setToolTip(tip)
+            btn.setAccessibleName(tip)
+            btn.setCheckable(True)
+            btn.setAutoRaise(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            group.addButton(btn)
+            btn.clicked.connect(lambda _checked=False, k=key: self.switch_tab(k))
+            h.addWidget(btn)
+            self._view_buttons[key] = btn
+
+        # Live git change count, mirroring the badge that used to sit in the
+        # section header.
+        self._git_badge = QLabel("")
+        self._git_badge.setObjectName("explorerBadge")
+        self._git_badge.setToolTip("Changed files in the working tree")
+        self._git_badge.setVisible(False)
+        h.addWidget(self._git_badge)
+
+        h.addStretch(1)
+        return row
+
+    def _apply_view(self, key: str) -> None:
+        """Show only the selected section's wrap; sync tab button states."""
+        if key not in self._sections:
+            key = TAB_FILES
+        self._current_tab = key
+        for tab_key, wrap in self._wraps.items():
+            wrap.setVisible(tab_key == key)
+        entry = self._sections.get(key)
+        if entry is not None:
+            entry[1].setVisible(True)
+        for tab_key, btn in self._view_buttons.items():
+            btn.setChecked(tab_key == key)
 
     def _build_project_selector(self) -> QWidget:
         """Kilo workspace switcher card: tile + name/path + chevron."""
@@ -195,13 +264,18 @@ class ExplorerPanel(QWidget):
         selector.setObjectName("projectSelector")
         selector.setCursor(Qt.CursorShape.PointingHandCursor)
         row = QHBoxLayout(selector)
-        row.setContentsMargins(10, 8, 8, 8)
-        row.setSpacing(10)
+        row.setContentsMargins(8, 5, 8, 5)
+        row.setSpacing(8)
 
-        icon = QLabel("▣")
+        icon = QLabel()
         icon.setObjectName("projectSelectorIcon")
-        icon.setFixedSize(32, 32)
+        icon.setFixedSize(26, 26)
         icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        folder_pixmap = folder_icon(expanded=False, size=22).pixmap(22, 22)
+        if not folder_pixmap.isNull():
+            icon.setPixmap(folder_pixmap)
+        else:
+            icon.setText("▣")
         icon.setToolTip("Current project folder — click to change")
         icon.mousePressEvent = lambda _e: self.project_open_requested.emit()  # type: ignore[method-assign]
         row.addWidget(icon)
@@ -253,8 +327,8 @@ class ExplorerPanel(QWidget):
         head_row = QWidget()
         head_row.setObjectName("explorerSectionHeaderRow")
         h = QHBoxLayout(head_row)
-        h.setContentsMargins(8, 3, 8, 3)
-        h.setSpacing(6)
+        h.setContentsMargins(8, 1, 8, 2)
+        h.setSpacing(4)
 
         btn = QToolButton(head_row)
         btn.setObjectName("explorerSectionHeader")
@@ -272,15 +346,22 @@ class ExplorerPanel(QWidget):
             h.addWidget(badge_label)
 
         h.addStretch(1)
+        # The icon tab row owns view switching now; the collapse header stays
+        # built (API compat) but hidden.
+        head_row.setVisible(False)
         lay.addWidget(head_row)
         body.setVisible(expanded)
         lay.addWidget(body, 1)
         self._sections[key] = (btn, body, badge_label, title)
+        self._wraps[key] = wrap
         self._refresh_section_header(key)
         return wrap
 
     def _refresh_section_header(self, key: str) -> None:
-        btn, body, _badge, title = self._sections[key]
+        entry = self._sections.get(key)
+        if entry is None or entry[0] is None:
+            return
+        btn, body, _badge, title = entry
         chevron = "▾" if body.isVisible() else "▸"
         btn.setText(f"{chevron}  {title}")
 
@@ -309,17 +390,26 @@ class ExplorerPanel(QWidget):
 
     # ------------------------------------------------------------- public
     def switch_tab(self, key: str) -> None:
-        """Focus a section: expand it (others stay stacked below/above)."""
+        """Switch the visible sidebar view (Explorer / Search / Source Control)."""
         if key not in self._sections:
             key = TAB_FILES
-        self._current_tab = key
-        self._expand_section(key)
+        self._apply_view(key)
         if key == TAB_GIT:
             self.git_provider.refresh(force=True)
         self.tab_changed.emit(key)
 
     def current_tab(self) -> str:
         return self._current_tab
+
+    def set_view_tabs_visible(self, visible: bool) -> None:
+        """Show/hide the inner view switcher.
+
+        When the panel is embedded in a sidebar that owns its own activity
+        icons (chat rail), the inner tab row is hidden and views are driven
+        externally via :meth:`switch_tab`.
+        """
+        if self._view_row is not None:
+            self._view_row.setVisible(visible)
 
     def set_root(self, root: str | list[str]) -> None:
         if isinstance(root, list):
@@ -356,3 +446,7 @@ class ExplorerPanel(QWidget):
         if entry is not None and entry[2] is not None:
             entry[2].setText(str(count))
             entry[2].setVisible(count > 0)
+        if self._git_badge is not None:
+            self._git_badge.setText(str(count))
+            self._git_badge.setVisible(count > 0)
+        self.git_count_changed.emit(count)

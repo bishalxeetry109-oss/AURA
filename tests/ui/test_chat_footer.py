@@ -15,6 +15,20 @@ def test_chat_footer_shows_project_and_git(qapp, app_state, tmp_path) -> None:
     assert tmp_path.name in panel.project_pill.toolTip()
     assert "Git" in panel.git_pill.text()
 
+    # The throwaway Storage writes state.db (+ WAL sidecars) into the workspace;
+    # keep them out of the dirty count so only change.txt is reported.
+    (tmp_path / ".gitignore").write_text("state.db*\n", encoding="utf-8")
+
+    # Commit whatever the panel/state already wrote (e.g. state.db and its
+    # WAL sidecars) so the dirty count below reflects only change.txt.
+    _git(tmp_path, "add", "-A")
+    _git(
+        tmp_path,
+        "-c", "user.email=test@example.com",
+        "-c", "user.name=test",
+        "commit", "-qm", "baseline",
+    )
+
     (tmp_path / "change.txt").write_text("change", encoding="utf-8")
     panel._refresh_git_strip()
     assert "· 1" in panel.git_pill.text()

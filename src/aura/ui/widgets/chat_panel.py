@@ -62,6 +62,7 @@ from aura.ui.qt import (
     QFrame,
     QGraphicsDropShadowEffect,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QListWidget,
     QListWidgetItem,
@@ -72,7 +73,6 @@ from aura.ui.qt import (
     QPushButton,
     QRunnable,
     QScrollArea,
-    QSplitter,
     Qt,
     QTextEdit,
     QThread,
@@ -104,16 +104,18 @@ class _VerifyWorker(QThread):
         command: str,
         cwd: str,
         targets: list[str] | None = None,
+        use_daemon: bool = True,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._command = command
         self._cwd = cwd
         self._targets = targets or []
+        self._use_daemon = use_daemon
 
     def run(self) -> None:  # noqa: D102 (QThread API)
         code, output = -1, ""
-        if self._targets:
+        if self._targets and self._use_daemon:
             try:
                 from aura.core.test_daemon import get_daemon
 
@@ -437,6 +439,19 @@ _MENTION_QUICK_CONTEXTS: list[tuple[str, str]] = [
     ("kilo_rules", "Kilo Rules & AGENTS.md"),
 ]
 
+# Prepended to user prompts when Autonomous run is enabled: mirrors the
+# inspect -> implement -> verify loop the auto-verify gate already drives.
+_AUTONOMOUS_PREAMBLE = (
+    "[Autonomous run — work this task end-to-end without pausing for confirmation]\n"
+    "1. Orient first: check `git status`, the project config (e.g. pyproject.toml), "
+    "and the relevant source/test layout before editing.\n"
+    "2. Read each target file fully before changing it; group related edits.\n"
+    "3. After editing, run the targeted tests for the files you touched "
+    "(pytest -q on the mapped test files), fix any failures, and re-run until green.\n"
+    "4. If blocked after repeated attempts, summarize the root cause, files changed, "
+    "and final test results instead of asking questions.\n\n"
+)
+
 _MENTION_SKIP_DIRS = {
     ".git",
     ".hg",
@@ -454,6 +469,30 @@ _MENTION_SKIP_DIRS = {
 }
 _MENTION_MAX_FILES = 3000
 _MENTION_CACHE_SECONDS = 5.0
+# Kilo custom-agent locations scanned for @-mentions (relative to workspace
+# root, plus the global config dir appended at scan time).
+_MENTION_AGENT_DIRS = (".kilo/agents", ".kilo/agent", ".kilocode/agents", ".kilocode/agent")
+_MENTION_MAX_AGENTS = 24
+
+
+def _agent_file_description(path: Path) -> str:
+    """Best-effort ``description`` from an agent markdown file's frontmatter."""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[:40]
+    except OSError:
+        return ""
+    if lines and lines[0].strip() == "---":
+        for ln in lines[1:]:
+            stripped = ln.strip()
+            if stripped == "---":
+                break
+            if stripped.startswith("description:"):
+                return stripped.split(":", 1)[1].strip().strip("\"'")[:120]
+    for ln in lines:
+        stripped = ln.strip()
+        if stripped and not stripped.startswith(("---", "#")):
+            return stripped[:120]
+    return ""
 
 
 class _TaskInput(QPlainTextEdit):
@@ -476,6 +515,7 @@ class _TaskInput(QPlainTextEdit):
         self._slash_commands: list[tuple[str, str]] = []
         self._slash_execute: Callable[[str], None] | None = None
         self._file_provider: Callable[[], list[str]] | None = None
+        self._agent_provider: Callable[[], list[tuple[str, str]]] | None = None
         self._slash_popup = self._make_popup()
         self._slash_popup.itemClicked.connect(self._accept_slash_item)
         self._mention_popup = self._make_popup()
@@ -536,6 +576,10 @@ class _TaskInput(QPlainTextEdit):
     def set_file_provider(self, provider: Callable[[], list[str]] | None) -> None:
         self._file_provider = provider
 
+    def set_agent_provider(self, provider: Callable[[], list[tuple[str, str]]] | None) -> None:
+        """Provider of (agent_name, description) pairs for @-mentions."""
+        self._agent_provider = provider
+
     # -- slash popup -----------------------------------------------------
     def _slash_matches(self, token: str) -> list[tuple[str, str]]:
         return [(c, d) for c, d in self._slash_commands if c.startswith(token)]
@@ -574,6 +618,15 @@ class _TaskInput(QPlainTextEdit):
         for kind_id, label in _MENTION_QUICK_CONTEXTS:
             if query in label.lower() or query in kind_id:
                 entries.append((("quick", kind_id), f"@ {label}"))
+        if self._agent_provider is not None:
+            try:
+                agents = self._agent_provider()
+            except Exception:
+                agents = []
+            for name, desc in agents:
+                if query in name.lower() or query in desc.lower():
+                    suffix = f" — {desc}" if desc else ""
+                    entries.append((("agent", name), f"@{name}{suffix}"))
         for path in self._file_provider():
             if query in path.lower():
                 entries.append((("file", path), f"@{path}"))
@@ -595,6 +648,13 @@ class _TaskInput(QPlainTextEdit):
         if kind == "quick":
             self.setPlainText(prefix)
             self.quick_context_requested.emit(value)
+        elif kind == "agent":
+            # Agent mentions stay in the prompt text for Kilo to resolve;
+            # unlike files they are not attached as context.
+            self.setPlainText(f"{prefix} @{value} " if prefix else f"@{value} ")
+            cursor = self.textCursor()
+            cursor.movePosition(cursor.MoveOperation.End)
+            self.setTextCursor(cursor)
         else:
             self.setPlainText(f"{prefix} @{value} " if prefix else f"@{value} ")
             cursor = self.textCursor()
@@ -1289,8 +1349,8 @@ class _MessageBubble(QFrame):
         self._segment_widgets: list[tuple[str, QWidget]] = []
 
         outer = QHBoxLayout(self)
-        outer.setContentsMargins(0, 6, 0, 6)
-        outer.setSpacing(12)
+        outer.setContentsMargins(0, 4, 0, 4)
+        outer.setSpacing(10)
 
         is_user = kind == "user"
         col = QVBoxLayout()
@@ -1302,7 +1362,7 @@ class _MessageBubble(QFrame):
             avatar = QLabel(glyph)
             avatar.setObjectName("msgAvatar")
             avatar.setProperty("kind", kind)
-            avatar.setFixedSize(28, 28)
+            avatar.setFixedSize(24, 24)
             avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
             outer.addWidget(avatar, 0, Qt.AlignmentFlag.AlignTop)
 
@@ -1516,6 +1576,10 @@ class ChatPanel(QWidget):
     acp_event = Signal(object)
     # Focus mode: chat asked the shell to hide its chrome (rail, status bar).
     fullscreen_toggled = Signal(bool)
+    # Left-rail view changed: "files" | "search" | "git" | "plan".
+    sidebar_view_changed = Signal(str)
+    # Ask the shell to open a path as the active workspace (worktree sessions).
+    open_workspace_requested = Signal(str)
     # Result of the off-thread Ollama /api/tags probe: (model, names | Exception).
     _ollama_probe_done = Signal(str, object)
 
@@ -1566,6 +1630,9 @@ class ChatPanel(QWidget):
         self._mention_files_ts = 0.0
         self._mention_files_root: Path | None = None
         self._mention_scan_pending = False
+        self._mention_agents_cache: list[tuple[str, str]] | None = None
+        self._mention_agents_ts = 0.0
+        self._mention_agents_root: Path | None = None
         self._active_thought: _ThoughtCard | None = None
         self._kilo_task_id = ""
         self._change_tracker = AgentChangeTracker(self.state.storage)
@@ -1608,35 +1675,49 @@ class ChatPanel(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        # Left rail (Kilo sidebar): project selector + Explorer/Git stack
-        # on top, Sessions below it — all in one resizable splitter pane.
-        # The plan sidebar replaces the splitter when toggled.
+        # Left rail (Kilo sidebar): stacked content views only. View
+        # switching lives in the shell's nav rail (single VS Code-style
+        # activity bar) which drives select_sidebar_view().
+        from aura.ui.qt import QStackedWidget
+
         self.sidebar_stack = QWidget()
         self.sidebar_stack.setObjectName("kiloSidebar")
         sidebar_layout = QVBoxLayout(self.sidebar_stack)
         sidebar_layout.setContentsMargins(0, 0, 0, 0)
         sidebar_layout.setSpacing(0)
 
-        self.sidebar_splitter = QSplitter(Qt.Orientation.Vertical)
-        self.sidebar_splitter.setObjectName("kiloSidebarSplitter")
-        self.sidebar_splitter.setChildrenCollapsible(False)
-
+        self._sidebar_view = "files"
+        self._pre_plan_view = "files"
+        self._explorer_page = None
         if self._explorer_panel is not None:
-            self._explorer_panel.setMinimumWidth(272)
-            self.sidebar_splitter.addWidget(self._explorer_panel)
+            self._explorer_panel.setMinimumWidth(240)
+            # The shell's activity bar owns view switching; hide the inner
+            # tab row inside the explorer panel itself.
+            set_inner_tabs = getattr(self._explorer_panel, "set_view_tabs_visible", None)
+            if callable(set_inner_tabs):
+                set_inner_tabs(False)
+            self._explorer_page = self._explorer_panel
 
+        # -- stacked views ---------------------------------------------------
+        self.sidebar_pages = QStackedWidget()
+        self.sidebar_pages.setObjectName("kiloSidebarPages")
+        sidebar_layout.addWidget(self.sidebar_pages, 1)
+
+        # Sessions list has no activity icon (session browsing lives in the
+        # History workspace) but stays a stacked page so select_sidebar_view
+        # can still reach it programmatically.
         self.sessions_sidebar = SessionsSidebar()
-        self.sessions_sidebar.setMinimumWidth(272)
-        self.sidebar_splitter.addWidget(self.sessions_sidebar)
-        self.sidebar_splitter.setSizes([560, 240])
-        self.sidebar_splitter.setStretchFactor(0, 3)
-        self.sidebar_splitter.setStretchFactor(1, 1)
-        sidebar_layout.addWidget(self.sidebar_splitter, 1)
+        self.sessions_sidebar.setMinimumWidth(240)
+        self.sidebar_pages.addWidget(self.sessions_sidebar)  # chats (no icon)
+
+        if self._explorer_page is not None:
+            self.sidebar_pages.addWidget(self._explorer_page)  # files/search/git
 
         self.plan_sidebar = self._build_plan_sidebar()
-        self.plan_sidebar.setMinimumWidth(272)
-        self.plan_sidebar.setVisible(False)
-        sidebar_layout.addWidget(self.plan_sidebar, 1)
+        self.plan_sidebar.setMinimumWidth(240)
+        self.sidebar_pages.addWidget(self.plan_sidebar)  # plan
+
+        self._select_sidebar_view("files" if self._explorer_page is not None else "plan")
 
         outer.addWidget(self.sidebar_stack)
         self.acp_event.connect(self._on_kilo_event)
@@ -1653,17 +1734,17 @@ class ChatPanel(QWidget):
         # under the composer.
         top_bar = QFrame()
         top_bar.setObjectName("chatHeaderBar")
-        top_bar.setFixedHeight(40)
+        top_bar.setFixedHeight(36)
         strip_lay = QHBoxLayout(top_bar)
-        strip_lay.setContentsMargins(10, 0, 14, 0)
-        strip_lay.setSpacing(8)
+        strip_lay.setContentsMargins(8, 0, 12, 0)
+        strip_lay.setSpacing(6)
 
         self.sidebar_toggle = QToolButton()
         self.sidebar_toggle.setObjectName("kali-strip-btn")
         self.sidebar_toggle.setText("☰")
         self.sidebar_toggle.setCheckable(True)
         self.sidebar_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.sidebar_toggle.setToolTip("Toggle sessions sidebar")
+        self.sidebar_toggle.setToolTip("Toggle sidebar")
         self.sidebar_toggle.toggled.connect(self._toggle_sessions_sidebar)
         self.sidebar_toggle.setChecked(True)
         strip_lay.addWidget(self.sidebar_toggle)
@@ -1677,9 +1758,6 @@ class ChatPanel(QWidget):
         self.plan_toggle.setToolTip("Toggle plan sidebar")
         self.plan_toggle.toggled.connect(self._toggle_plan_sidebar)
         strip_lay.addWidget(self.plan_toggle)
-
-        # Ensure sessions sidebar is visible by default
-        self.sessions_sidebar.setVisible(True)
 
         self.header_title = QLabel("New chat")
         self.header_title.setObjectName("chatHeaderTitle")
@@ -1722,7 +1800,7 @@ class ChatPanel(QWidget):
         selector_row = QFrame()
         selector_row.setObjectName("kali-selector-row")
         tbl = QHBoxLayout(selector_row)
-        tbl.setContentsMargins(14, 4, 14, 4)
+        tbl.setContentsMargins(14, 2, 14, 4)
         tbl.setSpacing(8)
 
         # Agent + model selector as a single popup menu button
@@ -1740,6 +1818,20 @@ class ChatPanel(QWidget):
             "Automatically approve Kilo ACP permission requests. "
             "Kilo runs tools with its own OS permissions; KALI rules do not govern them."
         )
+        self._action_autonomous = self._agent_menu.addAction("Autonomous run")
+        self._action_autonomous.setCheckable(True)
+        self._action_autonomous.setToolTip(
+            "Wrap prompts with an orient/implement/verify loop and force the "
+            "auto-verify gate on. Pair with Auto-approve for fully hands-free runs."
+        )
+        self._action_worktree_session = self._agent_menu.addAction(
+            "New worktree agent session…"
+        )
+        self._action_worktree_session.setToolTip(
+            "Create an isolated git worktree under .worktrees/ and open it as "
+            "the workspace, so a second agent run gets its own checkout."
+        )
+        self._action_worktree_session.triggered.connect(self._new_worktree_agent_session)
 
         # Kilo session section
         self._agent_menu.addSeparator()
@@ -1768,7 +1860,6 @@ class ChatPanel(QWidget):
         self._export_md_action.triggered.connect(self.export_markdown)
 
         self.agent_btn.setMenu(self._agent_menu)
-        tbl.addWidget(self.agent_btn)
 
         # Kilo model selector — compact, shown only when in Kilo mode
         self.kilo_model = QComboBox()
@@ -1846,9 +1937,9 @@ class ChatPanel(QWidget):
         # composer, matching the chat shell's status strip.
         self.workspace_footer = QFrame()
         self.workspace_footer.setObjectName("chatWorkspaceFooter")
-        self.workspace_footer.setMinimumHeight(30)
+        self.workspace_footer.setMinimumHeight(26)
         footer_lay = QHBoxLayout(self.workspace_footer)
-        footer_lay.setContentsMargins(4, 3, 4, 3)
+        footer_lay.setContentsMargins(4, 2, 4, 2)
         footer_lay.setSpacing(2)
 
         self.project_pill = QToolButton()
@@ -1977,6 +2068,11 @@ class ChatPanel(QWidget):
         self._action_auto_approve.toggled.connect(self.kilo_auto_approve.setChecked)
         self.kilo_auto_approve.toggled.connect(self._action_auto_approve.setChecked)
 
+        self.kilo_autonomous = QCheckBox()
+        self.kilo_autonomous.setVisible(False)
+        self._action_autonomous.toggled.connect(self.kilo_autonomous.setChecked)
+        self.kilo_autonomous.toggled.connect(self._action_autonomous.setChecked)
+
         self.refresh_runtime_state()
         self.kilo_model.currentTextChanged.connect(lambda *_: self._update_strip())
         self.runtime_model_combo.currentTextChanged.connect(lambda *_: self._update_strip())
@@ -2004,8 +2100,8 @@ class ChatPanel(QWidget):
         self.chat_body = QWidget()
         self.chat_body.setObjectName("kali-chat-canvas")
         self.chat_layout = QVBoxLayout(self.chat_body)
-        self.chat_layout.setContentsMargins(24, 20, 24, 20)
-        self.chat_layout.setSpacing(14)
+        self.chat_layout.setContentsMargins(16, 14, 16, 14)
+        self.chat_layout.setSpacing(10)
         self.chat_layout.addStretch(1)
         self.chat_scroll.setWidget(self.chat_body)
         layout.addWidget(self.chat_scroll, 1)
@@ -2050,7 +2146,7 @@ class ChatPanel(QWidget):
         # Follow-up suggestion chips (web parity: kali-followups footer).
         self.followup_bar = QWidget()
         followup_layout = QHBoxLayout(self.followup_bar)
-        followup_layout.setContentsMargins(12, 6, 12, 0)
+        followup_layout.setContentsMargins(12, 4, 12, 0)
         followup_layout.setSpacing(6)
         followup_layout.addStretch(1)
         for label, prompt in (
@@ -2091,14 +2187,14 @@ class ChatPanel(QWidget):
         composer_wrapper.setObjectName("chatComposerWrapper")
         composer_wrapper.setMaximumWidth(920)
         wrapper_layout = QVBoxLayout(composer_wrapper)
-        wrapper_layout.setContentsMargins(12, 6, 12, 12)
+        wrapper_layout.setContentsMargins(12, 4, 12, 10)
         wrapper_layout.setSpacing(0)
 
         composer = QFrame()
         composer.setObjectName("chatComposer")
         composer_layout = QVBoxLayout(composer)
-        composer_layout.setContentsMargins(14, 10, 14, 10)
-        composer_layout.setSpacing(8)
+        composer_layout.setContentsMargins(10, 8, 10, 8)
+        composer_layout.setSpacing(6)
 
         # Attached context chip strip
         self._context_bar = QWidget()
@@ -2112,19 +2208,22 @@ class ChatPanel(QWidget):
         self.input = _TaskInput()
         self.input.setObjectName("kali-input-3d")
         self._update_placeholder()
-        self.input.setMaximumHeight(140)
-        self.input.setMinimumHeight(64)
+        self.input.setMaximumHeight(144)
+        self.input.setMinimumHeight(48)
         self.input.submit_requested.connect(self.send_message)
         self.input.attach_slash_commands(SLASH_COMMANDS, self._handle_slash_command)
         self.input.set_file_provider(self._mention_file_candidates)
+        self.input.set_agent_provider(self._mention_agent_candidates)
         self.input.quick_context_requested.connect(self.context_requested.emit)
         self.input.mention_file_requested.connect(self._attach_mentioned_file)
         self.input.files_dropped.connect(self._attach_dropped_files)
         composer_layout.addWidget(self.input)
 
-        bottom_row = QHBoxLayout()
-        bottom_row.setContentsMargins(0, 0, 0, 0)
-        bottom_row.setSpacing(6)
+        # Primary composer row: attach, agent/model, approval mode, budget,
+        # more options, stop, and send. Secondary controls live in details.
+        primary_row = QHBoxLayout()
+        primary_row.setContentsMargins(0, 0, 0, 0)
+        primary_row.setSpacing(6)
 
         self.context_btn = QToolButton()
         self.context_btn.setObjectName("kali-btn-ghost-3d")
@@ -2138,7 +2237,7 @@ class ChatPanel(QWidget):
         ctx_menu.addAction("Attach workspace overview", lambda: self.context_requested.emit("workspace"))
         ctx_menu.addAction("Attach Kilo rules / AGENTS.md", lambda: self.context_requested.emit("kilo_rules"))
         self.context_btn.setMenu(ctx_menu)
-        bottom_row.addWidget(self.context_btn)
+        primary_row.addWidget(self.context_btn)
 
         # Approval chip (screenshot parity: "Standard" + lock inside the
         # composer toolbar). A view over permission_combo: clicking opens
@@ -2153,25 +2252,68 @@ class ChatPanel(QWidget):
         self.approval_chip.setMenu(approval_menu)
         self.permission_combo.currentIndexChanged.connect(lambda _i: self._sync_approval_chip())
         self._sync_approval_chip()
-        bottom_row.addWidget(self.approval_chip)
+        primary_row.addWidget(self.approval_chip)
 
-        bottom_row.addStretch(1)
+        primary_row.addWidget(self.agent_btn)
 
-        # Context-window budget chip (web parity: ContextInspectorPane budget card)
         self.budget_chip = QLabel("")
         self.budget_chip.setObjectName("kali-chip-3d")
         self.budget_chip.setToolTip("Context window budget for the next prompt")
-        bottom_row.addWidget(self.budget_chip)
+        primary_row.addWidget(self.budget_chip)
         self.input.textChanged.connect(self._update_budget_chip)
         self.ctx_combo.currentIndexChanged.connect(self._update_budget_chip)
         self.run_finished.connect(self._update_budget_chip)
         self._update_budget_chip()
 
+        primary_row.addStretch(1)
+
+        self.details_btn = QToolButton()
+        self.details_btn.setObjectName("kali-strip-btn")
+        self.details_btn.setText("⚙")
+        self.details_btn.setCheckable(True)
+        self.details_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.details_btn.setToolTip("More composer options")
+        self.details_btn.toggled.connect(self._toggle_composer_details)
+        primary_row.addWidget(self.details_btn)
+
+        self.cancel_btn = QPushButton("Stop")
+        self.cancel_btn.setProperty("secondary", True)
+        self.cancel_btn.setObjectName("kali-btn-stop")
+        self.cancel_btn.clicked.connect(self.cancel)
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.setVisible(False)
+        primary_row.addWidget(self.cancel_btn)
+
+        self.send_btn = QPushButton("↑")
+        self.send_btn.setObjectName("kali-btn-send")
+        self.send_btn.setFixedSize(32, 32)
+        self.send_btn.setToolTip("Send (Enter)")
+        self.send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.send_btn.clicked.connect(self.send_message)
+        primary_row.addWidget(self.send_btn)
+
+        composer_layout.addLayout(primary_row)
+
+        # Secondary composer controls: model/route/role/params/export and
+        # conversation actions. Kept behind the details button so the
+        # default composer stays calm.
+        self.details_panel = QWidget()
+        self.details_panel.setObjectName("chatDetailsPanel")
+        self.details_panel.setMaximumWidth(920)
+        details_layout = QVBoxLayout(self.details_panel)
+        details_layout.setContentsMargins(12, 6, 12, 8)
+        details_layout.setSpacing(6)
+
+        details_title = QLabel("Composer settings")
+        details_title.setObjectName("kali-text-muted")
+        details_layout.addWidget(details_title)
+        details_layout.addWidget(selector_row)
+        details_layout.addWidget(self._params_bar)
+
         self.clear_btn = QPushButton("New chat")
         self.clear_btn.setProperty("secondary", True)
         self.clear_btn.setObjectName("kali-btn-secondary-3d")
         self.clear_btn.clicked.connect(self.clear_chat)
-        bottom_row.addWidget(self.clear_btn)
 
         self.background_btn = QPushButton("Background")
         self.background_btn.setProperty("secondary", True)
@@ -2181,36 +2323,28 @@ class ChatPanel(QWidget):
             "Queue the next message as a parallel background agent task "
             "instead of the main conversation"
         )
-        bottom_row.addWidget(self.background_btn)
 
-        self.cancel_btn = QPushButton("Stop")
-        self.cancel_btn.setProperty("secondary", True)
-        self.cancel_btn.setObjectName("kali-btn-stop")
-        self.cancel_btn.clicked.connect(self.cancel)
-        self.cancel_btn.setEnabled(False)
-        bottom_row.addWidget(self.cancel_btn)
+        details_actions = QVBoxLayout()
+        details_actions.setSpacing(6)
+        conv_title = QLabel("Conversation")
+        conv_title.setObjectName("kali-text-muted")
+        details_actions.addWidget(conv_title)
+        conv_row = QHBoxLayout()
+        conv_row.setSpacing(6)
+        conv_row.addWidget(self.clear_btn)
+        conv_row.addWidget(self.background_btn)
+        conv_row.addStretch(1)
+        details_actions.addLayout(conv_row)
+        details_layout.addLayout(details_actions)
 
-        self.send_btn = QPushButton("↑")
-        self.send_btn.setObjectName("kali-btn-send")
-        self.send_btn.setFixedSize(36, 36)
-        self.send_btn.setToolTip("Send (Enter)")
-        self.send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.send_btn.clicked.connect(self.send_message)
-        bottom_row.addWidget(self.send_btn)
+        self.details_panel.setVisible(False)
+        self._toggle_composer_details(False)
 
-        composer_layout.addLayout(bottom_row)
-
-        # Kilo composer: model/mode selector pills live inside the same
-        # rounded card, under the input row.
-        composer_layout.addWidget(selector_row)
         wrapper_layout.addWidget(composer)
+        wrapper_layout.addWidget(self.details_panel)
         wrapper_layout.addWidget(self.workspace_footer)
 
         layout.addWidget(composer_wrapper, 0, Qt.AlignmentFlag.AlignHCenter)
-
-        # Selector row + params bar sit directly under the composer.
-        self._params_bar.setMaximumWidth(920)
-        layout.addWidget(self._params_bar, 0, Qt.AlignmentFlag.AlignHCenter)
 
     @Slot(int)
     def _on_permission_mode_changed(self, index: int) -> None:
@@ -2226,6 +2360,13 @@ class ChatPanel(QWidget):
             return
         mode = self.permission_combo.currentData()
         chip.setText(str(MODE_LABELS.get(mode, mode or next(iter(MODE_LABELS)))))
+
+    def _toggle_composer_details(self, checked: bool) -> None:
+        """Show/hide secondary composer controls and update the trigger."""
+        if not hasattr(self, "details_panel"):
+            return
+        self.details_panel.setVisible(checked)
+        self.details_btn.setText("✓" if checked else "⚙")
 
     def set_permission_mode(self, mode: str) -> None:
         """Sync the chat permission selector without re-emitting the signal."""
@@ -2366,6 +2507,56 @@ class ChatPanel(QWidget):
             self._mention_files_ts = time.monotonic()
         finally:
             self._mention_scan_pending = False
+
+    def _mention_agent_candidates(self) -> list[tuple[str, str]]:
+        """Kilo subagent (name, description) pairs for the @-mention popup.
+
+        Scans ``.kilo``/``.kilocode`` agent dirs under the workspace root plus
+        the global Kilo config dir. Agent dirs are tiny, so this scans
+        synchronously with the same short TTL cache as file mentions.
+        """
+        root = self.state.workspace.root
+        if root is None:
+            return []
+        root = Path(root)
+        if self._mention_agents_root != root:
+            self._mention_agents_root = root
+            self._mention_agents_cache = None
+            self._mention_agents_ts = 0.0
+        now = time.monotonic()
+        if self._mention_agents_cache is not None and now - self._mention_agents_ts < (
+            _MENTION_CACHE_SECONDS
+        ):
+            return self._mention_agents_cache
+        agents = self._scan_mention_agents(root)
+        self._mention_agents_cache = agents
+        self._mention_agents_ts = now
+        return agents
+
+    def _scan_mention_agents(self, root: Path) -> list[tuple[str, str]]:
+        agents: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        dirs = [root / rel for rel in _MENTION_AGENT_DIRS]
+        dirs.append(Path.home() / ".config" / "kilo" / "agents")
+        for agent_dir in dirs:
+            if not agent_dir.is_dir():
+                continue
+            try:
+                paths = sorted(agent_dir.rglob("*.md"))
+            except OSError:
+                continue
+            for md in paths:
+                try:
+                    name = md.relative_to(agent_dir).with_suffix("").as_posix()
+                except (OSError, ValueError):
+                    name = md.stem
+                if not name or name in seen:
+                    continue
+                seen.add(name)
+                agents.append((name, _agent_file_description(md)))
+                if len(agents) >= _MENTION_MAX_AGENTS:
+                    return agents
+        return agents
 
     def _attach_mentioned_file(self, rel_path: str) -> None:
         """Attach the content of an @-mentioned workspace file to the prompt."""
@@ -3707,6 +3898,7 @@ class ChatPanel(QWidget):
             f"<b>{interface}</b> v{_esc(status.version)} — {_esc(self._kilo_model_id())}<br>"
         )
         self.send_btn.setEnabled(False)
+        self.cancel_btn.setVisible(True)
         self.cancel_btn.setEnabled(True)
         self._set_status("Kilo CLI running..." if use_legacy else "Kilo ACP running...")
         self.activity.emit("start", "Kilo task started", self._kilo_model_id())
@@ -4226,11 +4418,18 @@ class ChatPanel(QWidget):
         )
         self._audit_kilo_permission(request, selected)
 
+    def _autonomous_enabled(self) -> bool:
+        chk = getattr(self, "kilo_autonomous", None)
+        return bool(chk is not None and chk.isChecked())
+
     @Slot(int, str, str)
     def _auto_verify_settings(self) -> tuple[bool, int]:
         ai = self.state.config_service.config.ai
-        enabled = bool(getattr(ai, "auto_verify", True))
+        autonomous = self._autonomous_enabled()
+        enabled = bool(getattr(ai, "auto_verify", True)) or autonomous
         max_retries = max(0, int(getattr(ai, "auto_verify_max_retries", 3) or 0))
+        if autonomous:
+            max_retries = max(max_retries, 3)
         return enabled, max_retries
 
     def _maybe_auto_verify(self, code: int, stopped: bool) -> None:
@@ -4267,10 +4466,20 @@ class ChatPanel(QWidget):
                 return
             self._verify_turns_without_change = 0
             targets = derive_targeted_tests(changed, root)
+            if not targets:
+                # Nothing testable changed; the full-suite fallback would
+                # exceed the verify timeout and report a bogus failure.
+                self._set_status("Auto-verify: no targeted tests for changed files")
+                return
             command = targeted_pytest_command(changed, root)
             self._verify_running = True
             self._set_status("Auto-verify: running targeted tests...")
-            worker = _VerifyWorker(command, str(root), targets=targets, parent=self)
+            use_daemon = bool(
+                getattr(self.state.config_service.config.ai, "test_daemon", True)
+            )
+            worker = _VerifyWorker(
+                command, str(root), targets=targets, use_daemon=use_daemon, parent=self
+            )
             worker.finished_with_result.connect(self._on_verify_finished)
             worker.finished.connect(worker.deleteLater)
             self._verify_worker = worker
@@ -4417,6 +4626,7 @@ class ChatPanel(QWidget):
         self._pending_kilo_permission = None
         self.approval_card.setVisible(False)
         self.send_btn.setEnabled(True)
+        self.cancel_btn.setVisible(False)
         self.cancel_btn.setEnabled(False)
         stopped = self._cancel_requested or stop_reason == "cancelled"
         state = "cancelled" if stopped else "completed" if code == 0 else "failed"
@@ -4456,7 +4666,7 @@ class ChatPanel(QWidget):
         written title on the transcript header.
         """
         session_id = session_id or self._kilo_session_id
-        if not session_id or self._title_jobs.get(session_id):
+        if not session_id:
             return
         from aura.core.title_generation import maybe_generate_title
 
@@ -4488,6 +4698,7 @@ class ChatPanel(QWidget):
         self._pending_kilo_permission = None
         self.approval_card.setVisible(False)
         self.send_btn.setEnabled(True)
+        self.cancel_btn.setVisible(False)
         self.cancel_btn.setEnabled(False)
         self._set_status("Kilo error")
         self._append_html(f"<pre>[error] {_esc(err)}</pre>")
@@ -4848,6 +5059,8 @@ class ChatPanel(QWidget):
                 return
         self.followup_bar.setVisible(False)
         full_prompt = self._compose_prompt_with_attachments(raw_text)
+        if self._autonomous_enabled():
+            full_prompt = _AUTONOMOUS_PREAMBLE + full_prompt
         self._attached_contexts.clear()
         self._rebuild_context_bar()
         if self._kilo_worker is not None or self._kilo_pending_prompt:
@@ -4966,25 +5179,111 @@ class ChatPanel(QWidget):
     def _toggle_plan_sidebar(self, checked: bool) -> None:
         if not hasattr(self, "plan_sidebar"):
             return
-        splitter = getattr(self, "sidebar_splitter", None)
         if checked:
-            if splitter is not None:
-                splitter.setVisible(False)
-            self.sessions_sidebar.setVisible(False)
-            self.plan_sidebar.setVisible(True)
-            if self.sidebar_toggle.isChecked():
-                self.sidebar_toggle.blockSignals(True)
-                self.sidebar_toggle.setChecked(False)
-                self.sidebar_toggle.blockSignals(False)
+            self._select_sidebar_view("plan")
         else:
-            self.plan_sidebar.setVisible(False)
-            if splitter is not None:
-                splitter.setVisible(True)
-            self.sessions_sidebar.setVisible(True)
-            if not self.sidebar_toggle.isChecked():
-                self.sidebar_toggle.blockSignals(True)
-                self.sidebar_toggle.setChecked(True)
-                self.sidebar_toggle.blockSignals(False)
+            self._select_sidebar_view(getattr(self, "_pre_plan_view", "files"))
+
+    def _new_worktree_agent_session(self) -> None:
+        """Create an isolated git worktree and ask the shell to open it.
+
+        Kilo sessions are cwd-scoped, so the worktree gets its own agent
+        context, rules, and change tracking — the building block for
+        parallel agent runs.
+        """
+        root = self.state.workspace.root
+        if root is None:
+            self._set_status("Open a workspace first")
+            return
+        try:
+            git = GitAdapter(str(root))
+            if not git.is_repo():
+                raise RuntimeError("workspace is not a git repository")
+        except Exception as exc:
+            self._set_status(f"Worktree unavailable: {exc}")
+            return
+        name, ok = QInputDialog.getText(
+            self,
+            "New worktree agent session",
+            "Session / branch name:",
+            text="agent-task",
+        )
+        if not ok or not name.strip():
+            return
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", name.strip()).strip("-") or "agent-task"
+        target = Path(root) / ".worktrees" / slug
+        try:
+            git.add_worktree(target, branch=name.strip())
+        except Exception as exc:
+            self._set_status(f"Worktree failed: {exc}")
+            return
+        self._ensure_worktrees_ignored(Path(root))
+        self._set_status(f"Worktree ready: .worktrees/{slug}")
+        self.open_workspace_requested.emit(str(target))
+
+    @staticmethod
+    def _ensure_worktrees_ignored(root: Path) -> None:
+        ignore = root / ".gitignore"
+        try:
+            text = ignore.read_text(encoding="utf-8", errors="replace") if ignore.is_file() else ""
+            if ".worktrees/" not in text.splitlines():
+                with ignore.open("a", encoding="utf-8") as handle:
+                    if text and not text.endswith("\n"):
+                        handle.write("\n")
+                    handle.write(".worktrees/\n")
+        except OSError:
+            pass
+
+    # -- sidebar views (VS Code activity-bar style) ------------------------
+    def _select_sidebar_view(self, view: str) -> None:
+        """Switch the left-rail view: chats | files | search | git | plan."""
+        if view in ("files", "search", "git") and self._explorer_page is None:
+            view = "plan"
+        if view == "chats":
+            self.sidebar_pages.setCurrentWidget(self.sessions_sidebar)
+            self._sidebar_view = "chats"
+        elif view in ("files", "search", "git"):
+            switch = getattr(self._explorer_page, "switch_tab", None)
+            if callable(switch):
+                switch(view)
+            self.sidebar_pages.setCurrentWidget(self._explorer_page)
+            self._sidebar_view = view
+        elif view == "plan" and hasattr(self, "plan_sidebar"):
+            if self._sidebar_view != "plan":
+                self._pre_plan_view = self._sidebar_view
+            self.sidebar_pages.setCurrentWidget(self.plan_sidebar)
+            self._sidebar_view = "plan"
+        else:
+            # Unknown/legacy views (e.g. "chats") fall back to the default.
+            fallback = "files" if self._explorer_page is not None else "plan"
+            if fallback != view or view != self._sidebar_view:
+                self._select_sidebar_view(fallback)
+                return
+
+        plan_toggle = getattr(self, "plan_toggle", None)
+        if plan_toggle is not None:
+            plan_toggle.blockSignals(True)
+            plan_toggle.setChecked(self._sidebar_view == "plan")
+            plan_toggle.blockSignals(False)
+
+        # Choosing a view implies the rail should be visible.
+        stack = getattr(self, "sidebar_stack", None)
+        if stack is not None and not stack.isVisible():
+            stack.setVisible(True)
+            sidebar_toggle = getattr(self, "sidebar_toggle", None)
+            if sidebar_toggle is not None and not sidebar_toggle.isChecked():
+                sidebar_toggle.blockSignals(True)
+                sidebar_toggle.setChecked(True)
+                sidebar_toggle.blockSignals(False)
+
+        self.sidebar_view_changed.emit(self._sidebar_view)
+
+    def select_sidebar_view(self, view: str) -> None:
+        """Public entry point used by the shell (palette, rail, shortcuts)."""
+        self._select_sidebar_view(view)
+
+    def current_sidebar_view(self) -> str:
+        return getattr(self, "_sidebar_view", "files")
 
     def _build_plan_sidebar(self) -> QWidget:
         """Build the plan sidebar widget (Qoder-style plan panel)."""
@@ -4993,12 +5292,12 @@ class ChatPanel(QWidget):
         container = QWidget()
         container.setObjectName("planSidebar")
         layout = QVBoxLayout(container)
-        layout.setContentsMargins(8, 10, 8, 8)
-        layout.setSpacing(8)
+        layout.setContentsMargins(8, 6, 8, 6)
+        layout.setSpacing(6)
 
         # Header
         header = QHBoxLayout()
-        header.setSpacing(8)
+        header.setSpacing(6)
         title = QLabel("Plan")
         title.setObjectName("kali-text-strong")
         header.addWidget(title)
@@ -5014,7 +5313,7 @@ class ChatPanel(QWidget):
         self.plan_steps_widget = QWidget()
         self.plan_steps_layout = QVBoxLayout(self.plan_steps_widget)
         self.plan_steps_layout.setContentsMargins(0, 0, 0, 0)
-        self.plan_steps_layout.setSpacing(6)
+        self.plan_steps_layout.setSpacing(4)
         self.plan_steps_layout.addStretch(1)
 
         scroll.setWidget(self.plan_steps_widget)
@@ -5058,12 +5357,12 @@ class ChatPanel(QWidget):
             row.setObjectName("planStepRow")
             row.setProperty("state", status)
             row_layout = QHBoxLayout(row)
-            row_layout.setContentsMargins(8, 6, 8, 6)
-            row_layout.setSpacing(8)
+            row_layout.setContentsMargins(6, 4, 6, 4)
+            row_layout.setSpacing(6)
 
             num_label = QLabel(f"{i+1}.")
             num_label.setObjectName("kali-text-muted")
-            num_label.setFixedWidth(24)
+            num_label.setFixedWidth(20)
             row_layout.addWidget(num_label)
 
             glyph_label = QLabel(glyph)
@@ -5101,24 +5400,6 @@ class ChatPanel(QWidget):
                     getattr(self, "_pre_fullscreen_sidebar_visible", True)
                     and self.sidebar_toggle.isChecked()
                 )
-            self.fullscreen_toggled.emit(self._fullscreen)
-            return
-        sidebar = getattr(self, "sessions_sidebar", None)
-        plan_sidebar = getattr(self, "plan_sidebar", None)
-        if sidebar is not None:
-            if on:
-                self._pre_fullscreen_sidebar_visible = sidebar.isVisible()
-                self._pre_fullscreen_plan_visible = plan_sidebar.isVisible() if plan_sidebar else False
-                sidebar.setVisible(False)
-                if plan_sidebar:
-                    plan_sidebar.setVisible(False)
-            else:
-                sidebar.setVisible(
-                    getattr(self, "_pre_fullscreen_sidebar_visible", True)
-                    and self.sidebar_toggle.isChecked()
-                )
-                if plan_sidebar:
-                    plan_sidebar.setVisible(getattr(self, "_pre_fullscreen_plan_visible", False))
         self.fullscreen_toggled.emit(self._fullscreen)
 
     def _update_strip(self) -> None:
@@ -5274,7 +5555,7 @@ class ChatPanel(QWidget):
         agent = "Kilo CLI"
         mode = self._mode_label
         self.input.setPlaceholderText(
-            f"Ask {model} ({agent} · {mode}) — '/' commands, '@' files, drop files, Enter to send"
+            f"Ask {model} ({agent} · {mode}) — @ files, / commands, Enter to send"
         )
 
     def _attach_dropped_files(self, paths: list) -> None:

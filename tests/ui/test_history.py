@@ -368,3 +368,59 @@ def test_history_dialog_import_rejects_non_session_json(
     dialog.import_btn.click()
     assert storage.list_sessions(str(tmp_path)) == []
     dialog.close()
+
+
+def test_autonomous_mode_wraps_prompt_and_forces_verify(qapp, app_state) -> None:
+    from aura.ui.widgets.chat_panel import _AUTONOMOUS_PREAMBLE
+
+    panel = ChatPanel(app_state)
+    panel.input.setPlainText("fix the login bug")
+    captured: dict[str, str] = {}
+    panel._route_prompt = lambda raw, full, **kw: captured.update(raw=raw, full=full)  # type: ignore[assignment]
+
+    panel.kilo_autonomous.setChecked(True)
+    panel.send_message()
+
+    assert captured["raw"] == "fix the login bug"
+    assert captured["full"].startswith(_AUTONOMOUS_PREAMBLE)
+    assert "fix the login bug" in captured["full"]
+
+    enabled, retries = panel._auto_verify_settings()
+    assert enabled
+    assert retries >= 3
+
+    # Verify-loop follow-ups routed directly must not be re-wrapped.
+    captured.clear()
+    panel._route_prompt("verify follow-up", "verify follow-up")
+    assert not captured["full"].startswith(_AUTONOMOUS_PREAMBLE)
+    panel.close()
+
+
+def test_worktree_agent_session_creates_worktree_and_requests_open(
+    qapp, app_state, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.name", "t"], check=True)
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "a.py"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "-m", "init"], check=True, capture_output=True)
+
+    from aura.ui.qt import QInputDialog
+
+    monkeypatch.setattr(
+        QInputDialog, "getText", staticmethod(lambda *a, **k: ("feat-x", True))
+    )
+    panel = ChatPanel(app_state)
+    emitted: list[str] = []
+    panel.open_workspace_requested.connect(emitted.append)
+
+    panel._new_worktree_agent_session()
+
+    target = tmp_path / ".worktrees" / "feat-x"
+    assert target.is_dir()
+    assert emitted == [str(target)]
+    assert ".worktrees/" in (tmp_path / ".gitignore").read_text(encoding="utf-8")
+    panel.close()

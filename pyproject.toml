@@ -44,7 +44,7 @@ addopts = "-q --tb=short"
 line-length = 120
 target-version = "py311"
 # Local tooling and runtime folders are not project source.
-extend-exclude = [".freebuff", ".workbuddy-ai", ".local", "src/aura_ide.egg-info"]
+extend-exclude = [".freebuff", ".workbuddy-ai", ".local", "src/aura_ide.egg-info", "_smoke_*.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
@@ -53,3 +53,6 @@ select = ["E", "F", "I", "B", "UP"]
 # Long single-line tool and model description strings; wrapping them hurts readability.
 "src/aura/ai/model_registry.py" = ["E501"]
 "src/aura/ui/theme/tokens.py" = ["E501"]
+# Inline SVG icon path data; splitting the strings hurts readability.
+"src/aura/ui/main_window.py" = ["E501"]
+"src/aura/ui/widgets/file_icons.py" = ["E501"]

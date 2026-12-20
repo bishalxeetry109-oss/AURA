@@ -1056,7 +1056,8 @@ QStatusBar::item {{ border: none; }}
 QStatusBar QLabel#usageIndicator,
 QStatusBar QLabel#costIndicator,
 QStatusBar QLabel#modelIndicator,
-QStatusBar QLabel#projectIndicator {{
+QStatusBar QLabel#projectIndicator,
+QStatusBar QLabel#agentIndicator {{
     color: {t["text_muted"]};
     padding: 0 8px;
     font-family: {MONO_STACK};
@@ -1064,7 +1065,8 @@ QStatusBar QLabel#projectIndicator {{
 }}
 QStatusBar QLabel#costIndicator,
 QStatusBar QLabel#modelIndicator,
-QStatusBar QLabel#usageIndicator {{
+QStatusBar QLabel#usageIndicator,
+QStatusBar QLabel#agentIndicator {{
     border-left: 1px solid {t["border_subtle"]};
 }}
 QStatusBar QLabel#budgetIndicator {{
@@ -1221,12 +1223,19 @@ QTabBar {{
 QTabBar::tab {{
     background: transparent;
     color: {t["text_muted"]};
-    padding: 6px 12px;
+    padding: 5px 10px;
     border: none;
     border-bottom: 2px solid transparent;
     margin-right: 1px;
     font-size: 8.5pt;
     font-weight: 500;
+}}
+/* Editor tabs sit on the editor surface, like VS Code */
+QTabWidget#editorTabs QTabBar {{
+    background: {t["editor_bg"]};
+}}
+QTabWidget#editorTabs QTabBar::tab {{
+    padding: 5px 10px 4px 10px;
 }}
 QTabBar::tab:selected {{
     background: {t["surface_alt"]};
@@ -1553,8 +1562,12 @@ QPushButton#contextFile {{
 }}
 
 /* Panel toolbars & filter bars */
-QWidget#panelToolbar, QWidget#terminalSessionBar, QWidget#explorerFilterBar, QWidget#find_bar {{
+QWidget#panelToolbar, QWidget#terminalSessionBar, QWidget#find_bar {{
     background: {t["surface"]};
+    border-bottom: 1px solid {t["border"]};
+}}
+QWidget#explorerFilterBar {{
+    background: {t["sidebar"]};
     border-bottom: 1px solid {t["border"]};
 }}
 QWidget#terminalInputRow {{
@@ -1803,13 +1816,22 @@ QComboBox#headerPill:focus {{
     color: {t["text"]};
 }}
 
+/* Terminal tabs sit on the panel surface, like VS Code */
+QTabWidget#terminalTabs {{
+    background: {t["sidebar"]};
+}}
+QTabWidget#terminalTabs QTabBar::tab {{
+    padding: 4px 10px;
+    font-size: 8.5pt;
+}}
+
 /* Terminal & Output surfaces */
 QPlainTextEdit#terminalOutput {{
     background: {t["terminal_bg"]};
     color: {t["terminal_fg"]};
     border: none;
     border-radius: 0px;
-    padding: 10px 14px;
+    padding: 8px 12px;
     font-family: {MONO_STACK};
     font-size: 10pt;
     selection-background-color: {t["selection"]};
@@ -1834,7 +1856,7 @@ QPlainTextEdit#outputLog {{
     color: {t["text_muted"]};
     border: none;
     border-radius: 0px;
-    padding: 10px 14px;
+    padding: 8px 12px;
     font-family: {MONO_STACK};
     font-size: 9pt;
     selection-background-color: {t["selection"]};
@@ -1892,8 +1914,8 @@ QLabel#chip[state="warn"] {{
     background: {warning_tint};
 }}
 QLabel#healthChip {{
-    font-size: 10pt;
-    padding: 0 3px;
+    font-size: 8pt;
+    padding: 0 6px;
 }}
 QLabel#healthChip[state="healthy"] {{ color: {t["health_healthy"]}; }}
 QLabel#healthChip[state="unhealthy"] {{ color: {t["health_unhealthy"]}; }}
@@ -1923,8 +1945,6 @@ QToolBar#navRail {{
     border-right: 1px solid {t["border"]};
     padding: 4px 4px;
     spacing: 4px;
-    min-width: {PANEL["rail"]}px;
-    max-width: {PANEL["rail"]}px;
 }}
 QToolButton#railButton {{
     background: transparent;
@@ -1934,10 +1954,6 @@ QToolButton#railButton {{
     padding: 0px;
     font-size: 11pt;
     font-weight: 500;
-    min-width: 34px;
-    max-width: 34px;
-    min-height: 34px;
-    max-height: 34px;
 }}
 QToolButton#railButton:hover {{
     background: {t["surface_alt"]};
@@ -1958,6 +1974,18 @@ QToolButton#railButton:checked {{
 QToolButton#railButton:focus {{
     border: 1px solid {t["accent_border"]};
     border-radius: {r_sm}px;
+}}
+QFrame#railSeparator {{
+    background: {t["border"]};
+    border: none;
+}}
+QLabel#railBadge {{
+    background: {t["accent"]};
+    color: #ffffff;
+    border-radius: 8px;
+    font-size: 8pt;
+    font-weight: 700;
+    padding: 0px;
 }}
 
 /* ======================================================
@@ -2110,10 +2138,14 @@ QFrame#chatComposer {{
     background: {t.get("chat_composer_bg", t["surface"])};
     border: 1px solid {t["border"]};
     border-top-color: {white_12 if not is_light else t["border_strong"]};
-    border-radius: {r_xl}px;
+    border-radius: {r_lg}px;
 }}
 QFrame#chatComposer:focus-within {{
     border-color: {t["accent"]};
+}}
+QWidget#chatDetailsPanel {{
+    background: transparent;
+    border-top: 1px solid {t["border"]};
 }}
 QScrollArea#chatScroll, QScrollArea#chatScroll::viewport, QWidget#chatBody {{
     background: {t["bg"]};
@@ -2138,8 +2170,8 @@ QFrame#messageRow {{
     border: none;
 }}
 QLabel#msgAvatar {{
-    border-radius: 14px;
-    font-size: 9pt;
+    border-radius: 12px;
+    font-size: 8.5pt;
     font-weight: 700;
 }}
 QLabel#msgAvatar[kind="user"] {{
@@ -2367,11 +2399,11 @@ QScrollArea#kali-well-3d {{
     border: none;
 }}
 
-/* Composer: roomier and rounded, quiet accent on focus */
+/* Composer: dense input, quiet accent on focus */
 QPlainTextEdit#kali-input-3d {{
     font-size: 10pt;
-    padding: 9px 13px;
-    border-radius: {r_xl}px;
+    padding: 7px 11px;
+    border-radius: {r_md}px;
     background-color: {surface_raised};
 }}
 QPlainTextEdit#kali-input-3d:focus {{
@@ -2382,7 +2414,7 @@ QPlainTextEdit#kali-input-3d:focus {{
 /* Message bubbles: Qoder-style — solid tinted user bubble, assistant
    text sits directly on the canvas */
 QFrame#kali-message-bubble-3d {{
-    border-radius: {r_xl}px;
+    border-radius: {r_lg}px;
 }}
 QFrame#kali-message-bubble-3d[kind="user"] {{
     background: {t["chat_user_bg"]};
@@ -2407,7 +2439,7 @@ QLabel#kali-text-hero {{
 
 /* Chips and primary action: a touch more presence */
 QLabel#kali-chip-3d {{
-    padding: 3px 11px;
+    padding: 2px 9px;
 }}
 QPushButton#kali-btn-primary-3d, QToolButton#kali-btn-primary-3d {{
     padding: 7px 18px;
@@ -2453,7 +2485,7 @@ QPushButton#kali-btn-send {{
     background: {t["accent"]};
     color: {primary_fg};
     border: none;
-    border-radius: 18px;
+    border-radius: 16px;
     font-size: 13pt;
     font-weight: 700;
     padding: 0;
@@ -2502,48 +2534,50 @@ QWidget#sessionsSidebar {{
 }}
 QLabel#sessionsHeader {{
     color: {t["text"]};
-    font-size: 12pt;
-    font-weight: 700;
-    padding: 2px 0;
+    font-size: 10.5pt;
+    font-weight: 600;
+    padding: 0;
 }}
 QLabel#sessionsCount {{
     color: {t["text_faint"]};
     background: {t["surface_alt"]};
     border: 1px solid {t["border"]};
     border-radius: {r_pill}px;
-    padding: 1px 7px;
-    font-size: 8pt;
+    padding: 0px 6px;
+    font-size: 7.5pt;
     font-weight: 700;
+    min-height: 14px;
 }}
 QPushButton#sessionsNewButton {{
-    background: {t["accent_soft"]};
-    color: {primary_fg};
-    border: 1px solid {t["accent_border"]};
-    border-top-color: {white_28};
-    border-radius: {r_md}px;
-    padding: 8px 12px;
+    background: {t["surface_alt"]};
+    color: {t["text"]};
+    border: 1px solid {t["border"]};
+    border-top-color: {t["border_strong"]};
+    border-radius: {r_sm}px;
+    padding: 4px 10px;
     text-align: left;
-    font-size: 9.5pt;
-    font-weight: 600;
+    font-size: 9pt;
+    font-weight: 500;
 }}
 QPushButton#sessionsNewButton:hover:!disabled {{
-    background: {t["accent_soft"]};
-    border-color: {t["accent"]};
+    background: {t["surface_hover"]};
+    border-color: {t["border_strong"]};
 }}
 QPushButton#sessionsNewButton:pressed:!disabled {{
-    background: {t["accent_strong"]};
+    background: {t["surface"]};
 }}
 QPushButton#sessionsNewButton:disabled {{
-    background: {t["surface_alt"]};
     color: {t["text_faint"]};
+    background: {t["surface"]};
     border-color: {t["border"]};
 }}
 QLineEdit#sessionsSearch {{
     background: {t["surface"]};
     color: {t["text"]};
     border: 1px solid {t["border"]};
-    border-radius: {r_md}px;
-    padding: 6px 10px;
+    border-radius: {r_sm}px;
+    padding: 3px 8px;
+    min-height: 18px;
     font-size: 9pt;
 }}
 QLineEdit#sessionsSearch:hover {{
@@ -2563,7 +2597,7 @@ QLabel#sessionsSectionLabel {{
     font-weight: 700;
     letter-spacing: 0.8px;
     text-transform: uppercase;
-    padding: 7px 2px 1px;
+    padding: 4px 2px 0;
 }}
 QWidget#sessionRow {{
     background: transparent;
@@ -2584,12 +2618,12 @@ QWidget#sessionRow[active="true"] QFrame#sessionAccent {{
 }}
 QLabel#sessionTitle {{
     color: {t["text_muted"]};
-    font-size: 10pt;
+    font-size: 9.5pt;
     font-weight: 500;
 }}
 QLabel#sessionMeta {{
     color: {t["text_faint"]};
-    font-size: 8pt;
+    font-size: 7.5pt;
 }}
 QWidget#sessionRow[active="true"] QLabel#sessionTitle {{
     color: {t["text"]};
@@ -2603,8 +2637,8 @@ QToolButton#sessionAction {{
     color: {t["text_faint"]};
     border: 1px solid transparent;
     border-radius: {r_sm}px;
-    padding: 1px 4px;
-    font-size: 8pt;
+    padding: 0px 3px;
+    font-size: 7.5pt;
 }}
 QToolButton#sessionAction:hover {{
     background: {t["surface_hover"]};
@@ -2613,15 +2647,15 @@ QToolButton#sessionAction:hover {{
 }}
 QLabel#sessionsEmptyLabel {{
     color: {t["text_muted"]};
-    font-size: 9.5pt;
-    padding: 20px 14px;
+    font-size: 9pt;
+    padding: 16px 12px;
 }}
 QPushButton#sessionsEmptyAction {{
     background: transparent;
     color: {t["accent_soft"]};
     border: 1px solid {t["accent_border"]};
-    border-radius: {r_md}px;
-    padding: 6px 12px;
+    border-radius: {r_sm}px;
+    padding: 4px 10px;
     font-size: 9pt;
     font-weight: 600;
 }}
@@ -2630,7 +2664,7 @@ QPushButton#sessionsEmptyAction:hover {{
 }}
 QLabel#sessionsFooterLabel {{
     color: {t["text_faint"]};
-    font-size: 8pt;
+    font-size: 7.5pt;
 }}
 QLabel#sessionsVersion {{
     color: {t["text_faint"]};
@@ -2642,8 +2676,8 @@ QToolButton#sessionsToolButton {{
     color: {t["text_faint"]};
     border: none;
     border-radius: {r_sm}px;
-    padding: 2px 5px;
-    font-size: 10pt;
+    padding: 1px 4px;
+    font-size: 9.5pt;
 }}
 QToolButton#sessionsToolButton:hover {{
     background: {t["surface_hover"]};
@@ -2657,16 +2691,15 @@ QToolButton#sessionsToolButton:disabled {{
    Explorer action bar (VS Code-style header buttons)
    ====================================================== */
 QWidget#explorerActionBar {{
-    background: {t["surface"]};
-    border-bottom: 1px solid {t["border"]};
+    background: {t["sidebar"]};
 }}
 QToolButton#explorerActionButton {{
     background: transparent;
     color: {t["text_muted"]};
     border: 1px solid transparent;
     border-radius: {r_sm}px;
-    padding: 3px 7px;
-    font-size: 10pt;
+    padding: 2px 6px;
+    font-size: 9.5pt;
 }}
 QToolButton#explorerActionButton:hover {{
     background: {t["surface_alt"]};
@@ -2683,7 +2716,7 @@ QFrame#explorerHeader {{
 }}
 QLabel#explorerSectionLabel {{
     color: {t["text_muted"]};
-    font-size: 8.5pt;
+    font-size: 8pt;
     font-weight: 700;
     letter-spacing: 1px;
 }}
@@ -2708,20 +2741,20 @@ QFrame#explorerEmpty {{
 }}
 QLabel#explorerEmptyTitle {{
     color: {t["text"]};
-    font-size: 11.5pt;
+    font-size: 11pt;
     font-weight: 700;
 }}
 QLabel#explorerEmptyHint {{
     color: {t["text_muted"]};
-    font-size: 9.5pt;
+    font-size: 9pt;
 }}
 QPushButton#explorerEmptyButton {{
     background: {t["surface"]};
     color: {t["text"]};
     border: 1px solid {t["border"]};
     border-radius: {r_sm}px;
-    padding: 7px 14px;
-    font-size: 10pt;
+    padding: 5px 12px;
+    font-size: 9pt;
     font-weight: 600;
 }}
 QPushButton#explorerEmptyButton:hover {{
@@ -2751,7 +2784,7 @@ QWidget#explorerPanelHeader {{
 }}
 QLabel#panelTitle {{
     color: {t["text"]};
-    font-size: 11pt;
+    font-size: 10.5pt;
     font-weight: 700;
 }}
 QWidget#explorerTabRow {{
@@ -2762,9 +2795,12 @@ QToolButton#explorerTabButton {{
     background: transparent;
     color: {t["text_muted"]};
     border: 1px solid transparent;
+    border-bottom: 2px solid transparent;
     border-radius: {r_sm}px;
-    padding: 4px 10px;
-    font-size: 9.5pt;
+    padding: 4px 14px;
+    min-width: 36px;
+    min-height: 24px;
+    font-size: 10pt;
     font-weight: 600;
 }}
 QToolButton#explorerTabButton:hover {{
@@ -2775,6 +2811,7 @@ QToolButton#explorerTabButton:checked {{
     background: {accent_subtle};
     color: {t["accent_soft"]};
     border-color: {accent_25};
+    border-bottom-color: {t["accent"]};
 }}
 
 /* ======================================================
@@ -2784,54 +2821,100 @@ QWidget#kiloSidebar {{
     background: {t["sidebar"]};
     border-right: 1px solid {t["border"]};
 }}
+/* VS Code-style activity strip on the left edge of the sidebar rail */
+QWidget#kiloSidebarIcons {{
+    background: {t["sidebar"]};
+    border-right: 1px solid {t["border_subtle"]};
+}}
+QWidget#kiloSidebarPages {{
+    background: {t["sidebar"]};
+}}
+QToolButton#kiloSidebarIcon {{
+    background: transparent;
+    color: {t["text_muted"]};
+    border: none;
+    border-left: 2px solid transparent;
+    border-radius: 0;
+    padding: 0;
+    font-size: 12pt;
+    min-width: 30px;
+    max-width: 30px;
+    min-height: 30px;
+    max-height: 30px;
+}}
+QToolButton#kiloSidebarIcon:hover {{
+    background: {t["surface_alt"]};
+    color: {t["text"]};
+}}
+QToolButton#kiloSidebarIcon:checked {{
+    background: {accent_subtle};
+    color: {t["text"]};
+    border-left: 2px solid {t["accent"]};
+}}
 QSplitter#kiloSidebarSplitter {{
     background: {t["sidebar"]};
     border: none;
 }}
 QSplitter#kiloSidebarSplitter::handle {{
     background: {t["border"]};
+    height: 3px;
 }}
 QSplitter#kiloSidebarSplitter::handle:hover {{
     background: {t["accent"]};
 }}
 
+/* Plan sidebar (left rail alternate view) */
+QWidget#planSidebar {{
+    background: {t["sidebar"]};
+}}
+QFrame#planStepRow {{
+    background: {t["surface_alt"]};
+    border: 1px solid {t["border_subtle"]};
+    border-radius: {r_sm}px;
+}}
+QFrame#planStepRow[state="in_progress"], QFrame#planStepRow[state="running"] {{
+    border-color: {accent_45};
+    background: {accent_subtle};
+}}
+QFrame#planStepRow[state="completed"], QFrame#planStepRow[state="done"] {{
+    border-color: {success_40};
+}}
+
 /* Project selector card */
 QFrame#projectSelector {{
-    background: {surface_raised};
+    background: {t["sidebar"]};
     border-bottom: 1px solid {t["border"]};
-    border-radius: 0px;
 }}
 QFrame#projectSelector:hover {{
-    background: {t["surface_hover"]};
+    background: {t["surface_alt"]};
 }}
 QLabel#projectSelectorIcon {{
     color: {t["accent_soft"]};
-    font-size: 14pt;
+    font-size: 12pt;
 }}
 QLabel#projectSelectorName {{
     color: {t["text"]};
-    font-size: 10.5pt;
+    font-size: 10pt;
     font-weight: 600;
 }}
 QLabel#projectSelectorPath {{
     color: {t["text_faint"]};
-    font-size: 8.5pt;
+    font-size: 8pt;
     font-family: {MONO_STACK};
 }}
 
 /* Explorer / Source Control / Search section headers */
 QWidget#explorerSectionHeaderRow {{
     background: {t["sidebar"]};
-    border-bottom: 1px solid {t["border_subtle"]};
 }}
 QToolButton#explorerSectionHeader {{
     background: transparent;
     color: {t["text_faint"]};
     border: none;
     border-radius: {r_sm}px;
-    padding: 3px 8px;
-    font-size: 8.5pt;
-    font-weight: 600;
+    padding: 1px 6px;
+    font-size: 8pt;
+    font-weight: 700;
     letter-spacing: 0.5px;
     text-transform: uppercase;
 }}
@@ -2844,26 +2927,27 @@ QLabel#explorerBadge {{
     color: {t["accent_soft"]};
     border: 1px solid {accent_25};
     border-radius: {r_pill}px;
-    padding: 1px 7px;
+    padding: 0px 6px;
     font-size: 7.5pt;
     font-weight: 700;
     font-family: {MONO_STACK};
-    min-width: 18px;
+    min-width: 16px;
+    min-height: 14px;
+    max-height: 14px;
     qproperty-alignment: AlignCenter;
 }}
 
 /* Explorer action bar + tree */
 QWidget#explorerActionBar {{
-    background: {t["surface"]};
-    border-bottom: 1px solid {t["border"]};
+    background: {t["sidebar"]};
 }}
 QToolButton#explorerActionButton {{
     background: transparent;
     color: {t["text_muted"]};
     border: 1px solid transparent;
     border-radius: {r_sm}px;
-    padding: 3px 7px;
-    font-size: 10pt;
+    padding: 2px 6px;
+    font-size: 9.5pt;
 }}
 QToolButton#explorerActionButton:hover {{
     background: {t["surface_alt"]};
@@ -2874,12 +2958,12 @@ QTreeView#explorerTree {{
     background: {t["bg"]};
     border: none;
     outline: none;
-    padding: 4px 2px;
+    padding: 2px 2px;
 }}
 QTreeView#explorerTree::item {{
-    padding: 5px 10px;
+    padding: 1px 6px;
     border-radius: {r_sm}px;
-    margin: 1px 2px;
+    margin: 0px 2px;
 }}
 QTreeView#explorerTree::item:hover {{
     background: {t["surface_alt"]};
@@ -2891,6 +2975,23 @@ QTreeView#explorerTree::item:selected {{
 QTreeView#explorerTree::branch {{
     background: transparent;
     color: {t["text_muted"]};
+}}
+/* Dense rows for the flat lists that live inside sidebar sections
+   (search results, git changes, diagnostics). */
+QTreeWidget#flatTree, QTreeView#flatTree {{
+    padding: 2px 2px;
+}}
+QTreeWidget#flatTree::item, QTreeView#flatTree::item {{
+    padding: 3px 8px;
+    border-radius: {r_sm}px;
+    margin: 0px 2px;
+}}
+QTreeWidget#flatTree::item:hover, QTreeView#flatTree::item:hover {{
+    background: {t["surface_alt"]};
+}}
+QTreeWidget#flatTree::item:selected, QTreeView#flatTree::item:selected {{
+    background: {t["selection"]};
+    color: {t["text"]};
 }}
 
 /* Empty state in explorer */
@@ -2935,11 +3036,10 @@ QPushButton#explorerEmptyButton[secondary="true"]:hover {{
    ====================================================== */
 QWidget#gitBranchRow {{
     background: {t["sidebar"]};
-    border-bottom: 1px solid {t["border"]};
 }}
 QLabel#gitBranchGlyph {{
     color: {t["accent_soft"]};
-    font-size: 11pt;
+    font-size: 10pt;
     font-weight: 600;
 }}
 QComboBox#flatCombo {{
@@ -2947,8 +3047,8 @@ QComboBox#flatCombo {{
     color: {t["text"]};
     border: 1px solid {t["border"]};
     border-radius: {r_sm}px;
-    padding: 3px 10px;
-    min-height: 20px;
+    padding: 2px 8px;
+    min-height: 18px;
     font-size: 9pt;
     font-weight: 500;
 }}
@@ -2960,15 +3060,14 @@ QComboBox#flatCombo:focus {{
 }}
 QWidget#gitCommitBox {{
     background: {t["sidebar"]};
-    border-bottom: 1px solid {t["border"]};
 }}
 QLineEdit#gitCommitInput {{
     background: {t["surface"]};
     color: {t["text"]};
     border: 1px solid {t["border"]};
     border-radius: {r_sm}px;
-    padding: 6px 10px;
-    font-size: 9.5pt;
+    padding: 4px 8px;
+    font-size: 9pt;
 }}
 QLineEdit#gitCommitInput:hover {{
     border-color: {t["border_strong"]};
@@ -2986,8 +3085,11 @@ QLineEdit#gitNewBranchInput {{
     color: {t["text"]};
     border: 1px solid {t["border"]};
     border-radius: {r_sm}px;
-    padding: 4px 10px;
+    padding: 3px 8px;
     font-size: 9pt;
+}}
+QWidget#gitHistoryHeader {{
+    background: {t["sidebar"]};
 }}
 QLineEdit#gitNewBranchInput:hover {{
     border-color: {t["border_strong"]};
@@ -3034,15 +3136,15 @@ QToolButton#kali-strip-btn:checked {{
 QLabel#kali-strip-label {{
     background: transparent;
     color: {t["text_faint"]};
-    font-size: 8.5pt;
+    font-size: 8pt;
 }}
 QToolButton#kali-strip-btn {{
     background: transparent;
     color: {t["text_faint"]};
     border: none;
     border-radius: {r_sm}px;
-    padding: 2px 6px;
-    font-size: 8.5pt;
+    padding: 1px 5px;
+    font-size: 8pt;
 }}
 QToolButton#kali-strip-btn:hover {{
     background: {t["surface_alt"]};
@@ -3061,8 +3163,8 @@ QToolButton#chatFooterPill {{
     color: {t["text_muted"]};
     border: none;
     border-radius: {r_sm}px;
-    padding: 4px 10px;
-    font-size: 9pt;
+    padding: 3px 8px;
+    font-size: 8.5pt;
     font-weight: 600;
 }}
 QToolButton#chatFooterPill:hover {{
@@ -3073,8 +3175,8 @@ QToolButton#kali-pill-btn {{
     background: {t["surface"]};
     color: {t["text_muted"]};
     border: 1px solid {t["border"]};
-    border-radius: 13px;
-    padding: 3px 12px;
+    border-radius: 10px;
+    padding: 2px 10px;
     font-size: 9pt;
     font-weight: 600;
 }}
@@ -3104,16 +3206,17 @@ QComboBox#kali-pill-combo {{
     background: {t["surface"]};
     color: {t["text_muted"]};
     border: 1px solid {t["border"]};
-    border-radius: 13px;
-    padding: 2px 10px;
+    border-radius: 10px;
+    padding: 2px 8px;
     font-size: 9pt;
     font-weight: 600;
-    min-height: 20px;
+    min-height: 18px;
 }}
 QComboBox#kali-pill-combo:hover {{
     background: {t["surface_alt"]};
     color: {t["text"]};
     border-color: {t["accent_soft"]};
+}}
 QComboBox#kali-pill-combo::drop-down {{
     border: none;
     width: 16px;
@@ -3149,8 +3252,6 @@ QToolBar#dockRail {{
     border-left: 1px solid {t["border"]};
     padding: 4px 0;
     spacing: 2px;
-    min-width: 36px;
-    max-width: 36px;
 }}
 QToolButton#dockRailButton {{
     background: transparent;
@@ -3237,6 +3338,7 @@ QLabel#privacyIndicator {{
 QLabel#branchIndicator:hover,
 QLabel#privacyIndicator:hover {{
     color: {t["text"]};
+    background: {t["surface_alt"]};
 }}
 QWidget#modelsPagePanel {{
     background: {t["bg"]};
@@ -3245,7 +3347,7 @@ QWidget#modelsPagePanel {{
 /* ======================================================
    Docked panels: flat Cursor-style title bars
    ====================================================== */
-QDockWidget#dock_terminal, QDockWidget#dock_explorer {{
+QDockWidget#dock_terminal {{
     border: none;
     border-top: 1px solid {t["border"]};
     background: {t["sidebar"]};

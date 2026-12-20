@@ -20,6 +20,9 @@ def _window(tmp_path: Path) -> MainWindow:
     state = AppState()
     state.config_service.path = tmp_path / "config.json"
     state.initialize()
+    # Keep the repo-rules autogen worker from writing AGENTS.md/.kilocode
+    # files into fixture workspaces mid-test (flaky file counts).
+    state.config_service.config.ai.repo_rules_autogen = False
     return MainWindow(state)
 
 
@@ -59,26 +62,34 @@ def test_rail_buttons_track_workspace(qapp, tmp_path: Path) -> None:
     win = _window(tmp_path)
     assert set(win._rail_buttons) == {
         "agent",
-        "editor",
         "models",
         "history",
-        "repository",
-        "git",
         "settings",
     }
+    assert set(win._rail_view_buttons) == {"files", "search", "git", "plan"}
+    # Sidebar views live on the agent page's activity bar.
+    win._open_sidebar_view("git")
+    assert win.workspace_stack.currentWidget() is win.agent_page
+    assert win.chat_panel.current_sidebar_view() == "git"
+    assert win._rail_view_buttons["git"].isChecked()
+    assert not win._rail_view_buttons["files"].isChecked()
+    # The editor workspace has no dedicated rail button; it is reached via
+    # the command palette and still gets its own context header.
     win._select_workspace("editor")
-    assert win._rail_buttons["editor"].isChecked()
-    assert not win._rail_buttons["agent"].isChecked()
+    assert win.workspace_stack.currentWidget() is win.editor_tabs
     assert win.context_sidebar.header.label.text() == "EDITOR"
     win.close()
 
 
 def test_rail_buttons_are_icon_only_with_tooltips(qapp, tmp_path: Path) -> None:
     win = _window(tmp_path)
-    for name, btn in win._rail_buttons.items():
+    buttons = dict(win._rail_buttons)
+    buttons.update(win._rail_view_buttons)
+    for name, btn in buttons.items():
         text = btn.text()
         assert "\n" not in text, f"rail button {name} must be icon-only"
-        assert text.strip(), f"rail button {name} lost its glyph"
+        has_visual = not btn.icon().isNull() or bool(text.strip())
+        assert has_visual, f"rail button {name} lost its icon/glyph"
         assert btn.toolTip(), f"rail button {name} must keep a tooltip"
         assert btn.width() == 40 and btn.height() == 40
     win.close()
@@ -111,8 +122,8 @@ def test_context_toggle_and_actions(qapp, tmp_path: Path) -> None:
     win = _window(tmp_path)
     win.show()
     qapp.processEvents()
-    # Context toggle now toggles the sidebar in the agent page
-    sidebar = win.chat_panel.sessions_sidebar
+    # Context toggle now toggles the sidebar rail in the agent page
+    sidebar = win.chat_panel.sidebar_stack
     assert sidebar.isVisible()
     win._toggle_context()
     qapp.processEvents()

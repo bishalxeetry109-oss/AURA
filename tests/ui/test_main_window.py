@@ -33,6 +33,9 @@ def _isolated_state(tmp_path: Path) -> AppState:
     state.config_service.path = tmp_path / "config.json"
     state.storage = Storage(tmp_path / "state.db")
     state.initialize()
+    # Keep the repo-rules autogen worker from writing AGENTS.md/.kilocode
+    # files into fixture workspaces mid-test (flaky file counts).
+    state.config_service.config.ai.repo_rules_autogen = False
     return state
 
 
@@ -53,7 +56,7 @@ def test_provider_health_check_does_not_block_ui(qapp, tmp_path: Path) -> None:
 
     class SlowModelManager:
         async def list_models(self):
-            await asyncio.sleep(0.2)
+            await asyncio.sleep(0.5)
             return ["test-model"]
 
     win.state.model_manager = SlowModelManager()
@@ -61,7 +64,9 @@ def test_provider_health_check_does_not_block_ui(qapp, tmp_path: Path) -> None:
     win._check_provider_health()
     elapsed = time.monotonic() - started
 
-    assert elapsed < 0.1
+    # Must return long before the stub's 0.5s sleep finishes; the margin is
+    # generous enough to absorb full-suite scheduling jitter.
+    assert elapsed < 0.25
     assert win.health_chip.property("state") == "checking"
 
     deadline = time.monotonic() + 2
@@ -266,6 +271,7 @@ def test_open_workspace(qapp, tmp_path: Path) -> None:
     state = AppState()
     state.config_service.path = tmp_path / "config.json"
     state.initialize()
+    state.config_service.config.ai.repo_rules_autogen = False
     win = MainWindow(state)
     win.open_workspace(str(ws))
     qapp.processEvents()

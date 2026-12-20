@@ -94,6 +94,9 @@ class AISettings(BaseModel):
     # and tests and feed failures back to the model so it fixes them.
     auto_verify: bool = True
     auto_verify_max_retries: int = 3
+    # On workspace open, generate AGENTS.md + .kilocode/rules/*.md when the
+    # project has no agent rules yet (never overwrites existing files).
+    repo_rules_autogen: bool = True
     # Model resilience: retry transient failures before falling back to a
     # cheaper resident model (e.g. qwen2.5-coder:1.5b) so a long agent turn
     # never dies on a single Ollama hiccup.

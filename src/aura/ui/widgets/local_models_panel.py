@@ -46,6 +46,7 @@ from aura.ui.qt import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -53,6 +54,7 @@ from aura.ui.qt import (
     QScrollArea,
     QSpinBox,
     Qt,
+    QToolButton,
     QVBoxLayout,
     QWidget,
     Signal,
@@ -393,6 +395,21 @@ class LocalModelsPanel(QWidget):
         self.remove_mcp_btn.clicked.connect(self.remove_mcp_server)
         mcp_row.addWidget(self.add_mcp_btn)
         mcp_row.addWidget(self.remove_mcp_btn)
+        self.mcp_presets_btn = QToolButton()
+        self.mcp_presets_btn.setText("Presets ▾")
+        self.mcp_presets_btn.setObjectName("compactButton")
+        self.mcp_presets_btn.setProperty("secondary", True)
+        self.mcp_presets_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.mcp_presets_btn.setToolTip("Install a ready-made MCP server preset")
+        self._mcp_preset_menu = QMenu(self.mcp_presets_btn)
+        self._mcp_preset_menu.addAction(
+            "Playwright (browser verification)", lambda: self.install_mcp_preset("playwright")
+        )
+        self._mcp_preset_menu.addAction(
+            "Context7 (library docs)", lambda: self.install_mcp_preset("context7")
+        )
+        self.mcp_presets_btn.setMenu(self._mcp_preset_menu)
+        mcp_row.addWidget(self.mcp_presets_btn)
         mcp_row.addStretch()
         kilo_ext_layout.addLayout(mcp_row)
 
@@ -1612,6 +1629,43 @@ class LocalModelsPanel(QWidget):
             self.refresh()
         except Exception as exc:
             QMessageBox.warning(self, "MCP update failed", str(exc))
+
+    _MCP_PRESETS: dict[str, tuple[str, dict[str, Any]]] = {
+        "playwright": (
+            "Playwright",
+            {
+                "type": "local",
+                "command": ["npx", "-y", "@playwright/mcp@latest"],
+                "enabled": True,
+            },
+        ),
+        "context7": (
+            "Context7",
+            {"type": "remote", "url": "https://mcp.context7.com/mcp", "enabled": True},
+        ),
+    }
+
+    def install_mcp_preset(self, preset_key: str) -> None:
+        entry = self._MCP_PRESETS.get(preset_key)
+        if entry is None:
+            return
+        label, srv_cfg = entry
+        cfg_path = self._resolve_kilo_target_path()
+        if cfg_path is None:
+            return
+        ok, sidecar = self._confirm_jsonc_sidecar(cfg_path)
+        if not ok:
+            return
+        try:
+            change = KiloConfigManager(cfg_path).upsert_mcp_server(
+                preset_key,
+                dict(srv_cfg),
+                allow_sidecar_for_jsonc=sidecar,
+            )
+            self.log_line(f"MCP preset '{label}' installed to {change.path}")
+            self.refresh()
+        except Exception as exc:
+            QMessageBox.warning(self, "MCP preset failed", str(exc))
 
     def remove_mcp_server(self) -> None:
         item = self.mcp_list.currentItem()

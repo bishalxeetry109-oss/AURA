@@ -83,9 +83,8 @@ def test_derive_targeted_tests_maps_source_and_tests(tmp_path):
 
 def test_derive_targeted_tests_fallback_and_command(tmp_path):
     _touch(tmp_path, "tests/unit/test_foo.py")
-    assert derive_targeted_tests(["src/aura/core/missing.py"], tmp_path) == [
-        "tests/unit/test_missing.py"
-    ]
+    # No matching test file on disk -> nothing emitted (no phantom pytest target).
+    assert derive_targeted_tests(["src/aura/core/missing.py"], tmp_path) == []
     assert targeted_pytest_command([], tmp_path) == "python -m pytest -q"
     assert targeted_pytest_command(["docs/x.md"], tmp_path) == "python -m pytest -q"
     assert targeted_pytest_command(["src/aura/core/foo.py"], tmp_path) == (

@@ -13,6 +13,7 @@ from aura.ui.qt import (
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
+    QSize,
     QTabWidget,
     QTextCharFormat,
     QTextCursor,
@@ -21,6 +22,7 @@ from aura.ui.qt import (
     Signal,
 )
 from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
+from aura.ui.widgets.file_icons import ui_icon
 from aura.ui.widgets.primitives import SectionHeader
 
 
@@ -92,7 +94,7 @@ class _TerminalSessionWidget(QWidget):
         session_bar = QWidget()
         session_bar.setObjectName("terminalSessionBar")
         toolbar = QHBoxLayout(session_bar)
-        toolbar.setContentsMargins(12, 6, 12, 6)
+        toolbar.setContentsMargins(10, 4, 10, 4)
         toolbar.setSpacing(8)
         self.cwd_label = QLabel(self._cwd)
         self.cwd_label.setObjectName("contextSubtitle")
@@ -122,7 +124,7 @@ class _TerminalSessionWidget(QWidget):
         input_row = QWidget()
         input_row.setObjectName("terminalInputRow")
         input_wrapper = QHBoxLayout(input_row)
-        input_wrapper.setContentsMargins(12, 6, 12, 8)
+        input_wrapper.setContentsMargins(10, 4, 10, 6)
         input_wrapper.setSpacing(8)
         self.prompt_label = QLabel("❯")
         self.prompt_label.setObjectName("terminalPrompt")
@@ -252,7 +254,7 @@ class TerminalPanel(QWidget):
         toolbar_wrap = QWidget()
         toolbar_wrap.setObjectName("panelToolbar")
         toolbar = QHBoxLayout(toolbar_wrap)
-        toolbar.setContentsMargins(12, 8, 12, 8)
+        toolbar.setContentsMargins(10, 6, 10, 6)
         toolbar.setSpacing(6)
         toolbar.addWidget(SectionHeader("Terminal"))
         toolbar.addStretch()
@@ -269,8 +271,10 @@ class TerminalPanel(QWidget):
         layout.addWidget(toolbar_wrap)
 
         self.tabs = QTabWidget()
+        self.tabs.setObjectName("terminalTabs")
         self.tabs.setDocumentMode(True)
         self.tabs.setTabsClosable(True)
+        self.tabs.tabBar().setIconSize(QSize(14, 14))
         self.tabs.tabCloseRequested.connect(self.close_tab)
         layout.addWidget(self.tabs, 1)
         self.new_terminal()
@@ -302,6 +306,8 @@ class TerminalPanel(QWidget):
             session.apply_theme(self._tokens)
         session.set_preferences(self._shell, self._font_family, self._font_size)
         index = self.tabs.addTab(session, f"Terminal {self.tabs.count() + 1}")
+        self.tabs.setTabIcon(index, ui_icon("terminal", "#8b8e96", 16))
+        self.tabs.setTabToolTip(index, self._cwd)
         self.tabs.setCurrentIndex(index)
 
     def close_current(self) -> None:
@@ -323,6 +329,9 @@ class TerminalPanel(QWidget):
         self.__cwd = path
         if self._active is not None:
             self._active.set_cwd(path)
+        index = self.tabs.currentIndex()
+        if index >= 0:
+            self.tabs.setTabToolTip(index, path)
 
     def set_preferences(self, shell: str, font_family: str, font_size: int) -> None:
         self._shell = shell.strip()

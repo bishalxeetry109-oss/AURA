@@ -66,6 +66,7 @@ class LSPClient:
         self._seq = 0
         self._pending: dict[int, Future] = {}
         self._handlers: dict[str, list[Callable[[dict], None]]] = {}
+        self._diagnostics: dict[str, list[dict]] = {}
         self._initialized = False
         self._server_capabilities: dict = {}
         self._root_uri = _path_to_uri(self.cwd)
@@ -101,6 +102,7 @@ class LSPClient:
                     "hover": {"dynamicRegistration": False},
                     "definition": {"dynamicRegistration": False},
                     "references": {"dynamicRegistration": False},
+                    "publishDiagnostics": {"relatedInformation": True},
                     "synchronization": {
                         "didSave": True,
                         "willSave": True,
@@ -169,8 +171,23 @@ class LSPClient:
     def close_document(self, path: str | Path) -> None:
         uri = _path_to_uri(path)
         self._open_docs.pop(uri, None)
+        self._diagnostics.pop(uri, None)
         params = {"textDocument": {"uri": uri}}
         self._send_notification("textDocument/didClose", params)
+
+    # -- notifications ----------------------------------------------------
+
+    def on_notification(self, method: str, handler: Callable[[dict], None]) -> None:
+        """Register a handler for a server->client notification method."""
+        self._handlers.setdefault(method, []).append(handler)
+
+    def diagnostics_for(self, path: str | Path) -> list[dict]:
+        """Latest ``publishDiagnostics`` entries for ``path`` (may be empty)."""
+        return list(self._diagnostics.get(_path_to_uri(path), ()))
+
+    def all_diagnostics(self) -> dict[str, list[dict]]:
+        """Snapshot of diagnostics for every URI the server has reported."""
+        return {uri: list(diags) for uri, diags in self._diagnostics.items()}
 
     # -- requests --------------------------------------------------------
 
@@ -274,6 +291,12 @@ class LSPClient:
                 future.set_result(message.get("result"))
             return
         method = message.get("method", "")
+        if method == "textDocument/publishDiagnostics":
+            params = message.get("params", {})
+            uri = str(params.get("uri", ""))
+            diags = params.get("diagnostics") or []
+            if uri:
+                self._diagnostics[uri] = list(diags)[:200]
         if method:
             for handler in list(self._handlers.get(method, [])):
                 try:

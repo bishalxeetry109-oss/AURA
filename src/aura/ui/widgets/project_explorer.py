@@ -26,7 +26,10 @@ from aura.ui.qt import (
     QModelIndex,
     QPushButton,
     QShortcut,
+    QSize,
     QSortFilterProxyModel,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     Qt,
     QToolButton,
     QTreeView,
@@ -35,6 +38,7 @@ from aura.ui.qt import (
     Signal,
 )
 from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
+from aura.ui.widgets.file_icons import file_icon, folder_icon, ui_icon
 
 IGNORED_DIRS = {
     ".git", "__pycache__", "node_modules", ".venv", "venv", "dist", "build",
@@ -138,6 +142,28 @@ class _ExplorerProxyModel(QSortFilterProxyModel):
         return super().filterAcceptsRow(source_row, source_parent)
 
 
+class _ExplorerItemDelegate(QStyledItemDelegate):
+    """Paints VS Code-style per-type file/folder icons on tree rows."""
+
+    def __init__(self, tree: QTreeView, proxy, model: QFileSystemModel, parent=None) -> None:
+        super().__init__(parent)
+        self._tree = tree
+        self._proxy = proxy
+        self._model = model
+
+    def initStyleOption(self, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        super().initStyleOption(option, index)
+        try:
+            src = self._proxy.mapToSource(index)
+            path = self._model.filePath(src)
+            is_dir = self._model.isDir(src)
+        except Exception:
+            return
+        expanded = bool(is_dir and self._tree.isExpanded(index))
+        option.icon = folder_icon(expanded) if is_dir else file_icon(path)
+        option.decorationSize = QSize(20, 20)
+
+
 class ProjectExplorer(QWidget):
     file_open_requested = Signal(str)
     file_created = Signal(str)
@@ -174,27 +200,37 @@ class ProjectExplorer(QWidget):
         actions_row = QFrame()
         actions_row.setObjectName("explorerActionBar")
         actions = QHBoxLayout(actions_row)
-        actions.setContentsMargins(10, 2, 10, 2)
-        actions.setSpacing(2)
+        actions.setContentsMargins(8, 1, 8, 1)
+        actions.setSpacing(1)
 
-        def add_action(glyph: str, tip: str, handler) -> QToolButton:
+        self._themed_buttons: list[tuple[QToolButton, str]] = []
+
+        def add_action(icon_name: str, tip: str, handler) -> QToolButton:
             btn = QToolButton(actions_row)
             btn.setObjectName("explorerActionButton")
-            btn.setText(glyph)
             btn.setToolTip(tip)
             btn.setAccessibleName(tip)
             btn.setAutoRaise(True)
+            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+            btn.setIconSize(QSize(16, 16))
+            color = str(DEFAULT_TOKENS.get("text_muted") or "#8b8e96")
+            icon = ui_icon(icon_name, color)
+            if icon.isNull():
+                btn.setText(icon_name)
+            else:
+                btn.setIcon(icon)
+                self._themed_buttons.append((btn, icon_name))
             btn.clicked.connect(lambda _checked=False: handler())
             actions.addWidget(btn)
             return btn
 
-        add_action("＋", "New file", self._new_file_action)
-        add_action("＋▣", "New folder", self._new_folder_action)
+        add_action("new_file", "New file", self._new_file_action)
+        add_action("new_folder", "New folder", self._new_folder_action)
         actions.addStretch(1)
-        add_action("⤢", "Expand all folders", lambda: self.tree.expandAll())
-        add_action("⤡", "Collapse all folders", self._collapse_all)
-        add_action("⟳", "Refresh explorer", self.refresh)
-        add_action("⌂", "Open project folder…", self.project_open_requested.emit)
+        add_action("expand_all", "Expand all folders", lambda: self.tree.expandAll())
+        add_action("collapse_all", "Collapse all folders", self._collapse_all)
+        add_action("refresh", "Refresh explorer", self.refresh)
+        add_action("open_folder", "Open project folder…", self.project_open_requested.emit)
         layout.addWidget(actions_row)
 
         # ── Filter bar ────────────────────────────────────────────────
@@ -207,7 +243,7 @@ class ProjectExplorer(QWidget):
         filter_wrapper.setObjectName("explorerFilterBar")
         from aura.ui.qt import QHBoxLayout as _HBox
         fw = _HBox(filter_wrapper)
-        fw.setContentsMargins(10, 6, 10, 6)
+        fw.setContentsMargins(8, 4, 8, 4)
         fw.addWidget(self.filter_edit)
         layout.addWidget(filter_wrapper)
 
@@ -223,7 +259,11 @@ class ProjectExplorer(QWidget):
         self.tree.setObjectName("explorerTree")
         self.tree.setModel(self.proxy)
         self.tree.setHeaderHidden(True)
-        self.tree.setIndentation(16)
+        self.tree.setIndentation(12)
+        self.tree.setIconSize(QSize(20, 20))
+        self.tree.setItemDelegate(
+            _ExplorerItemDelegate(self.tree, self.proxy, self.model, self.tree)
+        )
         self.tree.setAnimated(True)
         self.tree.setUniformRowHeights(True)
         self.tree.setAllColumnsShowFocus(False)
@@ -239,8 +279,8 @@ class ProjectExplorer(QWidget):
         self.empty_state = QFrame()
         self.empty_state.setObjectName("explorerEmpty")
         empty_layout = QVBoxLayout(self.empty_state)
-        empty_layout.setContentsMargins(16, 24, 16, 24)
-        empty_layout.setSpacing(10)
+        empty_layout.setContentsMargins(12, 16, 12, 16)
+        empty_layout.setSpacing(8)
         empty_layout.addStretch(1)
         empty_title = QLabel("No project open")
         empty_title.setObjectName("explorerEmptyTitle")
@@ -255,12 +295,12 @@ class ProjectExplorer(QWidget):
         open_btn.setObjectName("explorerEmptyButton")
         open_btn.setProperty("primary", True)
         open_btn.clicked.connect(self.project_open_requested.emit)
-        empty_layout.addWidget(open_btn)
+        empty_layout.addWidget(open_btn, 0, Qt.AlignmentFlag.AlignHCenter)
         create_btn = QPushButton("New Project…")
         create_btn.setObjectName("explorerEmptyButton")
         create_btn.setProperty("secondary", True)
         create_btn.clicked.connect(self.project_create_requested.emit)
-        empty_layout.addWidget(create_btn)
+        empty_layout.addWidget(create_btn, 0, Qt.AlignmentFlag.AlignHCenter)
         empty_layout.addStretch(2)
         layout.addWidget(self.empty_state, 1)
         self.empty_state.setVisible(False)
@@ -300,6 +340,11 @@ class ProjectExplorer(QWidget):
     def apply_theme(self, tokens: dict) -> None:
         self.proxy.set_tokens(tokens)
         self.proxy.invalidate()
+        color = str(tokens.get("text_muted") or "#8b8e96")
+        for btn, icon_name in getattr(self, "_themed_buttons", []):
+            icon = ui_icon(icon_name, color)
+            if not icon.isNull():
+                btn.setIcon(icon)
 
     def reveal_path(self, path: str) -> None:
         """Expand and select a workspace path in the tree (e.g. active editor file)."""
