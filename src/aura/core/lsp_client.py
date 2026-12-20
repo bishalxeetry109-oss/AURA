@@ -309,11 +309,26 @@ class LSPClient:
 
 _LS_COMMANDS: dict[str, list[str]] = {
     "python": ["pylsp"],
-    "typescript": ["tsc", "--noEmit", "--watch"],  # placeholder; tsserver preferred
+    "typescript": ["typescript-language-server", "--stdio"],
     "javascript": ["typescript-language-server", "--stdio"],
     "go": ["gopls"],
     "rust": ["rust-analyzer"],
 }
+
+_SUFFIX_TO_LANGUAGE: dict[str, str] = {
+    ".py": "python",
+    ".ts": "typescript",
+    ".tsx": "typescript",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".go": "go",
+    ".rs": "rust",
+}
+
+
+def language_id_for_path(path: str | Path) -> str | None:
+    """Map a file suffix to an LSP language id (None when unsupported)."""
+    return _SUFFIX_TO_LANGUAGE.get(Path(path).suffix.lower())
 
 
 def language_server_command(language_id: str) -> list[str] | None:

@@ -69,7 +69,9 @@ def test_provider_health_check_does_not_block_ui(qapp, tmp_path: Path) -> None:
     assert elapsed < 0.25
     assert win.health_chip.property("state") == "checking"
 
-    deadline = time.monotonic() + 2
+    # The worker shares the global QThreadPool, which can be saturated by
+    # earlier tests in a full-suite run — allow generous headroom.
+    deadline = time.monotonic() + 8
     while win._provider_health_worker is not None and time.monotonic() < deadline:
         qapp.processEvents()
         time.sleep(0.01)

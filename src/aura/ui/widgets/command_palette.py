@@ -11,14 +11,15 @@ from aura.ui.qt import (
     QDialog,
     QFrame,
     QKeySequence,
-    QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
     QShortcut,
+    QSize,
     QVBoxLayout,
     QWidget,
 )
+from aura.ui.widgets.file_icons import file_icon, ui_icon
 
 
 def _fuzzy_score(query: str, text: str) -> int:
@@ -41,36 +42,34 @@ class CommandPalette(QDialog):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setObjectName("commandPalette")
         self.setWindowTitle("Command Palette")
-        self.setMinimumSize(560, 420)
-        self._commands: list[tuple[str, str, callable]] = []  # (id, label, callback)
+        self.setMinimumSize(560, 380)
+        self._commands: list[tuple[str, str, callable, str]] = []  # (id, label, callback, icon)
         self._build_ui()
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(12, 12, 12, 12)
+        outer.setContentsMargins(8, 8, 8, 8)
         outer.setSpacing(0)
 
         container = QFrame()
-        container.setObjectName("kali-panel-3d")
+        container.setObjectName("paletteSurface")
         layout = QVBoxLayout(container)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(10)
-
-        title = QLabel("Command Palette")
-        title.setObjectName("kali-text-strong")
-        layout.addWidget(title)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(6)
 
         self.input = QLineEdit()
-        self.input.setObjectName("kali-input-3d")
-        self.input.setPlaceholderText("Type a command or action…")
+        self.input.setObjectName("paletteInput")
+        self.input.setPlaceholderText("> Type a command or search…")
         self.input.textChanged.connect(self._filter)
         self.input.returnPressed.connect(self._activate_current)
         layout.addWidget(self.input)
 
         self.list = QListWidget()
-        self.list.setObjectName("kali-list-3d")
+        self.list.setObjectName("paletteList")
         self.list.setAlternatingRowColors(False)
+        self.list.setIconSize(QSize(16, 16))
         self.list.itemActivated.connect(self._on_item_activated)
         layout.addWidget(self.list, 1)
 
@@ -78,8 +77,8 @@ class CommandPalette(QDialog):
         self._close_shortcut = QShortcut(QKeySequence("Esc"), self)
         self._close_shortcut.activated.connect(self.reject)
 
-    def add_command(self, id: str, label: str, callback) -> None:
-        self._commands.append((id, label, callback))
+    def add_command(self, id: str, label: str, callback, icon: str = "") -> None:
+        self._commands.append((id, label, callback, icon))
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
@@ -90,14 +89,18 @@ class CommandPalette(QDialog):
     def _filter(self) -> None:
         query = self.input.text().strip()
         scored = []
-        for _id, label, callback in self._commands:
+        for _id, label, callback, icon in self._commands:
             score = _fuzzy_score(query, label)
             if score:
-                scored.append((score, label, callback))
+                scored.append((score, label, callback, icon))
         scored.sort(reverse=True)
         self.list.clear()
-        for _, label, callback in scored[:30]:
+        for _, label, callback, icon in scored[:30]:
             item = QListWidgetItem(label)
+            if icon:
+                item_icon = ui_icon(icon, "#8b8e96", size=16)
+                if not item_icon.isNull():
+                    item.setIcon(item_icon)
             item.setData(256, callback)
             self.list.addItem(item)
         if self.list.count():
@@ -123,8 +126,9 @@ class QuickOpenDialog(QDialog):
 
     def __init__(self, root: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setObjectName("quickOpenDialog")
         self.setWindowTitle("Quick Open")
-        self.setMinimumSize(560, 420)
+        self.setMinimumSize(560, 380)
         self._root = root
         self._files: list[str] = []
         self._build_ui()
@@ -132,29 +136,26 @@ class QuickOpenDialog(QDialog):
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(12, 12, 12, 12)
+        outer.setContentsMargins(8, 8, 8, 8)
         outer.setSpacing(0)
 
         container = QFrame()
-        container.setObjectName("kali-panel-3d")
+        container.setObjectName("paletteSurface")
         layout = QVBoxLayout(container)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(10)
-
-        title = QLabel("Quick Open")
-        title.setObjectName("kali-text-strong")
-        layout.addWidget(title)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(6)
 
         self.input = QLineEdit()
-        self.input.setObjectName("kali-input-3d")
+        self.input.setObjectName("paletteInput")
         self.input.setPlaceholderText("Type a file name to open…")
         self.input.textChanged.connect(self._filter)
         self.input.returnPressed.connect(self._activate_current)
         layout.addWidget(self.input)
 
         self.list = QListWidget()
-        self.list.setObjectName("kali-list-3d")
+        self.list.setObjectName("paletteList")
         self.list.setAlternatingRowColors(False)
+        self.list.setIconSize(QSize(16, 16))
         self.list.itemActivated.connect(self._on_item_activated)
         layout.addWidget(self.list, 1)
 
@@ -189,6 +190,7 @@ class QuickOpenDialog(QDialog):
         self.list.clear()
         for _, rel, path in scored[:50]:
             item = QListWidgetItem(rel)
+            item.setIcon(file_icon(path, 16))
             item.setData(256, path)
             self.list.addItem(item)
         if self.list.count():

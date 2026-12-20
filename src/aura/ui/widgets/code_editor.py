@@ -12,7 +12,12 @@ from aura.core.inline_completion import (
     InlineCompletionController,
     make_ollama_fim_poster,
 )
-from aura.core.lsp_client import LSPClient, _uri_to_path, language_server_command
+from aura.core.lsp_client import (
+    LSPClient,
+    _uri_to_path,
+    language_id_for_path,
+    language_server_command,
+)
 from aura.ui.qt import (
     QAction,
     QColor,
@@ -40,19 +45,8 @@ MAX_HIGHLIGHT_BYTES = 2_000_000
 PAIRS = {"(": ")", "[": "]", "{": "}", '"': '"', "'": "'"}
 
 # File extension -> language id for LSP document sync.
-_LANGUAGE_BY_EXT: dict[str, str] = {
-    ".py": "python",
-    ".ts": "typescript",
-    ".tsx": "typescript",
-    ".js": "javascript",
-    ".jsx": "javascript",
-    ".go": "go",
-    ".rs": "rust",
-}
-
-
 def _language_id(path: str | Path) -> str | None:
-    return _LANGUAGE_BY_EXT.get(Path(path).suffix.lower())
+    return language_id_for_path(path)
 
 
 class _CompletionWorker(QThread):

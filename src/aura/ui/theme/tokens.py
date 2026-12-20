@@ -939,6 +939,46 @@ QWidget#kali-row {{
     background: transparent;
 }}
 
+/* Command palette / quick open — flat VS Code-style floating strip */
+QDialog#commandPalette, QDialog#quickOpenDialog {{
+    background: transparent;
+}}
+QFrame#paletteSurface {{
+    background: {t["surface"]};
+    border: 1px solid {t["border"]};
+    border-radius: {r_lg}px;
+}}
+QLineEdit#paletteInput {{
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid {t["border"]};
+    border-radius: 0px;
+    color: {t["text"]};
+    padding: 6px 2px;
+    font-size: 10pt;
+}}
+QLineEdit#paletteInput:focus {{
+    border-bottom: 1px solid {t["accent"]};
+}}
+QListWidget#paletteList {{
+    background: transparent;
+    border: none;
+    padding: 2px 0;
+    outline: none;
+}}
+QListWidget#paletteList::item {{
+    padding: 5px 8px;
+    border-radius: {r_sm}px;
+    color: {t["text_muted"]};
+}}
+QListWidget#paletteList::item:selected {{
+    background: {t["selection"]};
+    color: {t["text"]};
+}}
+QListWidget#paletteList::item:hover:!selected {{
+    background: {t["surface_alt"]};
+}}
+
 /* Tool card details */
 QPlainTextEdit#kali-tool-card-body {{
     background: {t["editor_bg"]};
@@ -957,7 +997,7 @@ QPlainTextEdit#kali-tool-card-body {{
 
 QMainWindow, QDialog, QMessageBox, QInputDialog {{
     font-family: {FONT_STACK};
-    font-size: {TYPE_SCALE["body"]["size"]}pt;
+    font-size: 10pt;
     background-color: {t["bg"]};
     color: {t["text"]};
 }}
@@ -2302,15 +2342,15 @@ QWidget#contextRow {{ background: transparent; }}
    Settings workspace & Dialogs
    ====================================================== */
 QListWidget#settingsNavigation {{
-    background: {t["surface"]};
-    border: 1px solid {t["border"]};
-    border-radius: {r_lg}px;
-    padding: 6px;
+    background: transparent;
+    border: none;
+    padding: 4px 0;
 }}
 QListWidget#settingsNavigation::item {{
-    padding: 10px 14px;
+    padding: 7px 12px;
     border-radius: {r_sm}px;
-    margin: 2px 2px;
+    border-left: 2px solid transparent;
+    margin: 1px 0;
     font-size: 9pt;
     font-weight: 500;
     color: {t["text_muted"]};
@@ -2319,13 +2359,33 @@ QListWidget#settingsNavigation::item:selected {{
     background: {t["selection"]};
     color: {t["text"]};
     font-weight: 600;
+    border-left: 2px solid {t["accent"]};
 }}
 QListWidget#settingsNavigation::item:hover:!selected {{
     background: {t["surface_alt"]};
     color: {t["text"]};
 }}
+QListWidget#mcpServerList {{
+    background: {t["surface"]};
+    border: 1px solid {t["border"]};
+    border-radius: {r_md}px;
+    padding: 4px;
+    outline: none;
+}}
+QListWidget#mcpServerList::item {{
+    padding: 6px 10px;
+    border-radius: {r_sm}px;
+    color: {t["text_muted"]};
+}}
+QListWidget#mcpServerList::item:selected {{
+    background: {t["selection"]};
+    color: {t["text"]};
+}}
+QListWidget#mcpServerList::item:hover:!selected {{
+    background: {t["surface_alt"]};
+}}
 QLabel#settingsHeading {{
-    font-size: 15pt;
+    font-size: 13pt;
     font-weight: 700;
     color: {t["text"]};
     padding-bottom: 2px;
@@ -2356,36 +2416,8 @@ QFrame#dialogHeader {{
     background: {t["sidebar"]};
     border-bottom: 1px solid {t["border"]};
 }}
-QFrame#paletteContainer {{
-    background: {t["surface"]};
-    border: 1px solid {t["border_strong"]};
-    border-radius: {r_lg}px;
-}}
-QLineEdit#paletteInput {{
-    background: {t["surface_alt"]};
-    border: 1px solid {t["border"]};
-    border-radius: {r_md}px;
-    padding: 9px 14px;
-    font-size: 10pt;
-}}
-QLineEdit#paletteInput:focus {{
-    border-color: {t["accent"]};
-    background: {t["bg"]};
-}}
-QListWidget#paletteList {{
-    background: transparent;
-    border: none;
-    padding: 2px;
-}}
-QListWidget#paletteList::item {{
-    padding: 8px 12px;
-    border-radius: {r_sm}px;
-    margin: 1px 0;
-}}
-QListWidget#paletteList::item:selected {{
-    background: {t["selection"]};
-    color: {t["text"]};
-}}
+/* paletteInput/paletteList styles live with the palette block above;
+   the old boxed variants were removed to avoid overriding the flat theme. */
 
 /* ======================================================
    Chat-first shell polish
@@ -3275,7 +3307,7 @@ QWidget#dockRailPad {{
 }}
 QLabel#historyTitle {{
     color: {t["text"]};
-    font-size: 14pt;
+    font-size: 13pt;
     font-weight: 700;
 }}
 QLabel#historySubtitle {{
@@ -3311,7 +3343,7 @@ QListWidget#historyList {{
     outline: none;
 }}
 QListWidget#historyList::item {{
-    padding: 9px 12px;
+    padding: 7px 10px;
     border-radius: {r_sm}px;
     margin: 1px 0;
 }}

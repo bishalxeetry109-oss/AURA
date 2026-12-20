@@ -424,3 +424,149 @@ def test_worktree_agent_session_creates_worktree_and_requests_open(
     assert emitted == [str(target)]
     assert ".worktrees/" in (tmp_path / ".gitignore").read_text(encoding="utf-8")
     panel.close()
+
+
+def test_background_agent_runs_parallel_worker_with_card(
+    qapp, app_state, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aura.ui.qt import QObject, Signal
+    from aura.ui.widgets import chat_panel as cp
+
+    class FakeWorker(QObject):
+        line = Signal(str)
+        finished_run = Signal(int)
+        failed = Signal(str)
+        instances: list[FakeWorker] = []
+
+        def __init__(self, prompt, **kwargs):
+            super().__init__(kwargs.get("parent"))
+            self.prompt = prompt
+            self.kwargs = kwargs
+            self.cancelled = False
+            FakeWorker.instances.append(self)
+
+        def start(self):
+            self.finished_run.emit(0)
+
+        def cancel(self):
+            self.cancelled = True
+
+    monkeypatch.setattr(cp, "_BackgroundAgentWorker", FakeWorker)
+    panel = ChatPanel(app_state)
+    panel.kilo_autonomous.setChecked(True)
+    panel.input.setPlainText("fix the bug")
+
+    panel._run_prompt_in_background()
+
+    assert len(FakeWorker.instances) == 1
+    worker = FakeWorker.instances[0]
+    assert "[Autonomous run" in worker.prompt
+    assert "fix the bug" in worker.prompt
+    assert worker.kwargs["cwd"] == str(tmp_path)
+    assert panel._bg_agents == {}  # finished synchronously -> entry popped
+    assert any(isinstance(child, cp._BackgroundAgentCard) for child in panel.findChildren(cp._BackgroundAgentCard))
+    panel.close()
+
+
+def test_background_agent_isolated_runs_in_git_worktree(
+    qapp, app_state, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.name", "t"], check=True)
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "a.py"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "-m", "init"], check=True, capture_output=True)
+
+    from aura.ui.qt import QObject, Signal
+    from aura.ui.widgets import chat_panel as cp
+
+    class FakeWorker(QObject):
+        line = Signal(str)
+        finished_run = Signal(int)
+        failed = Signal(str)
+        instances: list[FakeWorker] = []
+
+        def __init__(self, prompt, **kwargs):
+            super().__init__(kwargs.get("parent"))
+            self.prompt = prompt
+            self.kwargs = kwargs
+            FakeWorker.instances.append(self)
+
+        def start(self):
+            self.finished_run.emit(0)
+
+        def cancel(self):
+            pass
+
+    monkeypatch.setattr(cp, "_BackgroundAgentWorker", FakeWorker)
+    panel = ChatPanel(app_state)
+    panel.input.setPlainText("fix the bug")
+
+    panel._run_prompt_in_background(isolated=True)
+
+    assert len(FakeWorker.instances) == 1
+    worker = FakeWorker.instances[0]
+    worktree = Path(worker.kwargs["cwd"])
+    assert worktree.is_dir()
+    assert worktree.parent == tmp_path / ".worktrees"
+    assert worktree.name.startswith("bg-fix-the-bug-")
+    # The worktree is a real checkout on its own branch.
+    branch = subprocess.run(
+        ["git", "-C", str(worktree), "branch", "--show-current"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    assert branch == worktree.name
+    assert panel._bg_agents == {}
+    panel.close()
+
+
+def test_bg_agent_self_heals_then_stops_on_identical_failure(
+    qapp, app_state, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aura.ui.qt import QObject, Signal
+    from aura.ui.widgets import chat_panel as cp
+
+    class FakeWorker(QObject):
+        line = Signal(str)
+        finished_run = Signal(int)
+        failed = Signal(str)
+        prompts: list[str] = []
+
+        def __init__(self, prompt, **kwargs):
+            super().__init__(kwargs.get("parent"))
+            self.prompt = prompt
+            FakeWorker.prompts.append(prompt)
+
+        def start(self):
+            pass
+
+        def cancel(self):
+            pass
+
+    monkeypatch.setattr(cp, "_BackgroundAgentWorker", FakeWorker)
+    panel = ChatPanel(app_state)
+    card = cp._BackgroundAgentCard("t", parent=panel.chat_body)
+    panel._bg_agents["r1"] = {
+        "worker": None,
+        "verify_worker": None,
+        "card": card,
+        "cwd": str(tmp_path),
+        "retries": 0,
+        "last_sig": "",
+    }
+    output = (
+        "=== short test summary info ===\n"
+        "FAILED tests/unit/test_x.py::test_a - assert False\n"
+    )
+
+    panel._on_bg_verify_done("r1", 1, "pytest -q", output)
+    assert FakeWorker.prompts and "verification gate" in FakeWorker.prompts[-1]
+    assert panel._bg_agents["r1"]["retries"] == 1
+
+    # Same failure signature again -> identical-failure guard stops the loop.
+    panel._on_bg_verify_done("r1", 1, "pytest -q", output)
+    assert "r1" not in panel._bg_agents
+    panel.close()

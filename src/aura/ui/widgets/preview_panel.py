@@ -40,7 +40,7 @@ class PreviewPanel(QWidget):
         toolbar = QWidget()
         toolbar.setObjectName("panelToolbar")
         tb = QHBoxLayout(toolbar)
-        tb.setContentsMargins(12, 8, 12, 8)
+        tb.setContentsMargins(10, 6, 10, 6)
         tb.setSpacing(6)
         tb.addWidget(SectionHeader("3D & Preview"))
         tb.addStretch(1)
@@ -72,7 +72,7 @@ class PreviewPanel(QWidget):
 
         web_body = QWidget()
         body_layout = QVBoxLayout(web_body)
-        body_layout.setContentsMargins(14, 14, 14, 14)
+        body_layout.setContentsMargins(12, 10, 12, 10)
         body_layout.setSpacing(12)
 
         self.state = EmptyState("")
@@ -81,7 +81,7 @@ class PreviewPanel(QWidget):
         card = QFrame()
         card.setObjectName("panelCard")
         card_layout = QHBoxLayout(card)
-        card_layout.setContentsMargins(12, 12, 12, 12)
+        card_layout.setContentsMargins(10, 10, 10, 10)
         card_layout.setSpacing(8)
         self.url_edit = QLineEdit()
         self.url_edit.setObjectName("searchBar")

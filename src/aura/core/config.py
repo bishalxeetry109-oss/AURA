@@ -97,6 +97,9 @@ class AISettings(BaseModel):
     # On workspace open, generate AGENTS.md + .kilocode/rules/*.md when the
     # project has no agent rules yet (never overwrites existing files).
     repo_rules_autogen: bool = True
+    # Composer toggles persisted across launches (agent menu checkboxes).
+    auto_approve_default: bool = False
+    autonomous_default: bool = False
     # Model resilience: retry transient failures before falling back to a
     # cheaper resident model (e.g. qwen2.5-coder:1.5b) so a long agent turn
     # never dies on a single Ollama hiccup.

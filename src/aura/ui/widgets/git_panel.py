@@ -8,8 +8,6 @@ from aura.integrations.git import GitAdapter, GitStatusEntry
 from aura.ui.qt import (
     QColor,
     QComboBox,
-    QFileIconProvider,
-    QFileInfo,
     QFont,
     QHBoxLayout,
     QHeaderView,
@@ -30,6 +28,7 @@ from aura.ui.qt import (
     Signal,
 )
 from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
+from aura.ui.widgets.file_icons import file_icon, ui_icon
 
 ROLE_INDEX = 256
 ROLE_STAGED = 257
@@ -94,6 +93,7 @@ class GitPanel(QWidget):
     # ------------------------------------------------------------------ UI
 
     def _build_ui(self) -> None:
+        self._themed_icon_buttons: list[tuple[QToolButton, str]] = []
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -126,14 +126,21 @@ class GitPanel(QWidget):
         self._diff_highlighter = _DiffHighlighter(self.diff_view.document(), self._tokens)
         layout.addWidget(self.diff_view)
 
-    def _icon_button(self, glyph: str, tip: str, slot) -> QToolButton:
+    def _icon_button(self, icon_name: str, tip: str, slot) -> QToolButton:
         btn = QToolButton()
         btn.setObjectName("explorerActionButton")
-        btn.setText(glyph)
         btn.setToolTip(tip)
         btn.setAccessibleName(tip)
         btn.setAutoRaise(True)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        color = str(self._tokens.get("text_muted") or "#8b8e96")
+        icon = ui_icon(icon_name, color)
+        if icon.isNull():
+            btn.setText(icon_name)
+        else:
+            btn.setIcon(icon)
+            self._themed_icon_buttons.append((btn, icon_name))
         btn.clicked.connect(slot)
         return btn
 
@@ -149,8 +156,14 @@ class GitPanel(QWidget):
         row_layout.setContentsMargins(8, 4, 8, 2)
         row_layout.setSpacing(3)
 
-        branch_glyph = QLabel("⎇")
+        branch_glyph = QLabel()
         branch_glyph.setObjectName("gitBranchGlyph")
+        self._branch_icon_label = branch_glyph
+        branch_pixmap = ui_icon("git_branch", "#f14e32", size=18).pixmap(18, 18)
+        if not branch_pixmap.isNull():
+            branch_glyph.setPixmap(branch_pixmap)
+        else:
+            branch_glyph.setText("⎇")
         row_layout.addWidget(branch_glyph)
 
         self.branch_combo = QComboBox()
@@ -158,15 +171,15 @@ class GitPanel(QWidget):
         self.branch_combo.setToolTip("Current branch — pick another, then Switch")
         row_layout.addWidget(self.branch_combo, 1)
 
-        switch_btn = self._icon_button("⇄", "Switch to the selected branch", self._switch_branch)
+        switch_btn = self._icon_button("switch_branch", "Switch to the selected branch", self._switch_branch)
         switch_btn.setObjectName("explorerActionButton")
         row_layout.addWidget(switch_btn)
         self.switch_btn = switch_btn
 
-        self.fetch_btn = self._icon_button("⤓", "Fetch from remotes", self._fetch)
-        self.pull_btn = self._icon_button("↓", "Pull (fast-forward)", self._pull)
-        self.push_btn = self._icon_button("↑", "Push to remote", self._push)
-        self.refresh_btn = self._icon_button("⟳", "Refresh git status", self.refresh)
+        self.fetch_btn = self._icon_button("download", "Fetch from remotes", self._fetch)
+        self.pull_btn = self._icon_button("arrow_down", "Pull (fast-forward)", self._pull)
+        self.push_btn = self._icon_button("arrow_up", "Push to remote", self._push)
+        self.refresh_btn = self._icon_button("refresh", "Refresh git status", self.refresh)
         for btn in (self.fetch_btn, self.pull_btn, self.push_btn, self.refresh_btn):
             row_layout.addWidget(btn)
         return row
@@ -312,6 +325,17 @@ class GitPanel(QWidget):
         )
         if hasattr(self, "_diff_highlighter"):
             self._diff_highlighter.set_tokens(tokens)
+        color = str(tokens.get("text_muted") or "#8b8e96")
+        for btn, icon_name in getattr(self, "_themed_icon_buttons", []):
+            icon = ui_icon(icon_name, color)
+            if not icon.isNull():
+                btn.setIcon(icon)
+        branch_label = getattr(self, "_branch_icon_label", None)
+        if branch_label is not None:
+            accent = str(tokens.get("accent_soft") or tokens.get("accent") or "#f14e32")
+            pixmap = ui_icon("git_branch", accent, size=18).pixmap(18, 18)
+            if not pixmap.isNull():
+                branch_label.setPixmap(pixmap)
         self.refresh()
 
     # ------------------------------------------------------------- helpers
@@ -536,7 +560,9 @@ class GitPanel(QWidget):
         item.setForeground(1, QColor(self._status_color(letter)))
         try:
             icon_path = str(Path(self._cwd) / e.path) if self._cwd else e.path
-            item.setIcon(0, QFileIconProvider().icon(QFileInfo(icon_path)))
+            icon = file_icon(icon_path)
+            if not icon.isNull():
+                item.setIcon(0, icon)
         except Exception:
             pass
         return item
@@ -568,6 +594,9 @@ class GitPanel(QWidget):
             return
         for c in commits:
             item = QTreeWidgetItem([c["subject"] or c["hash"][:7], c["hash"][:7]])
+            commit_icon = ui_icon("commit", str(self._tokens.get("text_faint") or "#888888"), size=16)
+            if not commit_icon.isNull():
+                item.setIcon(0, commit_icon)
             item.setData(0, ROLE_INDEX, c["hash"])
             item.setToolTip(0, f"{c['hash']}\n{c['author']} · {c['date']}\n{c['subject']}")
             item.setForeground(1, QColor(self._tokens.get("text_faint", "#888888")))

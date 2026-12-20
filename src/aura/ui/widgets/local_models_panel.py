@@ -105,7 +105,7 @@ class LocalModelsPanel(QWidget):
         toolbar = QWidget()
         toolbar.setObjectName("panelToolbar")
         tb = QHBoxLayout(toolbar)
-        tb.setContentsMargins(14, 8, 14, 8)
+        tb.setContentsMargins(10, 6, 10, 6)
         tb.setSpacing(8)
         tb.addWidget(SectionHeader("Local Models"))
         tb.addStretch(1)
@@ -116,7 +116,7 @@ class LocalModelsPanel(QWidget):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         body = QWidget()
         layout = QVBoxLayout(body)
-        layout.setContentsMargins(14, 12, 14, 14)
+        layout.setContentsMargins(12, 10, 12, 12)
         layout.setSpacing(12)
 
         intro = QLabel(

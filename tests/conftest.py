@@ -38,6 +38,9 @@ def app_state(tmp_path):
     from aura.storage.db import Storage
 
     state = AppState(storage=Storage(tmp_path / "state.db"))
+    # Keep config writes (e.g. persisted composer toggles) out of the real
+    # user config directory.
+    state.config_service.path = tmp_path / "config.json"
     workspace = WorkspaceManager()
     workspace.open(tmp_path)
     state.workspace = workspace

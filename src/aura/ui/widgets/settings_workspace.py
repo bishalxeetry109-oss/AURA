@@ -45,14 +45,14 @@ class SettingsWorkspace(QWidget):
 
     def _build_ui(self) -> None:
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(24, 20, 24, 20)
-        layout.setSpacing(20)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(16)
 
         self.pages = QStackedWidget()
         self.navigation = QListWidget()
         self.navigation.setObjectName("settingsNavigation")
         self.navigation.addItems(["General", "Editor", "Terminal", "AI & Usage", "Agent Safety"])
-        self.navigation.setFixedWidth(180)
+        self.navigation.setFixedWidth(170)
         self.navigation.currentRowChanged.connect(self.pages.setCurrentIndex)
         layout.addWidget(self.navigation)
 
@@ -93,8 +93,8 @@ class SettingsWorkspace(QWidget):
         page = QFrame()
         page.setObjectName("settingsPage")
         outer = QVBoxLayout(page)
-        outer.setContentsMargins(4, 2, 10, 12)
-        outer.setSpacing(12)
+        outer.setContentsMargins(4, 2, 8, 8)
+        outer.setSpacing(8)
 
         heading = QLabel(title)
         heading.setObjectName("settingsHeading")
@@ -107,8 +107,8 @@ class SettingsWorkspace(QWidget):
         card = QFrame()
         card.setObjectName("settingsCard")
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(18, 16, 18, 16)
-        card_layout.setSpacing(12)
+        card_layout.setContentsMargins(14, 12, 14, 12)
+        card_layout.setSpacing(8)
         outer.addWidget(card)
         outer.addStretch(1)
 
@@ -119,7 +119,7 @@ class SettingsWorkspace(QWidget):
     def _build_general_page(self) -> None:
         _, layout = self._add_page("General", "Appearance and local application preferences.")
         form = QFormLayout()
-        form.setSpacing(10)
+        form.setSpacing(8)
         self.theme = QComboBox()
         self.theme.addItem("Dark", "dark")
         self.theme.addItem("Light", "light")
@@ -132,7 +132,7 @@ class SettingsWorkspace(QWidget):
     def _build_editor_page(self) -> None:
         _, layout = self._add_page("Editor", "Text appearance and editing behavior.")
         form = QFormLayout()
-        form.setSpacing(10)
+        form.setSpacing(8)
         self.editor_font = QFontComboBox()
         self.editor_font_size = QSpinBox()
         self.editor_font_size.setRange(8, 32)
@@ -148,7 +148,7 @@ class SettingsWorkspace(QWidget):
     def _build_terminal_page(self) -> None:
         _, layout = self._add_page("Terminal", "Configure the shell and terminal text.")
         form = QFormLayout()
-        form.setSpacing(10)
+        form.setSpacing(8)
         self.terminal_shell = QLineEdit()
         self.terminal_shell.setPlaceholderText("Use the system default shell")
         self.terminal_font = QFontComboBox()
@@ -162,7 +162,7 @@ class SettingsWorkspace(QWidget):
     def _build_ai_page(self) -> None:
         _, layout = self._add_page("AI & Usage", "Choose a model and adjust its response behavior.")
         form = QFormLayout()
-        form.setSpacing(10)
+        form.setSpacing(8)
         self.model_summary = QLabel()
         self.model_summary.setWordWrap(True)
         self.configure_model_button = QPushButton("Configure model...")
@@ -194,7 +194,7 @@ class SettingsWorkspace(QWidget):
         layout.addLayout(budget_row)
 
         roles = QFormLayout()
-        roles.setSpacing(10)
+        roles.setSpacing(8)
         self.role_coding = QLineEdit()
         self.role_coding.setPlaceholderText("Optional model for coding agent")
         self.role_fast = QLineEdit()
@@ -218,7 +218,7 @@ class SettingsWorkspace(QWidget):
             "Control how the local agent handles edits, commands, and other tool actions.",
         )
         form = QFormLayout()
-        form.setSpacing(10)
+        form.setSpacing(8)
         self.permission_mode = QComboBox()
         for mode in MODES:
             self.permission_mode.addItem(MODE_LABELS[mode], mode)
@@ -238,7 +238,7 @@ class SettingsWorkspace(QWidget):
             "approval before each call.",
         )
         self.mcp_server_list = QListWidget()
-        self.mcp_server_list.setObjectName("settingsNavigation")
+        self.mcp_server_list.setObjectName("mcpServerList")
         self.mcp_server_list.currentRowChanged.connect(self._load_mcp_form)
         layout.addWidget(self.mcp_server_list, 1)
 

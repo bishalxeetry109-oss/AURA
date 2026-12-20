@@ -236,7 +236,7 @@ class ProjectExplorer(QWidget):
         # ── Filter bar ────────────────────────────────────────────────
         self.filter_edit = QLineEdit()
         self.filter_edit.setObjectName("searchBar")
-        self.filter_edit.setPlaceholderText("⌕  Filter files…")
+        self.filter_edit.setPlaceholderText("Filter files…")
         self.filter_edit.setClearButtonEnabled(True)
         self.filter_edit.textChanged.connect(self._on_filter_changed)
         filter_wrapper = QWidget()

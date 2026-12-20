@@ -73,6 +73,7 @@ from aura.ui.qt import (
     QPushButton,
     QRunnable,
     QScrollArea,
+    QSize,
     Qt,
     QTextEdit,
     QThread,
@@ -88,6 +89,7 @@ from aura.ui.qt import (
 from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
 from aura.ui.widgets.chat_markdown import prose_to_html, split_markdown_segments
 from aura.ui.widgets.diff_view import DiffView
+from aura.ui.widgets.file_icons import ui_icon
 
 
 class _VerifyWorker(QThread):
@@ -143,6 +145,54 @@ class _VerifyWorker(QThread):
         self.finished_with_result.emit(code, self._command, output[-20000:])
 
 
+class _BackgroundAgentWorker(QThread):
+    """Runs ``kilo run`` in its own process for a parallel background agent.
+
+    Each worker owns a private ``KiloCLI`` instance, so concurrent runs never
+    share a subprocess or an ACP session — true parallelism alongside the
+    main chat agent.
+    """
+
+    line = Signal(str)
+    finished_run = Signal(int)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        prompt: str,
+        *,
+        model: str,
+        cwd: str,
+        auto_approve: bool,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._cli = KiloCLI()
+        self._prompt = prompt
+        self._model = model
+        self._cwd = cwd
+        self._auto_approve = auto_approve
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+        self._cli.terminate_current()
+
+    def run(self) -> None:  # noqa: D102 (QThread API)
+        try:
+            code = self._cli.run_stream(
+                self._prompt,
+                model=self._model,
+                cwd=self._cwd or None,
+                auto_approve=self._auto_approve,
+                on_line=self.line.emit,
+                cancelled=lambda: self._cancelled,
+            )
+            self.finished_run.emit(code)
+        except Exception as exc:
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
+
+
 class _SymbolIndexSignals(QObject):
     ready = Signal(object)
 
@@ -166,6 +216,39 @@ class _SymbolIndexWorker(QRunnable):
         except Exception:
             index = None
         self.signals.ready.emit(index)
+
+
+class _EmbeddingIndexSignals(QObject):
+    ready = Signal(object)
+
+
+class _EmbeddingIndexWorker(QRunnable):
+    """Builds/refreshes the embedding cache off the GUI thread."""
+
+    def __init__(self, root: str) -> None:
+        super().__init__()
+        self._root = root
+        self.signals = _EmbeddingIndexSignals()
+
+    def run(self) -> None:
+        cache = None
+        try:
+            from aura.core.config import AppConfig, data_dir
+            from aura.core.embedding_cache import get_embedding_cache
+
+            cfg = AppConfig()
+            embed_model = getattr(cfg.ai, "embed_model", "") or ""
+            chunk_lines = getattr(cfg.ai, "embed_chunk_lines", 40) or 40
+            cache = get_embedding_cache(
+                self._root,
+                model=embed_model,
+                chunk_lines=chunk_lines,
+                data_dir=data_dir(),
+            )
+            cache.index_project(self._root)
+        except Exception:
+            cache = None
+        self.signals.ready.emit(cache)
 
 
 class KiloWorker(QThread):
@@ -939,6 +1022,60 @@ class _ThoughtCard(QFrame):
         self.toggle_btn.setText("Hide" if self._expanded else "Show")
 
 
+class _BackgroundAgentCard(QFrame):
+    """Live card for a parallel ``kilo run`` background agent."""
+
+    cancel_requested = Signal()
+
+    def __init__(self, title: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("kali-tool-card-3d")
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 7, 10, 7)
+        layout.setSpacing(6)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(8)
+        self.title_label = QLabel(f"Background agent — {title}")
+        self.title_label.setObjectName("kali-text-strong")
+        header.addWidget(self.title_label, 1)
+        self.status_label = QLabel("running")
+        self.status_label.setObjectName("kali-text-muted")
+        header.addWidget(self.status_label)
+        self.cancel_btn = QPushButton("Stop")
+        self.cancel_btn.setObjectName("kali-btn-ghost-3d")
+        self.cancel_btn.clicked.connect(self.cancel_requested.emit)
+        header.addWidget(self.cancel_btn)
+        layout.addLayout(header)
+
+        self.body = QPlainTextEdit()
+        self.body.setObjectName("kali-tool-card-body")
+        self.body.setReadOnly(True)
+        self.body.setMaximumHeight(180)
+        layout.addWidget(self.body)
+
+        self._text = ""
+
+    def append_line(self, line: str) -> None:
+        self._text += line + "\n"
+        if len(self._text) > 60000:
+            self._text = self._text[-60000:]
+        self.body.setPlainText(self._text)
+        cursor = self.body.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        self.body.setTextCursor(cursor)
+
+    def set_status(self, text: str) -> None:
+        self.status_label.setText(text)
+
+    def finish(self, ok: bool, detail: str = "") -> None:
+        self.status_label.setText(detail or ("done" if ok else "failed"))
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.setText("Stopped" if not ok else "Done")
+
+
 class _PlanCard(QFrame):
     """Live plan checklist updated from Kilo ACP PlanUpdate events."""
 
@@ -1635,6 +1772,9 @@ class ChatPanel(QWidget):
         self._mention_agents_root: Path | None = None
         self._active_thought: _ThoughtCard | None = None
         self._kilo_task_id = ""
+        # Parallel background agents: run_id -> state dict (worker, card, cwd,
+        # verify retries). Entries persist across self-heal follow-up runs.
+        self._bg_agents: dict[str, dict] = {}
         self._change_tracker = AgentChangeTracker(self.state.storage)
         self._verify_retries = 0
         self._verify_last_signature = ""
@@ -1660,6 +1800,8 @@ class ChatPanel(QWidget):
         self._symbol_index_worker: _SymbolIndexWorker | None = None
         self._embedding_cache = None
         self._embeddings_indexed_at = 0.0
+        self._embedding_worker: _EmbeddingIndexWorker | None = None
+        self._lsp_diagnostics_provider = None
         app = QApplication.instance()
         if app is not None:
             app.aboutToQuit.connect(self._shutdown_kilo_client)
@@ -1667,6 +1809,7 @@ class ChatPanel(QWidget):
 
     # -- construction --------------------------------------------------
     def _build_ui(self) -> None:
+        self._ui_icon_buttons: list[tuple[QWidget, str, int]] = []
         # The sessions section lives inside the chat (agent) panel as its
         # left rail, so the whole agent experience stays in one widget.
         from aura.ui.widgets.sessions_sidebar import SessionsSidebar
@@ -1741,7 +1884,7 @@ class ChatPanel(QWidget):
 
         self.sidebar_toggle = QToolButton()
         self.sidebar_toggle.setObjectName("kali-strip-btn")
-        self.sidebar_toggle.setText("☰")
+        self._apply_ui_icon(self.sidebar_toggle, "menu")
         self.sidebar_toggle.setCheckable(True)
         self.sidebar_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.sidebar_toggle.setToolTip("Toggle sidebar")
@@ -1752,7 +1895,7 @@ class ChatPanel(QWidget):
         # Plan sidebar toggle
         self.plan_toggle = QToolButton()
         self.plan_toggle.setObjectName("kali-strip-btn")
-        self.plan_toggle.setText("◈")
+        self._apply_ui_icon(self.plan_toggle, "plan")
         self.plan_toggle.setCheckable(True)
         self.plan_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.plan_toggle.setToolTip("Toggle plan sidebar")
@@ -1788,7 +1931,7 @@ class ChatPanel(QWidget):
 
         self.expand_btn = QToolButton()
         self.expand_btn.setObjectName("kali-strip-btn")
-        self.expand_btn.setText("⛶")
+        self._apply_ui_icon(self.expand_btn, "expand")
         self.expand_btn.setCheckable(True)
         self.expand_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.expand_btn.setToolTip("Focus mode — hide sidebar, rail and status bar")
@@ -1832,6 +1975,23 @@ class ChatPanel(QWidget):
             "the workspace, so a second agent run gets its own checkout."
         )
         self._action_worktree_session.triggered.connect(self._new_worktree_agent_session)
+        self._action_bg_agent = self._agent_menu.addAction("Run prompt in background agent")
+        self._action_bg_agent.setToolTip(
+            "Run the composer text as an independent `kilo run` process in "
+            "parallel with the main chat agent. Shows a live card you can stop."
+        )
+        self._action_bg_agent.triggered.connect(self._run_prompt_in_background)
+        self._action_bg_worktree = self._agent_menu.addAction(
+            "Run prompt in background worktree"
+        )
+        self._action_bg_worktree.setToolTip(
+            "Run the composer text as a parallel background agent inside a "
+            "new isolated git worktree branch — no file conflicts with the "
+            "main checkout or other agents."
+        )
+        self._action_bg_worktree.triggered.connect(
+            lambda _checked=False: self._run_prompt_in_background(isolated=True)
+        )
 
         # Kilo session section
         self._agent_menu.addSeparator()
@@ -1969,14 +2129,14 @@ class ChatPanel(QWidget):
 
         self.spatial_btn = QToolButton()
         self.spatial_btn.setObjectName("kali-pill-btn")
-        self.spatial_btn.setText("❖")
+        self._apply_ui_icon(self.spatial_btn, "activity")
         self.spatial_btn.setToolTip("Open the 3D workspace architecture map")
         self.spatial_btn.clicked.connect(self.spatial_map_requested.emit)
         tbl.addWidget(self.spatial_btn)
 
         self.export_btn = QToolButton()
         self.export_btn.setObjectName("kali-pill-btn")
-        self.export_btn.setText("⬇")
+        self._apply_ui_icon(self.export_btn, "download")
         self.export_btn.setToolTip("Export this conversation as Markdown")
         self.export_btn.clicked.connect(self.export_markdown)
         tbl.addWidget(self.export_btn)
@@ -2072,6 +2232,20 @@ class ChatPanel(QWidget):
         self.kilo_autonomous.setVisible(False)
         self._action_autonomous.toggled.connect(self.kilo_autonomous.setChecked)
         self.kilo_autonomous.toggled.connect(self._action_autonomous.setChecked)
+
+        # Restore persisted toggle defaults, then keep config in sync.
+        try:
+            ai_cfg = self.state.config_service.config.ai
+            self.kilo_auto_approve.setChecked(bool(getattr(ai_cfg, "auto_approve_default", False)))
+            self.kilo_autonomous.setChecked(bool(getattr(ai_cfg, "autonomous_default", False)))
+        except Exception:
+            pass
+        self.kilo_auto_approve.toggled.connect(
+            lambda c: self._persist_composer_toggle("auto_approve_default", c)
+        )
+        self.kilo_autonomous.toggled.connect(
+            lambda c: self._persist_composer_toggle("autonomous_default", c)
+        )
 
         self.refresh_runtime_state()
         self.kilo_model.currentTextChanged.connect(lambda *_: self._update_strip())
@@ -2269,7 +2443,7 @@ class ChatPanel(QWidget):
 
         self.details_btn = QToolButton()
         self.details_btn.setObjectName("kali-strip-btn")
-        self.details_btn.setText("⚙")
+        self._apply_ui_icon(self.details_btn, "settings")
         self.details_btn.setCheckable(True)
         self.details_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.details_btn.setToolTip("More composer options")
@@ -2284,8 +2458,9 @@ class ChatPanel(QWidget):
         self.cancel_btn.setVisible(False)
         primary_row.addWidget(self.cancel_btn)
 
-        self.send_btn = QPushButton("↑")
+        self.send_btn = QPushButton()
         self.send_btn.setObjectName("kali-btn-send")
+        self._apply_ui_icon(self.send_btn, "send", size=18)
         self.send_btn.setFixedSize(32, 32)
         self.send_btn.setToolTip("Send (Enter)")
         self.send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -2746,8 +2921,24 @@ class ChatPanel(QWidget):
         return card
 
     # -- theme ---------------------------------------------------------
+    def _apply_ui_icon(self, btn: QWidget, name: str, size: int = 16) -> None:
+        """Set a themed SVG icon on a header/composer button."""
+        tokens = getattr(self, "_tokens", DEFAULT_TOKENS) or DEFAULT_TOKENS
+        color = str(tokens.get("text_muted") or "#8b8e96")
+        icon = ui_icon(name, color, size=size)
+        if icon.isNull():
+            return
+        btn.setIcon(icon)
+        btn.setIconSize(QSize(size, size))
+        self._ui_icon_buttons.append((btn, name, size))
+
     def apply_theme(self, tokens: dict) -> None:
         self._tokens = tokens
+        color = str(tokens.get("text_muted") or "#8b8e96")
+        for btn, name, size in getattr(self, "_ui_icon_buttons", []):
+            icon = ui_icon(name, color, size=size)
+            if not icon.isNull():
+                btn.setIcon(icon)
         self.approval_diff.apply_theme(tokens)
         for view in self.findChildren(DiffView):
             view.apply_theme(tokens)
@@ -3665,34 +3856,50 @@ class ChatPanel(QWidget):
             self._symbol_index = index
             self._symbols_indexed_at = time.monotonic()
 
-    def _embedding_store_ready(self, root: str):
-        """Lazily build and incrementally index the per-workspace embedding cache."""
+    @Slot(object)
+    def _on_embedding_index_ready(self, cache) -> None:
+        self._embedding_worker = None
+        if cache is not None:
+            self._embedding_cache = cache
+            self._embeddings_indexed_at = time.monotonic()
+
+    def warm_context_indexes(self, root: str) -> None:
+        """Pre-build symbol + embedding indexes in the background.
+
+        Called on workspace open so the first agent turn doesn't pay the
+        indexing latency inside prompt composition.
+        """
         if not root:
-            return None
-        if self._embedding_cache is not None and time.monotonic() - self._embeddings_indexed_at <= 30.0:
-            return self._embedding_cache
+            return
         try:
-            from aura.core.config import AppConfig, data_dir
-
-            cfg = AppConfig()
-            embed_model = getattr(cfg.ai, "embed_model", "") or ""
-            chunk_lines = getattr(cfg.ai, "embed_chunk_lines", 40) or 40
-        except Exception:
-            embed_model = ""
-            chunk_lines = 40
-        try:
-            from aura.core.embedding_cache import get_embedding_cache
-
-            cache = get_embedding_cache(root, model=embed_model, chunk_lines=chunk_lines, data_dir=data_dir())
-        except Exception:
-            return None
-        try:
-            cache.index_project(root)
+            self._symbol_store_ready(root)
         except Exception:
             pass
-        self._embedding_cache = cache
-        self._embeddings_indexed_at = time.monotonic()
-        return cache
+        try:
+            self._embedding_store_ready(root)
+        except Exception:
+            pass
+
+    def _embedding_store_ready(self, root: str):
+        """Return the embedding cache; refresh it off-thread when stale.
+
+        Never blocks the GUI thread: a stale (or missing) cache is returned
+        immediately while a worker rebuilds it in the background.
+        """
+        if not root:
+            return None
+        fresh = (
+            self._embedding_cache is not None
+            and time.monotonic() - self._embeddings_indexed_at <= 30.0
+        )
+        if fresh:
+            return self._embedding_cache
+        if self._embedding_worker is None:
+            worker = _EmbeddingIndexWorker(root)
+            worker.signals.ready.connect(self._on_embedding_index_ready)
+            self._embedding_worker = worker
+            QThreadPool.globalInstance().start(worker)
+        return self._embedding_cache
 
     def _compose_prompt_with_attachments(self, raw_text: str) -> str:
         from aura.core.prompt_layout import assemble_prompt
@@ -4422,7 +4629,14 @@ class ChatPanel(QWidget):
         chk = getattr(self, "kilo_autonomous", None)
         return bool(chk is not None and chk.isChecked())
 
-    @Slot(int, str, str)
+    def _persist_composer_toggle(self, key: str, value: bool) -> None:
+        """Best-effort: remember composer toggles across launches."""
+        try:
+            setattr(self.state.config_service.config.ai, key, bool(value))
+            self.state.config_service.save()
+        except Exception:
+            pass
+
     def _auto_verify_settings(self) -> tuple[bool, int]:
         ai = self.state.config_service.config.ai
         autonomous = self._autonomous_enabled()
@@ -4487,6 +4701,20 @@ class ChatPanel(QWidget):
         except Exception:
             self._verify_running = False
 
+    def set_lsp_diagnostics_provider(self, provider) -> None:
+        """Install a callable returning live LSP diagnostics text (or '')."""
+        self._lsp_diagnostics_provider = provider
+
+    def _collect_lsp_diagnostics(self) -> str:
+        provider = getattr(self, "_lsp_diagnostics_provider", None)
+        if not callable(provider):
+            return ""
+        try:
+            return str(provider() or "")
+        except Exception:
+            return ""
+
+    @Slot(int, str, str)
     def _on_verify_finished(self, exit_code: int, command: str, output: str) -> None:
         self._verify_running = False
         try:
@@ -4513,6 +4741,9 @@ class ChatPanel(QWidget):
             diag_text = format_diagnostics(parse_diagnostics(compact))
             if diag_text:
                 compact = compact + "\n\nDiagnostics:\n" + diag_text
+            lsp_text = self._collect_lsp_diagnostics()
+            if lsp_text:
+                compact = compact + "\n\nLSP diagnostics (open editors):\n" + lsp_text
             self._append_html(
                 f"<pre>[auto-verify] {command} exited {exit_code}. "
                 f"{'Retrying with Kilo...' if action == 'retry' else 'Showing manual fix.'}</pre>"
@@ -5220,6 +5451,204 @@ class ChatPanel(QWidget):
         self._ensure_worktrees_ignored(Path(root))
         self._set_status(f"Worktree ready: .worktrees/{slug}")
         self.open_workspace_requested.emit(str(target))
+
+    def _create_background_worktree(self, root: Path, title: str, run_id: str) -> Path | None:
+        """Create an isolated ``.worktrees/bg-*`` checkout for a bg agent."""
+        try:
+            git = GitAdapter(str(root))
+            if not git.is_repo():
+                raise RuntimeError("workspace is not a git repository")
+        except Exception as exc:
+            self._set_status(f"Worktree unavailable: {exc}")
+            return None
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", title.lower()).strip("-")[:32] or "task"
+        branch = f"bg-{slug}-{run_id[:6]}"
+        target = Path(root) / ".worktrees" / branch
+        try:
+            git.add_worktree(target, branch=branch)
+        except Exception as exc:
+            self._set_status(f"Worktree failed: {exc}")
+            return None
+        self._ensure_worktrees_ignored(Path(root))
+        return target
+
+    def _run_prompt_in_background(self, isolated: bool = False) -> None:
+        """Spawn an independent ``kilo run`` process for the composer text.
+
+        Unlike queued chat prompts this does not touch the ACP session: each
+        run gets its own Kilo CLI process, so several background agents can
+        work in parallel with the main chat agent. With ``isolated=True`` the
+        agent runs inside a fresh git worktree branch instead of the main
+        checkout.
+        """
+        raw_text = self.input.toPlainText().strip()
+        if not raw_text:
+            self._set_status("Nothing to run in background")
+            return
+        root = self.state.workspace.root
+        if root is None:
+            self._set_status("Open a workspace first")
+            return
+        run_id = uuid.uuid4().hex[:8]
+        title = raw_text.splitlines()[0][:48]
+        full_prompt = self._compose_prompt_with_attachments(raw_text)
+        if self._autonomous_enabled():
+            full_prompt = _AUTONOMOUS_PREAMBLE + full_prompt
+
+        cwd = str(root)
+        worktree: Path | None = None
+        if isolated:
+            worktree = self._create_background_worktree(Path(root), title, run_id)
+            if worktree is None:
+                return
+            cwd = str(worktree)
+
+        card = _BackgroundAgentCard(title, parent=self.chat_body)
+        if worktree is not None:
+            card.append_line(f"[worktree] {worktree}")
+        self._bg_agents[run_id] = {
+            "worker": None,
+            "verify_worker": None,
+            "card": card,
+            "cwd": cwd,
+            "worktree": str(worktree) if worktree is not None else "",
+            "retries": 0,
+            "last_sig": "",
+        }
+        card.cancel_requested.connect(lambda cid=run_id: self._cancel_bg_agent(cid))
+        self.chat_layout.insertWidget(self.chat_layout.count() - 1, card)
+        self._spawn_bg_worker(run_id, full_prompt)
+        self._set_status(
+            f"Background agent {run_id} started"
+            + (f" in worktree {worktree.name}" if worktree is not None else "")
+        )
+        self._scroll_chat_to_bottom()
+
+    def _spawn_bg_worker(self, run_id: str, prompt: str) -> None:
+        """(Re)start the kilo-run worker for a background agent entry."""
+        entry = self._bg_agents.get(run_id)
+        if entry is None:
+            return
+        card = entry["card"]
+        worker = _BackgroundAgentWorker(
+            prompt,
+            model=self._kilo_model_id(),
+            cwd=entry["cwd"],
+            auto_approve=self.kilo_auto_approve.isChecked(),
+            parent=self,
+        )
+        worker.line.connect(card.append_line)
+        worker.finished_run.connect(
+            lambda code, cid=run_id: self._on_bg_agent_done(cid, code)
+        )
+        worker.failed.connect(
+            lambda msg, cid=run_id: self._on_bg_agent_failed(cid, msg)
+        )
+        entry["worker"] = worker
+        worker.start()
+
+    def _cancel_bg_agent(self, run_id: str) -> None:
+        entry = self._bg_agents.get(run_id)
+        if entry is None:
+            return
+        worker = entry.get("worker")
+        if worker is not None:
+            worker.cancel()
+        entry["card"].set_status("cancelling…")
+
+    def _on_bg_agent_done(self, run_id: str, code: int) -> None:
+        entry = self._bg_agents.get(run_id)
+        if entry is None:
+            return
+        entry["worker"] = None
+        if code != 0:
+            self._finish_bg_run(run_id, False, f"exit {code}")
+            return
+        self._maybe_verify_bg_run(run_id)
+
+    def _on_bg_agent_failed(self, run_id: str, message: str) -> None:
+        entry = self._bg_agents.get(run_id)
+        if entry is None:
+            return
+        entry["worker"] = None
+        entry["card"].append_line(f"[error] {message}")
+        self._finish_bg_run(run_id, False, "failed")
+
+    def _maybe_verify_bg_run(self, run_id: str) -> None:
+        """Run the targeted-test gate after a background agent finishes."""
+        entry = self._bg_agents.get(run_id)
+        if entry is None:
+            return
+        card = entry["card"]
+        enabled, max_retries = self._auto_verify_settings()
+        if not enabled or max_retries <= 0:
+            self._finish_bg_run(run_id, True, "done")
+            return
+        cwd = entry["cwd"]
+        changed = git_changed_paths(cwd)
+        if not changed:
+            self._finish_bg_run(run_id, True, "done (no changes to verify)")
+            return
+        targets = derive_targeted_tests(changed, cwd)
+        if not targets:
+            self._finish_bg_run(run_id, True, "done (no targeted tests)")
+            return
+        command = targeted_pytest_command(changed, cwd)
+        card.set_status("verifying…")
+        use_daemon = bool(
+            getattr(self.state.config_service.config.ai, "test_daemon", True)
+        )
+        worker = _VerifyWorker(command, cwd, targets=targets, use_daemon=use_daemon, parent=self)
+        worker.finished_with_result.connect(
+            lambda code, cmd, out, rid=run_id: self._on_bg_verify_done(rid, code, cmd, out)
+        )
+        worker.finished.connect(worker.deleteLater)
+        entry["verify_worker"] = worker
+        worker.start()
+
+    def _on_bg_verify_done(self, run_id: str, exit_code: int, command: str, output: str) -> None:
+        entry = self._bg_agents.get(run_id)
+        if entry is None:
+            return
+        entry["verify_worker"] = None
+        card = entry["card"]
+        if exit_code == 0:
+            self._finish_bg_run(run_id, True, "done — tests pass")
+            return
+        _enabled, max_retries = self._auto_verify_settings()
+        signature = failure_signature(output)
+        action, reason = next_verify_action(
+            exit_code=exit_code,
+            retries_used=int(entry["retries"]),
+            max_retries=max_retries,
+            signature=signature,
+            last_signature=str(entry["last_sig"] or ""),
+        )
+        if action == "stop":
+            card.append_line(f"[verify] {command} failed — {reason}")
+            self._finish_bg_run(run_id, False, reason or "verification failed")
+            return
+        entry["retries"] = int(entry["retries"]) + 1
+        entry["last_sig"] = signature
+        card.set_status(f"self-heal {entry['retries']}/{max_retries}…")
+        prompt = (
+            "A previous agent run changed files but the verification gate "
+            "reported failures. Fix the failing tests, then re-run the "
+            "targeted tests.\n\n" + compact_failures(output)
+        )
+        if self._autonomous_enabled():
+            prompt = _AUTONOMOUS_PREAMBLE + prompt
+        self._spawn_bg_worker(run_id, prompt)
+
+    def _finish_bg_run(self, run_id: str, ok: bool, detail: str) -> None:
+        entry = self._bg_agents.pop(run_id, None)
+        if entry is None:
+            return
+        card = entry["card"]
+        card.set_status(detail)
+        card.finish(ok, detail)
+        self._set_status(f"Background agent {run_id} {detail}")
+        self._scroll_chat_to_bottom()
 
     @staticmethod
     def _ensure_worktrees_ignored(root: Path) -> None:

@@ -11,6 +11,7 @@ from aura.ui.qt import (
     QObject,
     QPushButton,
     QRunnable,
+    QSize,
     QThreadPool,
     QTreeWidget,
     QTreeWidgetItem,
@@ -19,6 +20,7 @@ from aura.ui.qt import (
     Signal,
     Slot,
 )
+from aura.ui.widgets.file_icons import file_icon
 from aura.ui.widgets.primitives import SectionHeader
 
 
@@ -112,7 +114,7 @@ class SearchPanel(QWidget):
         self.query_edit = QLineEdit()
         self.query_edit.setObjectName("searchBar")
         self.query_edit.setClearButtonEnabled(True)
-        self.query_edit.setPlaceholderText("⌕  Search in workspace…")
+        self.query_edit.setPlaceholderText("Search in workspace…")
         self.query_edit.returnPressed.connect(self.start_search)
         row.addWidget(self.query_edit, 1)
         self.search_btn = QPushButton("Search")
@@ -124,6 +126,7 @@ class SearchPanel(QWidget):
 
         self.results = QTreeWidget()
         self.results.setObjectName("flatTree")
+        self.results.setIconSize(QSize(16, 16))
         self.results.setHeaderLabels(["File", "Line", "Text"])
         self.results.setColumnWidth(0, 260)
         self.results.setColumnWidth(1, 56)
@@ -170,6 +173,9 @@ class SearchPanel(QWidget):
             except ValueError:
                 continue
         item = QTreeWidgetItem([rel, str(line), text])
+        icon = file_icon(path)
+        if not icon.isNull():
+            item.setIcon(0, icon)
         item.setToolTip(0, path)
         item.setData(0, 256, path)
         item.setData(1, 256, line)

@@ -63,7 +63,7 @@ class ChangesPanel(QWidget):
         header_bar = QWidget()
         header_bar.setObjectName("panelToolbar")
         header_layout = QHBoxLayout(header_bar)
-        header_layout.setContentsMargins(12, 8, 12, 8)
+        header_layout.setContentsMargins(10, 6, 10, 6)
         header_layout.setSpacing(8)
         header_layout.addWidget(SectionHeader("Agent Changes"))
         self.task_combo = QComboBox()
@@ -84,7 +84,7 @@ class ChangesPanel(QWidget):
 
         body = QWidget()
         body_layout = QVBoxLayout(body)
-        body_layout.setContentsMargins(12, 10, 12, 12)
+        body_layout.setContentsMargins(10, 8, 10, 10)
         body_layout.setSpacing(10)
 
         splitter = QSplitter(Qt.Orientation.Vertical)

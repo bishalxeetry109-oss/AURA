@@ -66,8 +66,8 @@ class SessionHistoryPage(QWidget):
     # -- UI ---------------------------------------------------------------
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 20, 24, 20)
-        layout.setSpacing(12)
+        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setSpacing(10)
 
         header = QHBoxLayout()
         title_box = QVBoxLayout()

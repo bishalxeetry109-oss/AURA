@@ -69,6 +69,7 @@ from aura.ui.widgets.command_palette import CommandPalette, QuickOpenDialog
 from aura.ui.widgets.context_sidebar import ContextSidebar
 from aura.ui.widgets.editor_tabs import EditorTabs
 from aura.ui.widgets.explorer_panel import TAB_FILES, TAB_GIT, TAB_SEARCH, ExplorerPanel
+from aura.ui.widgets.file_icons import ui_icon
 from aura.ui.widgets.git_panel import GitPanel
 from aura.ui.widgets.local_models_panel import LocalModelsPanel
 from aura.ui.widgets.output_panel import OutputPanel
@@ -475,6 +476,7 @@ class MainWindow(QMainWindow):
         self._workspace_watcher = _WorkspaceWatcher(self)
         self._workspace_watcher.files_changed.connect(self._on_workspace_files_changed)
         self._watch_index_worker: _WatchIndexWorker | None = None
+        self._lsp_supervisor = None
         self.resize(state.config_service.config.window.width, state.config_service.config.window.height)
         if state.config_service.config.window.maximized:
             self.showMaximized()
@@ -519,8 +521,64 @@ class MainWindow(QMainWindow):
             worker.signals.done.connect(self._on_watch_index_done)
             self._watch_index_worker = worker
             QThreadPool.globalInstance().start(worker)
+            # Keep workspace LSP servers in sync so agent edits to unopened
+            # files still produce diagnostics.
+            supervisor = getattr(self, "_lsp_supervisor", None)
+            if supervisor is not None and paths:
+                from aura.core.lsp_supervisor import MAX_SYNC_FILES
+
+                for raw in list(paths)[:MAX_SYNC_FILES]:
+                    try:
+                        supervisor.sync_file(raw)
+                    except Exception:
+                        pass
         except Exception:
             pass
+
+    def _restart_lsp_supervisor(self, root) -> None:
+        """(Re)start workspace language servers for the newly opened root."""
+        old = getattr(self, "_lsp_supervisor", None)
+        if old is not None:
+            try:
+                old.shutdown()
+            except Exception:
+                pass
+        try:
+            from aura.core.lsp_supervisor import WorkspaceLSP
+
+            supervisor = WorkspaceLSP(root)
+            supervisor.start()
+            self._lsp_supervisor = supervisor
+        except Exception:
+            self._lsp_supervisor = None
+
+    def _lsp_diagnostics_text(self, *, limit: int = 40, max_chars: int = 4000) -> str:
+        """Merged LSP diagnostics: workspace servers + open-editor clients."""
+        from aura.core.lsp_supervisor import format_diagnostic_rows
+
+        rows: list[dict] = []
+        seen: set[tuple] = set()
+
+        def _add(row: dict) -> None:
+            key = (row.get("path"), row.get("line"), row.get("message"))
+            if key not in seen:
+                seen.add(key)
+                rows.append(row)
+
+        supervisor = getattr(self, "_lsp_supervisor", None)
+        if supervisor is not None:
+            try:
+                for row in supervisor.diagnostics(limit=limit):
+                    _add(row)
+            except Exception:
+                pass
+        try:
+            for row in self.editor_tabs.workspace_diagnostics(limit=limit):
+                _add(row)
+        except Exception:
+            pass
+        rows.sort(key=lambda r: (r.get("severity", 1) != 1, str(r.get("path")), r.get("line", 0)))
+        return format_diagnostic_rows(rows, max_chars=max_chars)
 
     def _on_watch_index_done(self) -> None:
         self._watch_index_worker = None
@@ -611,6 +669,7 @@ class MainWindow(QMainWindow):
         self.search_panel = SearchPanel(self)
         self.explorer_panel = ExplorerPanel(self.explorer, self.search_panel, self.git_panel, self)
         self.chat_panel = ChatPanel(self.state, self, explorer_panel=self.explorer_panel)
+        self.chat_panel.set_lsp_diagnostics_provider(self._lsp_diagnostics_text)
         self.activity_panel = ActivityPanel(self)
         self.automation_panel = AutomationPanel(self.state, self)
         self.preview_panel = PreviewPanel(self)
@@ -965,6 +1024,21 @@ class MainWindow(QMainWindow):
             name = btn.property("railIcon")
             if name:
                 btn.setIcon(_rail_icon(str(name), color))
+        self._refresh_dock_icons(color)
+
+    def _refresh_dock_icons(self, color: str) -> None:
+        """Re-render dock-rail button and bottom-panel tab icons."""
+        for btn, name in getattr(self, "_dock_icon_buttons", []):
+            icon = ui_icon(name, color)
+            if not icon.isNull():
+                btn.setIcon(icon)
+        tabs = getattr(self, "_panel_tabs", None)
+        for index, name in getattr(self, "_panel_tab_icon_names", {}).items():
+            if tabs is None or index >= tabs.count():
+                continue
+            icon = ui_icon(name, color, size=16)
+            if not icon.isNull():
+                tabs.setTabIcon(index, icon)
 
     def _open_sidebar_view(self, view: str) -> None:
         """Activity-bar entry: open the agent page on the requested view."""
@@ -1707,6 +1781,8 @@ class MainWindow(QMainWindow):
         panel_tabs.setObjectName("kali-bottom-tabs")
         panel_tabs.addTab(self.terminal, "Terminal")
         panel_tabs.addTab(self.output_panel, "Output")
+        self._panel_tabs = panel_tabs
+        self._panel_tab_icon_names = {0: "terminal", 1: "output"}
         self.terminal_dock.setWidget(panel_tabs)
         self._panel_title_label = QLabel("Terminal")
         self._panel_title_label.setObjectName("dockTitleLabel")
@@ -1731,14 +1807,23 @@ class MainWindow(QMainWindow):
         self.addToolBar(Qt.ToolBarArea.RightToolBarArea, dock_rail)
         self.dock_rail = dock_rail
 
-        def dock_button(label: str, glyph: str, tip: str, callback, checkable: bool = False) -> QToolButton:
+        self._dock_icon_buttons: list[tuple[QToolButton, str]] = []
+
+        def dock_button(icon_name: str, tip: str, callback, checkable: bool = False) -> QToolButton:
             btn = QToolButton()
             btn.setObjectName("dockRailButton")
-            btn.setText(glyph)
             btn.setToolTip(tip)
             btn.setAccessibleName(tip)
             btn.setFixedSize(30, 30)
             btn.setCheckable(checkable)
+            btn.setAutoRaise(True)
+            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+            icon = ui_icon(icon_name, self._rail_icon_color())
+            if icon.isNull():
+                btn.setText(icon_name)
+            else:
+                btn.setIcon(icon)
+                self._dock_icon_buttons.append((btn, icon_name))
             btn.clicked.connect(callback)
             dock_rail.addWidget(btn)
             return btn
@@ -1748,15 +1833,21 @@ class MainWindow(QMainWindow):
         pad.setFixedWidth(30)
         dock_rail.addWidget(pad)
         self.docks_toggle_button = dock_button(
-            "", "◧", "Toggle dock panel", self._toggle_dock_panel, checkable=True
+            "panel", "Toggle dock panel", self._toggle_dock_panel, checkable=True
         )
         self.docks_toggle_button.setChecked(False)
         more_btn = QToolButton()
         more_btn.setObjectName("dockRailButton")
-        more_btn.setText("…")
         more_btn.setToolTip("More tools")
         more_btn.setAccessibleName("More tools")
         more_btn.setFixedSize(30, 30)
+        more_btn.setAutoRaise(True)
+        more_icon = ui_icon("more", self._rail_icon_color())
+        if more_icon.isNull():
+            more_btn.setText("…")
+        else:
+            more_btn.setIcon(more_icon)
+            self._dock_icon_buttons.append((more_btn, "more"))
         more_menu = QMenu(more_btn)
         more_menu.addAction(self.terminal_dock.toggleViewAction())
         more_menu.addSeparator()
@@ -2281,6 +2372,11 @@ class MainWindow(QMainWindow):
             self._workspace_watcher.watch(root)
         except Exception:
             pass
+        self._restart_lsp_supervisor(root)
+        try:
+            self.chat_panel.warm_context_indexes(str(root))
+        except Exception:
+            pass
 
     def _maybe_generate_repo_rules(self, root) -> None:
         """Spawn AGENTS.md / .kilocode rules on a worker when none exist."""
@@ -2434,39 +2530,39 @@ class MainWindow(QMainWindow):
     def show_command_palette(self) -> None:
         palette = CommandPalette(self)
         root = self.state.workspace.root
-        palette.add_command("new_file", "File: New File", self.editor_tabs.new_untitled)
-        palette.add_command("open_file", "File: Open File", self.open_file_dialog)
-        palette.add_command("open_folder", "File: Open Folder", self.open_folder_dialog)
-        palette.add_command("save", "File: Save", lambda: self.editor_tabs.save_editor())
-        palette.add_command("save_all", "File: Save All", self.editor_tabs.save_all)
-        palette.add_command("toggle_find", "Edit: Find / Replace", self._toggle_find)
-        palette.add_command("show_explorer", "View: Explorer", lambda: self._focus_explorer_tab(TAB_FILES))
-        palette.add_command("show_search", "View: Search", lambda: self._focus_explorer_tab(TAB_SEARCH))
-        palette.add_command("show_git", "View: Git", lambda: self._focus_explorer_tab(TAB_GIT))
-        palette.add_command("show_chat", "View: KALI Agent", lambda: self._select_workspace("agent"))
-        palette.add_command("show_editor", "View: Full Editor", lambda: self._select_workspace("editor"))
-        palette.add_command("show_models", "View: Ollama & Kilo Models", lambda: self._select_workspace("models"))
-        palette.add_command("show_history", "View: Session History", lambda: self._select_workspace("history"))
-        palette.add_command("new_session", "Agent: New Chat Session", self._on_new_session)
-        palette.add_command("cycle_theme", "View: Cycle Theme", self._cycle_theme)
-        palette.add_command("toggle_privacy", "View: Toggle Local-Only Privacy", self._toggle_privacy_mode)
-        palette.add_command("show_terminal", "View: Terminal", self.terminal_dock.raise_)
-        palette.add_command("ai_model", "Tools: AI Model", self.open_model_dialog)
-        palette.add_command("settings", "Tools: Settings", self.open_settings)
-        palette.add_command("quick_open", "Go: Quick Open", self.show_quick_open)
+        palette.add_command("new_file", "File: New File", self.editor_tabs.new_untitled, "new_file")
+        palette.add_command("open_file", "File: Open File", self.open_file_dialog, "file")
+        palette.add_command("open_folder", "File: Open Folder", self.open_folder_dialog, "open_folder")
+        palette.add_command("save", "File: Save", lambda: self.editor_tabs.save_editor(), "save")
+        palette.add_command("save_all", "File: Save All", self.editor_tabs.save_all, "save")
+        palette.add_command("toggle_find", "Edit: Find / Replace", self._toggle_find, "search")
+        palette.add_command("show_explorer", "View: Explorer", lambda: self._focus_explorer_tab(TAB_FILES), "open_folder")
+        palette.add_command("show_search", "View: Search", lambda: self._focus_explorer_tab(TAB_SEARCH), "search")
+        palette.add_command("show_git", "View: Git", lambda: self._focus_explorer_tab(TAB_GIT), "git_branch")
+        palette.add_command("show_chat", "View: KALI Agent", lambda: self._select_workspace("agent"), "chat")
+        palette.add_command("show_editor", "View: Full Editor", lambda: self._select_workspace("editor"), "file")
+        palette.add_command("show_models", "View: Ollama & Kilo Models", lambda: self._select_workspace("models"), "models")
+        palette.add_command("show_history", "View: Session History", lambda: self._select_workspace("history"), "history")
+        palette.add_command("new_session", "Agent: New Chat Session", self._on_new_session, "chat")
+        palette.add_command("cycle_theme", "View: Cycle Theme", self._cycle_theme, "theme")
+        palette.add_command("toggle_privacy", "View: Toggle Local-Only Privacy", self._toggle_privacy_mode, "shield")
+        palette.add_command("show_terminal", "View: Terminal", self.terminal_dock.raise_, "terminal")
+        palette.add_command("ai_model", "Tools: AI Model", self.open_model_dialog, "models")
+        palette.add_command("settings", "Tools: Settings", self.open_settings, "settings")
+        palette.add_command("quick_open", "Go: Quick Open", self.show_quick_open, "file")
         palette.add_command(
-            "agent_review_file", "Agent: Review Active File", lambda: self._trigger_editor_action("review")
+            "agent_review_file", "Agent: Review Active File", lambda: self._trigger_editor_action("review"), "activity"
         )
         palette.add_command(
-            "agent_explain_sel", "Agent: Explain Selection or File", lambda: self._trigger_editor_action("explain")
+            "agent_explain_sel", "Agent: Explain Selection or File", lambda: self._trigger_editor_action("explain"), "activity"
         )
         palette.add_command(
-            "agent_docs_file", "Agent: Generate Docstrings", lambda: self._trigger_editor_action("docs")
+            "agent_docs_file", "Agent: Generate Docstrings", lambda: self._trigger_editor_action("docs"), "activity"
         )
-        palette.add_command("kilo_fork", "Kilo: Fork Active Session", self.chat_panel.fork_kilo_session)
-        palette.add_command("kilo_close", "Kilo: Close Active Session", self.chat_panel.close_kilo_session)
+        palette.add_command("kilo_fork", "Kilo: Fork Active Session", self.chat_panel.fork_kilo_session, "chat")
+        palette.add_command("kilo_close", "Kilo: Close Active Session", self.chat_panel.close_kilo_session, "chat")
         if root:
-            palette.add_command("refresh_git", "Git: Refresh", self.git_panel.refresh)
+            palette.add_command("refresh_git", "Git: Refresh", self.git_panel.refresh, "refresh")
         palette.exec()
 
     def show_quick_open(self) -> None:
