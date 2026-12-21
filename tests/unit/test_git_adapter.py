@@ -145,3 +145,72 @@ def test_worktree_dirty_remove_requires_force(tmp_path: Path) -> None:
 
     adapter.remove_worktree(target, force=True)
     assert not target.exists()
+
+
+def test_split_diff_hunks_keeps_header_and_splits_markers() -> None:
+    from aura.integrations.git import split_diff_hunks
+
+    diff = (
+        "diff --git a/f.py b/f.py\n"
+        "index 111..222 100644\n"
+        "--- a/f.py\n"
+        "+++ b/f.py\n"
+        "@@ -1,3 +1,4 @@\n"
+        " a\n"
+        "+b\n"
+        " c\n"
+        "@@ -10,2 +11,3 @@ def g():\n"
+        " x\n"
+        "+y\n"
+        " z\n"
+    )
+    header, hunks = split_diff_hunks(diff)
+    assert header.startswith("diff --git")
+    assert "@@" not in header
+    assert len(hunks) == 2
+    assert hunks[0].startswith("@@ -1,3")
+    assert hunks[1].startswith("@@ -10,2")
+    # Header + all hunks reconstructs the original diff exactly.
+    assert header + "".join(hunks) == diff
+
+
+def test_apply_index_patch_stages_and_unstages_selected_hunks(tmp_path: Path) -> None:
+    repo = _repo_with_commit(tmp_path / "repo")
+    adapter = GitAdapter(repo)
+    target = repo / "tracked.txt"
+    # Multi-line file so two distant edits produce two separate hunks.
+    target.write_text("".join(f"line {i}\n" for i in range(40)), encoding="utf-8")
+    subprocess.run(["git", "add", "tracked.txt"], cwd=repo, capture_output=True, check=True)
+    subprocess.run(["git", "commit", "-qm", "bulk"], cwd=repo, capture_output=True, check=True)
+    lines = target.read_text(encoding="utf-8").splitlines()
+    lines[0] = "changed-top"
+    lines[-1] = "changed-bottom"
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    diff_text = subprocess.run(
+        ["git", "diff", "--", "tracked.txt"], cwd=repo, capture_output=True, check=True, text=True
+    ).stdout
+    from aura.integrations.git import split_diff_hunks
+
+    header, hunks = split_diff_hunks(diff_text)
+    assert len(hunks) == 2
+
+    # Stage only the first hunk (the top edit).
+    adapter.apply_index_patch(header + hunks[0])
+    staged_diff = subprocess.run(
+        ["git", "diff", "--cached", "--", "tracked.txt"], cwd=repo, capture_output=True, check=True, text=True
+    ).stdout
+    assert "changed-top" in staged_diff
+    assert "changed-bottom" not in staged_diff
+    remaining = subprocess.run(
+        ["git", "diff", "--", "tracked.txt"], cwd=repo, capture_output=True, check=True, text=True
+    ).stdout
+    assert "changed-bottom" in remaining
+    assert "changed-top" not in remaining
+
+    # Reverse-apply unstages it again.
+    adapter.apply_index_patch(header + hunks[0], reverse=True)
+    staged_diff = subprocess.run(
+        ["git", "diff", "--cached", "--", "tracked.txt"], cwd=repo, capture_output=True, check=True, text=True
+    ).stdout
+    assert "changed-top" not in staged_diff
