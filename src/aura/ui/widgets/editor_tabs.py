@@ -6,6 +6,7 @@ from pathlib import Path
 from aura.ui.qt import (
     QFileDialog,
     QFont,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QSize,
@@ -20,12 +21,37 @@ from aura.ui.widgets.diff_view import UnifiedDiffHighlighter
 from aura.ui.widgets.file_icons import file_icon
 
 
+class _DiffTabView(QPlainTextEdit):
+    """Read-only diff tab; double-click or context menu opens the source file."""
+
+    open_file_requested = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.file_path = ""
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        if self.file_path:
+            self.open_file_requested.emit(self.file_path)
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        menu = QMenu(self)
+        if self.file_path:
+            menu.addAction("Open File", lambda: self.open_file_requested.emit(self.file_path))
+            menu.addSeparator()
+        menu.addAction("Copy", self.copy)
+        menu.exec(event.globalPos())
+
+
 class EditorTabs(QTabWidget):
     current_file_changed = Signal(str)
     cursor_position_changed = Signal(int, int)
     file_saved = Signal(str)
     file_closed = Signal(str)
     ai_action_requested = Signal(str, str, str)  # action, file_path, code
+    diff_file_open_requested = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -107,7 +133,8 @@ class EditorTabs(QTabWidget):
                 view.setPlainText(diff_text)
                 self.setCurrentIndex(self.indexOf(view))
                 return view
-        view = QPlainTextEdit()
+        view = _DiffTabView()
+        view.file_path = icon_path
         view.setObjectName("editorDiffView")
         view.setReadOnly(True)
         view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
@@ -117,6 +144,7 @@ class EditorTabs(QTabWidget):
         view.setStyleSheet(self._diff_stylesheet(self._tokens))
         view.setPlainText(diff_text)
         view._diff_highlighter = UnifiedDiffHighlighter(view.document(), self._tokens)  # noqa: SLF001
+        view.open_file_requested.connect(self.diff_file_open_requested.emit)
         index = self.addTab(view, title)
         icon = file_icon(icon_path or title)
         if not icon.isNull():

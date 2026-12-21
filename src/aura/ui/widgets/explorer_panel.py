@@ -19,6 +19,7 @@ from aura.ui.qt import (
     QLabel,
     QObject,
     QRunnable,
+    QSize,
     Qt,
     QThreadPool,
     QToolButton,
@@ -27,7 +28,7 @@ from aura.ui.qt import (
     Signal,
     Slot,
 )
-from aura.ui.widgets.file_icons import folder_icon
+from aura.ui.widgets.file_icons import folder_icon, ui_icon
 
 TAB_FILES = "files"
 TAB_SEARCH = "search"
@@ -153,9 +154,9 @@ class ExplorerPanel(QWidget):
 
     # VS Code-style view switcher: icon tabs pick which section is visible.
     _VIEW_TABS = (
-        (TAB_FILES, "Explorer", "📁"),
-        (TAB_SEARCH, "Search", "⌕"),
-        (TAB_GIT, "Source Control", "⑂"),
+        (TAB_FILES, "Explorer", "folder"),
+        (TAB_SEARCH, "Search", "search"),
+        (TAB_GIT, "Source Control", "git_branch"),
     )
 
     def __init__(
@@ -220,10 +221,16 @@ class ExplorerPanel(QWidget):
 
         group = QButtonGroup(row)
         group.setExclusive(True)
-        for key, tip, glyph in self._VIEW_TABS:
+        for key, tip, icon_name in self._VIEW_TABS:
             btn = QToolButton(row)
             btn.setObjectName("explorerTabButton")
-            btn.setText(glyph)
+            btn.setProperty("viewIcon", icon_name)
+            tab_icon = ui_icon(icon_name, "#8b8e96", size=16)
+            if not tab_icon.isNull():
+                btn.setIcon(tab_icon)
+                btn.setIconSize(QSize(16, 16))
+            else:
+                btn.setText(icon_name)
             btn.setToolTip(tip)
             btn.setAccessibleName(tip)
             btn.setCheckable(True)

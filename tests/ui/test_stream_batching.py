@@ -106,3 +106,23 @@ def test_compose_prompt_injects_repo_map_first(qapp, app_state, tmp_path):
         assert prompt.index("[repo-map]") < prompt.index("[semantic-chunks]")
     panel.close()
     index.close()
+
+
+def test_streaming_indicator_shows_and_hides_on_finish(qapp, app_state):
+    from aura.ui.widgets.chat_panel import ChatPanel
+
+    panel = ChatPanel(app_state)
+    panel._show_streaming_indicator()
+    label = panel._streaming_label
+    assert label is not None
+    assert label.text() == "Kilo is working…"
+    assert panel.chat_layout.indexOf(label) >= 0
+
+    # Re-showing re-bottoms the indicator below newer content.
+    bubble = panel._add_bubble("You", "hello", kind="user")
+    panel._show_streaming_indicator()
+    assert panel.chat_layout.indexOf(panel._streaming_label) > panel.chat_layout.indexOf(bubble)
+
+    panel._finish_task("Completed")
+    assert panel._streaming_label is None
+    panel.close()

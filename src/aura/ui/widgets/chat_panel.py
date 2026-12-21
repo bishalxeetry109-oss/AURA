@@ -936,8 +936,9 @@ class _ToolCard(QFrame):
         self.preview_label.setObjectName("kali-text-muted")
         header.addWidget(self.preview_label)
 
-        self.toggle_btn = QPushButton("▸")
+        self.toggle_btn = QPushButton("")
         self.toggle_btn.setObjectName("kali-btn-ghost-3d")
+        self._set_toggle_icon(False)
         self.toggle_btn.setVisible(bool(detail.strip()))
         self.toggle_btn.clicked.connect(self._toggle)
         header.addWidget(self.toggle_btn)
@@ -954,8 +955,17 @@ class _ToolCard(QFrame):
     def apply_state(self, state: str, detail: str = "") -> None:
         """Refresh badge/glyph/preview without rebuilding the card."""
         self.setProperty("state", state)
-        glyph = "✓" if state == "done" else "!" if state == "fail" else "⟳"
-        self.badge.setText(glyph)
+        icon_name, icon_color = {
+            "done": ("check", "#3fb950"),
+            "fail": ("alert", "#f85149"),
+            "running": ("activity", "#4daafc"),
+            "wait": ("info", "#8b8e96"),
+        }.get(state, ("info", "#8b8e96"))
+        icon = ui_icon(icon_name, icon_color, size=12)
+        self.badge.setText("")
+        self.badge.setFixedSize(16, 16)
+        if not icon.isNull():
+            self.badge.setPixmap(icon.pixmap(12, 12))
         self.badge.setProperty("state", state)
         self.title_label.setText(self._title)
         if detail:
@@ -982,10 +992,16 @@ class _ToolCard(QFrame):
         self._title = self._title.split(" · ")[0]
         self.apply_state("fail", detail)
 
+    def _set_toggle_icon(self, expanded: bool) -> None:
+        icon = ui_icon("chevron_down" if expanded else "chevron_right", "#8b8e96", size=12)
+        if not icon.isNull():
+            self.toggle_btn.setIcon(icon)
+            self.toggle_btn.setIconSize(QSize(12, 12))
+
     def _toggle(self) -> None:
         self._expanded = not self._expanded
         self.detail_view.setVisible(self._expanded)
-        self.toggle_btn.setText("▾" if self._expanded else "▸")
+        self._set_toggle_icon(self._expanded)
 
 
 class _ThoughtCard(QFrame):
@@ -1037,10 +1053,17 @@ class _BackgroundAgentCard(QFrame):
     """Live card for a parallel ``kilo run`` background agent."""
 
     cancel_requested = Signal()
+    open_requested = Signal(str)
 
-    def __init__(self, title: str, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        title: str,
+        worktree: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setObjectName("kali-tool-card-3d")
+        self._worktree = worktree
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 7, 10, 7)
@@ -1059,6 +1082,12 @@ class _BackgroundAgentCard(QFrame):
         self.cancel_btn.setObjectName("kali-btn-ghost-3d")
         self.cancel_btn.clicked.connect(self.cancel_requested.emit)
         header.addWidget(self.cancel_btn)
+        self.open_btn = QPushButton("Open")
+        self.open_btn.setObjectName("kali-btn-ghost-3d")
+        self.open_btn.setToolTip("Open this agent's worktree as the workspace")
+        self.open_btn.setVisible(bool(worktree))
+        self.open_btn.clicked.connect(lambda: self.open_requested.emit(worktree))
+        header.addWidget(self.open_btn)
         layout.addLayout(header)
 
         self.body = QPlainTextEdit()
@@ -1225,7 +1254,7 @@ class _SubagentFanOutCard(QFrame):
 
         self.toggle_btn = QToolButton()
         self.toggle_btn.setObjectName("kali-trace-header")
-        self.toggle_btn.setText("▸")
+        self._set_toggle_icon(False)
         self.toggle_btn.setCheckable(True)
         self.toggle_btn.setChecked(False)
         self.toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1244,9 +1273,15 @@ class _SubagentFanOutCard(QFrame):
 
         self._subagents: dict[str, dict] = {}
 
+    def _set_toggle_icon(self, expanded: bool) -> None:
+        icon = ui_icon("chevron_down" if expanded else "chevron_right", "#8b8e96", size=12)
+        if not icon.isNull():
+            self.toggle_btn.setIcon(icon)
+            self.toggle_btn.setIconSize(QSize(12, 12))
+
     def _on_toggle(self, checked: bool) -> None:
         self.body_host.setVisible(checked)
-        self.toggle_btn.setText("▾" if checked else "▸")
+        self._set_toggle_icon(checked)
 
     def add_subagent(self, subagent_id: str, title: str, status: str = "running") -> None:
         """Add or update a subagent in the fan-out."""
@@ -1342,9 +1377,11 @@ class _VerificationGateCard(QFrame):
         header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(8)
 
-        self.status_badge = QLabel("○")
+        self.status_badge = QLabel("")
         self.status_badge.setObjectName("kali-chip-3d")
         self.status_badge.setProperty("state", "pending")
+        self.status_badge.setFixedSize(18, 18)
+        self._set_badge_icon("info", "#8b8e96")
         header.addWidget(self.status_badge)
 
         self.title = QLabel("Verification")
@@ -1374,16 +1411,21 @@ class _VerificationGateCard(QFrame):
 
         self.setVisible(False)
 
+    def _set_badge_icon(self, name: str, color: str) -> None:
+        icon = ui_icon(name, color, size=14)
+        if not icon.isNull():
+            self.status_badge.setPixmap(icon.pixmap(14, 14))
+
     def set_result(self, passed: bool, exit_code: int, output: str, command: str) -> None:
         self.setVisible(True)
         if passed:
-            self.status_badge.setText("✓")
+            self._set_badge_icon("check", "#3fb950")
             self.status_badge.setProperty("state", "success")
             self.title.setText("Verification Passed")
             self.detail.setText(f"{command} exited {exit_code}")
             self.rerun_btn.setVisible(False)
         else:
-            self.status_badge.setText("!")
+            self._set_badge_icon("alert", "#f85149")
             self.status_badge.setProperty("state", "error")
             self.title.setText("Verification Failed")
             self.detail.setText(f"{command} exited {exit_code}")
@@ -1522,11 +1564,17 @@ class _MessageBubble(QFrame):
 
         if not is_user:
             glyph = self._AVATAR_GLYPHS.get(kind, "?")
-            avatar = QLabel(glyph)
+            avatar = QLabel("")
             avatar.setObjectName("msgAvatar")
             avatar.setProperty("kind", kind)
             avatar.setFixedSize(24, 24)
             avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            avatar_icon = {"tool": "settings", "error": "alert"}.get(kind)
+            icon = ui_icon(avatar_icon, "#a3adbd", size=14) if avatar_icon else None
+            if icon is not None and not icon.isNull():
+                avatar.setPixmap(icon.pixmap(14, 14))
+            else:
+                avatar.setText(glyph)
             outer.addWidget(avatar, 0, Qt.AlignmentFlag.AlignTop)
 
         if not is_user:
@@ -2924,9 +2972,13 @@ class ChatPanel(QWidget):
         layout.setSpacing(8)
         top = QHBoxLayout()
         top.setSpacing(8)
-        warn = QLabel("⚠")
+        warn = QLabel("")
         warn.setObjectName("kali-chip-3d")
         warn.setProperty("state", "warn")
+        warn.setFixedSize(18, 18)
+        warn_icon = ui_icon("alert", "#d29922", size=14)
+        if not warn_icon.isNull():
+            warn.setPixmap(warn_icon.pixmap(14, 14))
         top.addWidget(warn)
         self.approval_heading = QLabel("Approval required")
         self.approval_heading.setObjectName("kali-text-strong")
@@ -3858,6 +3910,8 @@ class ChatPanel(QWidget):
         self._append_html("<b>Kilo</b><br>")
         self._kilo_replay_agent_open = True
         self._kilo_prompt_rendered = True
+        # Re-bottom the optimistic indicator below the prompt bubbles.
+        self._show_streaming_indicator()
 
     def _render_kilo_prompt_without_agent(self) -> None:
         if self._kilo_prompt_rendered:
@@ -4112,7 +4166,12 @@ class ChatPanel(QWidget):
         self._checkpoint_bar = None
         self._tool_cards = {}
         self._tool_terminal = set()
-        self._hide_streaming_indicator()
+        if use_legacy:
+            self._hide_streaming_indicator()
+        else:
+            # Optimistic placeholder: "Kilo is working…" row on frame 1 while
+            # the ACP session spins up, before the first event arrives.
+            self._show_streaming_indicator()
         self.task_card.setVisible(True)
         self._cancel_requested = False
         self.task_title.setText(shown_title)
@@ -4270,10 +4329,11 @@ class ChatPanel(QWidget):
                 self._kilo_replay_user_open = False
             if event.replayed and not self._kilo_replay_agent_open:
                 self._kilo_replay_agent_open = True
+            # Hide before creating the bubble so it doesn't land below the
+            # optimistic indicator.
+            self._hide_streaming_indicator()
             if self._active_assistant is None or getattr(self._active_assistant, "kind", "") != "assistant":
                 self._active_assistant = self._add_bubble("Kilo", "", kind="assistant")
-            if event.text:
-                self._hide_streaming_indicator()
             flushed = self._stream_batcher.append(event.text, now_ms=time.monotonic() * 1000.0)
             if flushed:
                 self._active_assistant.append_text(flushed)
@@ -5539,7 +5599,12 @@ class ChatPanel(QWidget):
                 return
             cwd = str(worktree)
 
-        card = _BackgroundAgentCard(title, parent=self.chat_body)
+        card = _BackgroundAgentCard(
+            title,
+            worktree=str(worktree) if worktree is not None else "",
+            parent=self.chat_body,
+        )
+        card.open_requested.connect(self.open_workspace_requested.emit)
         if worktree is not None:
             card.append_line(f"[worktree] {worktree}")
         self._bg_agents[run_id] = {
@@ -5583,6 +5648,7 @@ class ChatPanel(QWidget):
         worker.finished.connect(worker.deleteLater)
         entry["worker"] = worker
         worker.start()
+        self._update_strip()
 
     def _cancel_bg_agent(self, run_id: str) -> None:
         entry = self._bg_agents.get(run_id)
@@ -5645,12 +5711,14 @@ class ChatPanel(QWidget):
         worker.finished.connect(worker.deleteLater)
         entry["verify_worker"] = worker
         worker.start()
+        self._update_strip()
 
     def _on_bg_verify_done(self, run_id: str, exit_code: int, command: str, output: str) -> None:
         entry = self._bg_agents.get(run_id)
         if entry is None:
             return
         entry["verify_worker"] = None
+        self._update_strip()
         card = entry["card"]
         if exit_code == -999:
             self._finish_bg_run(run_id, False, "stopped")
@@ -5691,6 +5759,7 @@ class ChatPanel(QWidget):
         card.set_status(detail)
         card.finish(ok, detail)
         self._set_status(f"Background agent {run_id} {detail}")
+        self._update_strip()
         self._scroll_chat_to_bottom()
 
     @staticmethod
@@ -5887,6 +5956,16 @@ class ChatPanel(QWidget):
         model = self.kilo_model.currentText().strip()
         if model:
             parts.append(model)
+        bg = 0
+        for s in getattr(self, "_bg_agents", {}).values():
+            for key in ("worker", "verify_worker"):
+                w = s.get(key)
+                running = getattr(w, "isRunning", None)
+                if callable(running) and running():
+                    bg += 1
+                    break
+        if bg:
+            parts.append(f"{bg} agent{'s' if bg > 1 else ''} running")
         status = self._kilo_discovery_status
         if status is not None and not status.available:
             parts.append("Kilo CLI missing")
@@ -5903,6 +5982,7 @@ class ChatPanel(QWidget):
 
     def _finish_task(self, state: str, detail: str = "") -> None:
         self._timer.stop()
+        self._hide_streaming_indicator()
         self._cancel_requested = False
         if self._task_started is not None:
             self.task_meta.setText(f"{int(time.monotonic() - self._task_started)}s")
@@ -5979,15 +6059,13 @@ class ChatPanel(QWidget):
     # -- streaming indicator (D5/G9) --------------------------------------
     def _show_streaming_indicator(self) -> None:
         self._hide_streaming_indicator()
-        if self._active_assistant is None:
-            return
-        label = QLabel("Generating response…")
+        label = QLabel("Kilo is working…")
         label.setObjectName("kali-streaming-label")
-        idx = self.chat_layout.indexOf(self._active_assistant)
-        if idx >= 0:
-            self.chat_layout.insertWidget(idx + 1, label)
-        else:
-            self.chat_layout.insertWidget(self.chat_layout.count() - 1, label)
+        idx = -1
+        if self._active_assistant is not None:
+            idx = self.chat_layout.indexOf(self._active_assistant)
+        pos = idx + 1 if idx >= 0 else max(0, self.chat_layout.count() - 1)
+        self.chat_layout.insertWidget(pos, label)
         self._streaming_label = label
         QTimer.singleShot(0, self._scroll_chat_to_bottom)
 

@@ -2044,6 +2044,7 @@ class MainWindow(QMainWindow):
             git_count_signal.connect(self._on_rail_git_count)
         self.search_panel.file_open_requested.connect(self._open_file_at_line)
         self.editor_tabs.cursor_position_changed.connect(self._update_cursor_status)
+        self.editor_tabs.diff_file_open_requested.connect(self.editor_tabs.open_file)
         self.editor_tabs.file_saved.connect(lambda p: self.statusBar().showMessage(f"Saved: {p}", 3000))
         self.editor_tabs.file_saved.connect(self._on_file_saved_reindex)
         self.state.events.output_message.connect(self.output_panel.log)

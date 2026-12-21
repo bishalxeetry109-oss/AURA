@@ -573,3 +573,17 @@ def test_bg_agent_self_heals_then_stops_on_identical_failure(
     panel._on_bg_verify_done("r1", 1, "pytest -q", output)
     assert "r1" not in panel._bg_agents
     panel.close()
+
+
+def test_bg_agent_card_open_button_emits_worktree(qapp) -> None:
+    from aura.ui.widgets import chat_panel as cp
+
+    paths: list[str] = []
+    card = cp._BackgroundAgentCard("t", worktree="/tmp/wt", parent=None)
+    card.open_requested.connect(paths.append)
+    assert not card.open_btn.isHidden()
+    card.open_btn.click()
+    assert paths == ["/tmp/wt"]
+
+    plain = cp._BackgroundAgentCard("t2")
+    assert plain.open_btn.isHidden()

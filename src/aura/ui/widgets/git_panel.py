@@ -16,6 +16,7 @@ from aura.ui.qt import (
     QMenu,
     QPlainTextEdit,
     QPushButton,
+    QSize,
     QSplitter,
     Qt,
     QToolButton,
@@ -184,7 +185,11 @@ class GitPanel(QWidget):
         self.review_btn.setToolTip("Send the working-tree diff to the agent for review")
         self.review_btn.clicked.connect(self._request_review)
         actions.addWidget(self.review_btn)
-        self.commit_btn = QPushButton("✓ Commit")
+        self.commit_btn = QPushButton("Commit")
+        commit_icon = ui_icon("check", str(self._tokens.get("accent") or "#4daafc"), size=14)
+        if not commit_icon.isNull():
+            self.commit_btn.setIcon(commit_icon)
+            self.commit_btn.setIconSize(QSize(14, 14))
         self.commit_btn.setObjectName("compactButton")
         self.commit_btn.setProperty("primary", True)
         self.commit_btn.setToolTip("Commit staged files with this message")

@@ -12,24 +12,26 @@ from aura.ui.qt import (
     QLabel,
     QPushButton,
     QScrollArea,
+    Qt,
     QVBoxLayout,
     QWidget,
     Signal,
 )
+from aura.ui.widgets.file_icons import ui_icon
 from aura.ui.widgets.primitives import SectionHeader
 
-# Icon glyphs for each workspace key
+# Icon names for each workspace key
 _WORKSPACE_ICONS: dict[str, str] = {
-    "agent": "◈",
-    "editor": "</>",
-    "repository": "▣",
-    "terminal": ">_",
-    "git": "⑂",
-    "changes": "Δ",
-    "preview": "◫",
-    "automation": "⚡",
-    "models": "◉",
-    "settings": "⚙",
+    "agent": "chat",
+    "editor": "file",
+    "repository": "folder",
+    "terminal": "terminal",
+    "git": "git_branch",
+    "changes": "activity",
+    "preview": "expand",
+    "automation": "activity",
+    "models": "models",
+    "settings": "settings",
 }
 
 
@@ -54,8 +56,10 @@ class ContextSidebar(QWidget):
         # Title row with icon badge + section title
         title_row = QHBoxLayout()
         title_row.setSpacing(8)
-        self.icon_badge = QLabel("◈")
+        self.icon_badge = QLabel("")
         self.icon_badge.setObjectName("kali-chip-3d")
+        self.icon_badge.setFixedSize(22, 22)
+        self.icon_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         title_row.addWidget(self.icon_badge)
         title_col = QVBoxLayout()
         title_col.setContentsMargins(0, 0, 0, 0)
@@ -109,7 +113,10 @@ class ContextSidebar(QWidget):
     ) -> None:
         self._key = key
         self.header.set_title(title)
-        self.icon_badge.setText(_WORKSPACE_ICONS.get(key, "·"))
+        icon_name = _WORKSPACE_ICONS.get(key, "info")
+        badge_icon = ui_icon(icon_name, "#8b8e96", size=14)
+        if not badge_icon.isNull():
+            self.icon_badge.setPixmap(badge_icon.pixmap(14, 14))
         self.subtitle.setText(subtitle)
         self.subtitle.setVisible(bool(subtitle))
         self.footer.setText(note)
