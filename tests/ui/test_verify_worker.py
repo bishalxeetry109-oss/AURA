@@ -87,3 +87,24 @@ def test_verify_worker_cold_when_no_targets(qapp, tmp_path, monkeypatch):
     assert code == 0
     assert "cold-ok" in out
     assert stub.calls == []
+
+def test_verify_worker_cancel_kills_cold_run(qapp, tmp_path, monkeypatch):
+    """Cancelling a cold (non-daemon) verify run emits the -999 sentinel."""
+    from aura.core import test_daemon
+    from aura.ui.widgets.chat_panel import _VerifyWorker
+
+    monkeypatch.setattr(test_daemon, "get_daemon", lambda: (_ for _ in ()).throw(RuntimeError("no daemon")))
+    (tmp_path / "slow.py").write_text("import time; time.sleep(30)\n", encoding="utf-8")
+    worker = _VerifyWorker(
+        f'{__import__("sys").executable} slow.py',
+        str(tmp_path),
+        targets=[],
+    )
+    results = []
+    worker.finished_with_result.connect(lambda code, cmd, out: results.append((code, out)))
+
+    import threading
+
+    threading.Timer(0.3, worker.cancel).start()
+    worker.run()
+    assert results and results[0][0] == -999

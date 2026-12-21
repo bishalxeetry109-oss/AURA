@@ -83,8 +83,11 @@ ARCHITECTURE_NOTES = """
 ## Module map (hand-maintained)
 
 - `src/aura/ui/widgets/chat_panel.py` — chat shell over Kilo ACP (plan/tool/
-  diff/thought cards, slash commands, permissions UI). Largest file; read in
-  big blocks.
+  diff/thought cards, slash commands, permissions UI, autonomous-run mode,
+  parallel background `kilo run` agents with verify/self-heal, worktree
+  sessions). Largest file; read in big blocks.
+- `src/aura/core/repo_rules.py` — generates AGENTS.md + .kilocode/rules +
+  .kilo/agents templates on workspace open (never overwrites).
 - `src/aura/ui/main_window.py` — shell layout, pages, status bar wiring.
 - `src/aura/integrations/kilo_acp.py` — Kilo ACP client (sessions, modes,
   permission requests). `kilo_cli.py` / `kilo_process.py` — binary discovery
