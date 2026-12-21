@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,30 @@ class GitWorktree:
     bare: bool = False
     locked: bool = False
     detached: bool = False
+
+
+def split_diff_hunks(diff_text: str) -> tuple[str, list[str]]:
+    """Split unified diff output into (header, [hunk texts]).
+
+    The header keeps every line before the first ``@@`` hunk marker
+    (``diff --git``, ``index``, ``---``, ``+++``) so a subset of hunks can be
+    reassembled into a valid patch.
+    """
+    header_lines: list[str] = []
+    hunks: list[list[str]] = []
+    current: list[str] | None = None
+    for line in diff_text.splitlines(keepends=True):
+        if line.startswith("@@"):
+            if current is not None:
+                hunks.append(current)
+            current = [line]
+        elif current is None:
+            header_lines.append(line)
+        else:
+            current.append(line)
+    if current is not None:
+        hunks.append(current)
+    return "".join(header_lines), ["".join(h) for h in hunks]
 
 
 class GitAdapter:
@@ -121,6 +146,28 @@ class GitAdapter:
     def unstage_all(self) -> None:
         self._ensure_repo()
         self._run(["reset", "HEAD"])
+
+    def apply_index_patch(self, patch: str, reverse: bool = False) -> None:
+        """Apply a unified-diff patch to the index only (``git apply --cached``).
+
+        ``reverse=True`` un-applies it, used for unstaging selected hunks.
+        """
+        self._ensure_repo()
+        if not patch.strip():
+            raise GitError("empty patch")
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".patch", delete=False, encoding="utf-8", newline=""
+        ) as handle:
+            handle.write(patch)
+            patch_path = handle.name
+        try:
+            args = ["apply", "--cached", "--whitespace=nowarn"]
+            if reverse:
+                args.append("-R")
+            args.append(patch_path)
+            self._run(args)
+        finally:
+            Path(patch_path).unlink(missing_ok=True)
 
     def commit(self, message: str) -> str:
         """Commit the staged index; returns the new commit's short hash."""

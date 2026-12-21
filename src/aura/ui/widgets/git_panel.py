@@ -4,11 +4,15 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from aura.integrations.git import GitAdapter, GitStatusEntry
+from aura.integrations.git import GitAdapter, GitStatusEntry, split_diff_hunks
 from aura.ui.qt import (
+    QCheckBox,
     QColor,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFont,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -16,6 +20,7 @@ from aura.ui.qt import (
     QMenu,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSize,
     QSplitter,
     Qt,
@@ -32,6 +37,60 @@ from aura.ui.widgets.file_icons import file_icon, ui_icon
 
 ROLE_INDEX = 256
 ROLE_STAGED = 257
+
+
+class _HunkStageDialog(QDialog):
+    """Pick individual hunks from a unified diff to stage or unstage."""
+
+    def __init__(self, path: str, diff_text: str, staged_side: bool, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Unstage hunks" if staged_side else "Stage hunks")
+        self.setMinimumSize(520, 360)
+        self._header, self._hunks = split_diff_hunks(diff_text)
+        self._checks: list[QCheckBox] = []
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+
+        title = QLabel(f"{path} — select hunks to {'unstage' if staged_side else 'stage'}")
+        title.setWordWrap(True)
+        layout.addWidget(title)
+
+        if not self._hunks:
+            layout.addWidget(QLabel("No hunks found in this diff."))
+        else:
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            body = QWidget()
+            body_layout = QVBoxLayout(body)
+            body_layout.setContentsMargins(0, 0, 0, 0)
+            body_layout.setSpacing(6)
+            for i, hunk in enumerate(self._hunks):
+                lines = hunk.strip().splitlines()
+                header_line = lines[0] if lines else f"Hunk {i + 1}"
+                preview = "\n".join(lines[1:4])
+                check = QCheckBox(f"{header_line}\n{preview}")
+                check.setChecked(True)
+                self._checks.append(check)
+                body_layout.addWidget(check)
+            body_layout.addStretch(1)
+            scroll.setWidget(body)
+            layout.addWidget(scroll, 1)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText(
+            "Unstage Selected" if staged_side else "Stage Selected"
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def selected_indices(self) -> list[int]:
+        return [i for i, check in enumerate(self._checks) if check.isChecked()]
 
 
 class GitPanel(QWidget):
@@ -637,4 +696,35 @@ class GitPanel(QWidget):
         menu.addSeparator()
         menu.addAction("View diff", lambda: self._show_diff(item, 0))
         menu.addAction("Open Diff in Editor", lambda: self._open_diff_in_editor(item, 0))
+        menu.addSeparator()
+        if staged:
+            menu.addAction("Unstage Hunks…", lambda: self._stage_hunks(path, staged=True))
+        else:
+            menu.addAction("Stage Hunks…", lambda: self._stage_hunks(path, staged=False))
         menu.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def _stage_hunks(self, path: str, *, staged: bool) -> None:
+        """Stage or unstage selected hunks of one file via ``git apply --cached``."""
+        if not self._adapter or not self._adapter.is_repo():
+            return
+        diff_text = self.diff_text(path, staged)
+        if not diff_text.strip():
+            self._set_status_style("No diff for that file", "mutedLabel")
+            return
+        dialog = _HunkStageDialog(path, diff_text, staged_side=staged, parent=self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        selected = dialog.selected_indices()
+        if not selected:
+            self._set_status_style("No hunks selected", "mutedLabel")
+            return
+        header, hunks = split_diff_hunks(diff_text)
+        patch = header + "".join(hunks[i] for i in selected)
+        try:
+            self._adapter.apply_index_patch(patch, reverse=staged)
+        except Exception as exc:
+            self._set_status_style(f"Hunk apply failed: {exc}", "chip", "fail")
+            return
+        verb = "unstaged" if staged else "staged"
+        self._set_status_style(f"{verb.capitalize()} {len(selected)} hunk(s) in {Path(path).name}", "branchBadge")
+        self.refresh()
