@@ -893,6 +893,19 @@ class _CodeBlock(QFrame):
         QTimer.singleShot(1400, lambda: self.copy_btn.setText("Copy"))
 
 
+_PLAN_STEP_ICONS = {
+    "completed": ("check", "#3fb950"),
+    "done": ("check", "#3fb950"),
+    "in_progress": ("activity", "#4daafc"),
+    "running": ("activity", "#4daafc"),
+}
+
+
+def _plan_step_icon(status: str):
+    name, color = _PLAN_STEP_ICONS.get(status, ("circle", "#8b8e96"))
+    return ui_icon(name, color, size=13)
+
+
 class _ToolCard(QFrame):
     """Collapsible tool invocation card for clean agent trace inspection.
 
@@ -1163,16 +1176,23 @@ class _PlanCard(QFrame):
                 continue
             status = str(step.get("status", "pending")).lower()
             if status in {"completed", "done"}:
-                glyph = "✓"
                 done_count += 1
-            elif status in {"in_progress", "running"}:
-                glyph = "●"
-            else:
-                glyph = "○"
-            row = QLabel(f"{glyph}  {content}")
-            row.setObjectName("planStepRow")
+            row = QWidget()
             row.setProperty("state", status)
-            row.setWordWrap(True)
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.setSpacing(6)
+            icon_label = QLabel("")
+            icon_label.setFixedSize(16, 16)
+            step_icon = _plan_step_icon(status)
+            if not step_icon.isNull():
+                icon_label.setPixmap(step_icon.pixmap(13, 13))
+            row_layout.addWidget(icon_label, 0, Qt.AlignmentFlag.AlignTop)
+            text_label = QLabel(content)
+            text_label.setObjectName("planStepRow")
+            text_label.setProperty("state", status)
+            text_label.setWordWrap(True)
+            row_layout.addWidget(text_label, 1)
             self.steps_layout.addWidget(row)
         total = self.steps_layout.count()
         self.count_label.setText(f"{done_count}/{total}" if total else "")
@@ -2024,7 +2044,8 @@ class ChatPanel(QWidget):
         self.agent_btn = QToolButton()
         self.agent_btn.setObjectName("kali-pill-btn")
         self.agent_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.agent_btn.setText("● Hybrid Auto  ▾")
+        self._apply_ui_icon(self.agent_btn, "activity")
+        self.agent_btn.setText("Hybrid Auto  ▾")
         self.agent_btn.setToolTip("Agent, model, and Kilo session options")
         self._agent_menu = QMenu(self.agent_btn)
 
@@ -2666,14 +2687,15 @@ class ChatPanel(QWidget):
         starters_row2 = QHBoxLayout()
         starters_row2.setSpacing(8)
         starter_specs = [
-            ("Explain active file", "explain_file", starters_row1),
-            ("Review Git diff", "review_diff", starters_row1),
-            ("Find bugs & run tests", "run_tests", starters_row2),
-            ("Refactor & document", "refactor_docs", starters_row2),
+            ("Explain active file", "explain_file", "file", starters_row1),
+            ("Review Git diff", "review_diff", "git_branch", starters_row1),
+            ("Find bugs & run tests", "run_tests", "check", starters_row2),
+            ("Refactor & document", "refactor_docs", "activity", starters_row2),
         ]
-        for label, kind, target_row in starter_specs:
+        for label, kind, icon_name, target_row in starter_specs:
             btn = QPushButton(label)
             btn.setObjectName("kali-btn-secondary-3d")
+            self._apply_ui_icon(btn, icon_name)
             btn.clicked.connect(lambda _=False, k=kind: self._trigger_starter(k))
             target_row.addWidget(btn)
         layout.addLayout(starters_row1)
@@ -2942,8 +2964,12 @@ class ChatPanel(QWidget):
         layout.setSpacing(6)
         top = QHBoxLayout()
         top.setSpacing(8)
-        dot = QLabel("●")
+        dot = QLabel("")
         dot.setObjectName("kali-chip-3d")
+        dot.setFixedSize(16, 16)
+        dot_icon = ui_icon("activity", "#d29922", size=12)
+        if not dot_icon.isNull():
+            dot.setPixmap(dot_icon.pixmap(12, 12))
         top.addWidget(dot)
         self.task_title = QLabel()
         self.task_title.setObjectName("kali-text-strong")
@@ -5887,12 +5913,7 @@ class ChatPanel(QWidget):
                 continue
             status = str(step.get("status", "pending")).lower()
             if status in {"completed", "done"}:
-                glyph = "✓"
                 done_count += 1
-            elif status in {"in_progress", "running"}:
-                glyph = "●"
-            else:
-                glyph = "○"
 
             row = QFrame()
             row.setObjectName("planStepRow")
@@ -5906,9 +5927,13 @@ class ChatPanel(QWidget):
             num_label.setFixedWidth(20)
             row_layout.addWidget(num_label)
 
-            glyph_label = QLabel(glyph)
+            glyph_label = QLabel("")
             glyph_label.setObjectName("kali-chip-3d")
             glyph_label.setProperty("state", status)
+            glyph_label.setFixedSize(18, 18)
+            step_icon = _plan_step_icon(status)
+            if not step_icon.isNull():
+                glyph_label.setPixmap(step_icon.pixmap(14, 14))
             row_layout.addWidget(glyph_label)
 
             content_label = QLabel(content)
@@ -6080,7 +6105,7 @@ class ChatPanel(QWidget):
         """Agent pill: active backend, locality dot, and the hidden chip."""
         chip = getattr(self, "route_chip", None)
         agent_btn = getattr(self, "agent_btn", None)
-        text, state, pill = "KILO · agent", "warn", "● Kilo CLI  ▾"
+        text, state, pill = "KILO · agent", "warn", "Kilo CLI  ▾"
         if chip is not None:
             chip.setText(text)
             chip.setProperty("state", state)

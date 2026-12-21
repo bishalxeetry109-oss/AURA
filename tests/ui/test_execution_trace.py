@@ -75,7 +75,7 @@ def test_streaming_indicator_lifecycle(qapp, tmp_path: Path) -> None:
     panel._active_assistant = assistant
     panel._show_streaming_indicator()
     assert panel._streaming_label is not None
-    assert panel._streaming_label.text() == "Generating response…"
+    assert panel._streaming_label.text() == "Kilo is working…"
     panel._on_kilo_event(AgentMessageDelta(session_id="s1", text="text arrived"))
     assert panel._streaming_label is None
     win.close()

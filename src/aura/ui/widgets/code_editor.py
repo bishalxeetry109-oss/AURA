@@ -28,6 +28,7 @@ from aura.ui.qt import (
     QPainter,
     QPlainTextEdit,
     QPushButton,
+    QSize,
     Qt,
     QTextCursor,
     QTextDocument,
@@ -38,6 +39,7 @@ from aura.ui.qt import (
     Signal,
 )
 from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
+from aura.ui.widgets.file_icons import ui_icon
 from aura.ui.widgets.highlighter import HAVE_PYGMENTS, PygmentsHighlighter
 
 MAX_HIGHLIGHT_BYTES = 2_000_000
@@ -473,15 +475,23 @@ class CodeEditor(QWidget):
         self.match_label = QLabel("")
         self.match_label.setObjectName("mutedLabel")
 
-        prev_btn = QPushButton("↑")
+        prev_btn = QPushButton("")
         prev_btn.setObjectName("compactButton")
         prev_btn.setProperty("secondary", True)
         prev_btn.setFixedWidth(28)
+        prev_icon = ui_icon("arrow_up", "#8b8e96", size=14)
+        if not prev_icon.isNull():
+            prev_btn.setIcon(prev_icon)
+            prev_btn.setIconSize(QSize(14, 14))
         prev_btn.clicked.connect(self.find_prev)
-        next_btn = QPushButton("↓")
+        next_btn = QPushButton("")
         next_btn.setObjectName("compactButton")
         next_btn.setProperty("secondary", True)
         next_btn.setFixedWidth(28)
+        next_icon = ui_icon("arrow_down", "#8b8e96", size=14)
+        if not next_icon.isNull():
+            next_btn.setIcon(next_icon)
+            next_btn.setIconSize(QSize(14, 14))
         next_btn.clicked.connect(self.find_next)
         replace_btn = QPushButton("Replace")
         replace_btn.setObjectName("compactButton")
@@ -491,10 +501,14 @@ class CodeEditor(QWidget):
         replace_all_btn.setObjectName("compactButton")
         replace_all_btn.setProperty("secondary", True)
         replace_all_btn.clicked.connect(self.replace_all)
-        close_btn = QPushButton("✕")
+        close_btn = QPushButton("")
         close_btn.setObjectName("compactButton")
         close_btn.setProperty("secondary", True)
         close_btn.setFixedWidth(28)
+        close_icon = ui_icon("close", "#8b8e96", size=14)
+        if not close_icon.isNull():
+            close_btn.setIcon(close_icon)
+            close_btn.setIconSize(QSize(14, 14))
         close_btn.clicked.connect(lambda: self.find_bar.setVisible(False))
 
         for w in (self.find_edit, prev_btn, next_btn, self.match_label, self.replace_edit,

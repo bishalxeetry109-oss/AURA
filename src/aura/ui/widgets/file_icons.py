@@ -204,6 +204,7 @@ _UI_BODIES: dict[str, str] = {
         '<polyline points="7 3 7 8 15 8"/>'
     ),
     "check": '<polyline points="20 6 9 17 4 12"/>',
+    "circle": '<circle cx="12" cy="12" r="9"/>',
     "folder": '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',
     "info": (
         '<circle cx="12" cy="12" r="10"/>'

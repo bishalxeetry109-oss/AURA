@@ -14,6 +14,7 @@ from aura.ui.qt import (
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QSize,
     QSplitter,
     Qt,
     QVBoxLayout,
@@ -22,7 +23,15 @@ from aura.ui.qt import (
 )
 from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
 from aura.ui.widgets.diff_view import DiffView, Hunk, apply_hunks, diff_hunks, diff_lines
+from aura.ui.widgets.file_icons import ui_icon
 from aura.ui.widgets.primitives import SectionHeader
+
+_CHANGE_ICONS = {
+    "pending": ("activity", "#8b8e96"),
+    "accepted": ("check", "#3fb950"),
+    "rejected": ("close", "#f85149"),
+    "conflicted": ("alert", "#d29922"),
+}
 
 
 class ChangesPanel(QWidget):
@@ -89,6 +98,7 @@ class ChangesPanel(QWidget):
 
         splitter = QSplitter(Qt.Orientation.Vertical)
         self.change_list = QListWidget()
+        self.change_list.setIconSize(QSize(14, 14))
         self.change_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.change_list.currentItemChanged.connect(self._on_selection_changed)
         splitter.addWidget(self.change_list)
@@ -157,13 +167,11 @@ class ChangesPanel(QWidget):
         self._records = self.tracker.list_changes(task_id=task_id) if task_id else []
         self.change_list.clear()
         for record in self._records:
-            marker = {
-                "pending": "●",
-                "accepted": "✓",
-                "rejected": "↩",
-                "conflicted": "!",
-            }.get(record.status, "?")
-            item = QListWidgetItem(f"{marker} {record.change_type}  {record.file_path}")
+            icon_name, icon_color = _CHANGE_ICONS.get(record.status, ("info", "#8b8e96"))
+            item = QListWidgetItem(f"{record.change_type}  {record.file_path}")
+            status_icon = ui_icon(icon_name, icon_color, size=14)
+            if not status_icon.isNull():
+                item.setIcon(status_icon)
             item.setData(Qt.ItemDataRole.UserRole, record)
             self.change_list.addItem(item)
         if self.change_list.count():
