@@ -87,6 +87,8 @@ class CodeEditorWidget(QPlainTextEdit):
         self._gutter_fg = QColor(DEFAULT_TOKENS["gutter_fg"])
         self._gutter_current = QColor(DEFAULT_TOKENS["gutter_current"])
         self._current_line_bg = QColor(DEFAULT_TOKENS["current_line"])
+        self._tokens = DEFAULT_TOKENS
+        self._font_size = 11
         self.apply_theme(DEFAULT_TOKENS)
 
         font = QFont("JetBrains Mono", 11)
@@ -121,19 +123,30 @@ class CodeEditorWidget(QPlainTextEdit):
 
     # -- theme ---------------------------------------------------------
     def apply_theme(self, tokens: dict) -> None:
+        self._tokens = tokens
         self._gutter_bg = QColor(tokens["gutter_bg"])
         self._gutter_fg = QColor(tokens["gutter_fg"])
         self._gutter_current = QColor(tokens["gutter_current"])
         self._current_line_bg = QColor(tokens["current_line"])
+        # font-size must live in the widget stylesheet: the app-level QSS sets
+        # font-size:10pt on every QPlainTextEdit, which would otherwise
+        # override the user's editor font-size preference.
         self.setStyleSheet(
             f"QPlainTextEdit {{ background:{tokens['editor_bg']}; color:{tokens['editor_fg']}; "
-            f"border:none; padding:6px 4px; selection-background-color:{tokens['selection']}; "
+            f"border:none; padding:6px 4px; font-size:{self._font_size}pt; "
+            f"selection-background-color:{tokens['selection']}; "
             f"selection-color:{tokens['text']}; }}"
         )
         self._ghost_color = QColor(tokens["editor_fg"])
         self._ghost_color.setAlpha(125)
         self._gutter.update()
         self.viewport().update()
+
+    def set_font_size(self, size: int) -> None:
+        """Update the editor font size and refresh the stylesheet so it wins
+        over the app-level QSS font-size."""
+        self._font_size = size
+        self.apply_theme(self._tokens)
 
     # -- gutter --------------------------------------------------------
     def line_number_area_size(self):
@@ -715,6 +728,7 @@ class CodeEditor(QWidget):
         font = QFont(family, size)
         font.setStyleHint(QFont.StyleHint.Monospace)
         self.editor.setFont(font)
+        self.editor.set_font_size(size)
         self.editor.setTabStopDistance(self.tab_width() * self.editor.fontMetrics().horizontalAdvance(" "))
         if self._highlighter is not None:
             self._highlighter.set_font(font)

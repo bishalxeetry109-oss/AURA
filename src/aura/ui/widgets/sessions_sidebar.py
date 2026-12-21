@@ -30,6 +30,7 @@ from aura.ui.qt import (
     QWidget,
     Signal,
 )
+from aura.ui.widgets.file_icons import ui_icon
 
 
 def _relative_time(timestamp: float) -> str:
@@ -124,7 +125,10 @@ class SessionRow(QWidget):
 
         self.more_button = QToolButton()
         self.more_button.setObjectName("sessionAction")
-        self.more_button.setText("☰")
+        more_icon = ui_icon("more", "#8b8e96", size=14)
+        if not more_icon.isNull():
+            self.more_button.setIcon(more_icon)
+            self.more_button.setIconSize(QtCore.QSize(14, 14))
         self.more_button.setToolTip("Session actions")
         self.more_button.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.more_button.setVisible(False)

@@ -3372,6 +3372,9 @@ QLabel#privacyIndicator:hover {{
     color: {t["text"]};
     background: {t["surface_alt"]};
 }}
+QLabel#statusIcon {{
+    padding: 0 2px;
+}}
 QWidget#modelsPagePanel {{
     background: {t["bg"]};
 }}

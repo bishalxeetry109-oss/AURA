@@ -1641,9 +1641,13 @@ class MainWindow(QMainWindow):
         self.agent_label.setObjectName("agentIndicator")
         self.agent_label.setToolTip("Agent status")
 
-        self.health_chip = QLabel("◌")
+        self._status_icon_labels: list[tuple[QLabel, str]] = []
+        self._health_state = "checking"
+        self.health_chip = QLabel("")
         self.health_chip.setObjectName("healthChip")
         self.health_chip.setProperty("state", "checking")
+        self.health_chip.setFixedSize(18, 18)
+        self.health_chip.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.health_chip.setToolTip("Provider connection unknown\nClick to re-check")
         self.health_chip.setCursor(Qt.CursorShape.PointingHandCursor)
         self.health_chip.mousePressEvent = (  # type: ignore[method-assign]
@@ -1667,7 +1671,9 @@ class MainWindow(QMainWindow):
             lambda _event: self._toggle_privacy_mode()
         )
         self._update_privacy_label()
+        bar.addPermanentWidget(self._make_status_icon("git_branch"))
         bar.addPermanentWidget(self.branch_label)
+        bar.addPermanentWidget(self._make_status_icon("shield"))
         bar.addPermanentWidget(self.privacy_label)
         bar.addPermanentWidget(self.project_label)
         bar.addPermanentWidget(self.agent_label)
@@ -1677,6 +1683,7 @@ class MainWindow(QMainWindow):
         bar.addPermanentWidget(self.cost_label)
         bar.addPermanentWidget(self.health_chip)
         self.refresh_usage_indicator()
+        self._refresh_status_icons()
 
     def _set_health_chip_checking(self) -> None:
         self._set_health_chip_state("checking", "◌", "Checking provider connection...")
@@ -1686,8 +1693,46 @@ class MainWindow(QMainWindow):
         tooltip = detail or ("Provider connected" if healthy else "Provider unreachable")
         self._set_health_chip_state(state, "●", tooltip)
 
+    _HEALTH_ICONS = {
+        "checking": ("activity", "warning"),
+        "healthy": ("check", "health_healthy"),
+        "unhealthy": ("close", "health_unhealthy"),
+    }
+
+    def _make_status_icon(self, name: str) -> QLabel:
+        """Small themed SVG icon label for the status bar."""
+        lbl = QLabel()
+        lbl.setObjectName("statusIcon")
+        lbl.setFixedSize(16, 16)
+        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._status_icon_labels.append((lbl, name))
+        return lbl
+
+    def _refresh_status_icons(self) -> None:
+        """Re-tint status-bar icons and the health chip with the theme."""
+        color = str(getattr(self, "_tokens", {}).get("text_muted") or "#8b8e96")
+        for lbl, name in getattr(self, "_status_icon_labels", []):
+            icon = ui_icon(name, color, size=14)
+            if not icon.isNull():
+                lbl.setPixmap(icon.pixmap(14, 14))
+        self._update_health_chip_icon()
+
+    def _update_health_chip_icon(self) -> None:
+        chip = getattr(self, "health_chip", None)
+        if chip is None:
+            return
+        icon_name, token_key = self._HEALTH_ICONS.get(
+            getattr(self, "_health_state", "checking"), ("activity", "warning")
+        )
+        tokens = getattr(self, "_tokens", {})
+        color = str(tokens.get(token_key) or tokens.get("text_muted") or "#8b8e96")
+        icon = ui_icon(icon_name, color, size=14)
+        if not icon.isNull():
+            chip.setPixmap(icon.pixmap(14, 14))
+
     def _set_health_chip_state(self, state: str, glyph: str, tooltip: str) -> None:
-        self.health_chip.setText(glyph)
+        self._health_state = state
+        self._update_health_chip_icon()
         self.health_chip.setProperty("state", state)
         self.health_chip.setToolTip(f"{tooltip}\nClick to re-check")
         self.health_chip.style().unpolish(self.health_chip)
@@ -2042,6 +2087,7 @@ class MainWindow(QMainWindow):
         self.context_sidebar.file_activated.connect(self.editor_tabs.open_file)
         self.git_panel.review_requested_signal.connect(self._on_git_ai_review)
         self.git_panel.worktree_open_requested.connect(self.open_workspace)
+        self.git_panel.open_diff_requested.connect(self._open_git_diff_tab)
         self.checks_panel.file_open_requested.connect(self._open_file_at_line)
         self.checks_panel.fix_requested.connect(self._on_checks_fix_requested)
 
@@ -2149,6 +2195,20 @@ class MainWindow(QMainWindow):
         )
         self.statusBar().showMessage("Sent working-tree diff for AI review", 3000)
 
+    def _open_git_diff_tab(self, path: str, staged: bool) -> None:
+        """Open a file's staged/worktree diff as a read-only editor tab."""
+        diff_text = self.git_panel.diff_text(path, staged)
+        if not diff_text.strip():
+            self.statusBar().showMessage("No diff for that file", 3000)
+            return
+        name = Path(path).name
+        label = "Staged" if staged else "Working Tree"
+        root = self.git_panel._cwd  # noqa: SLF001
+        icon_path = str(Path(root) / path) if root else path
+        key = f"{icon_path}|{'s' if staged else 'w'}"
+        self.editor_tabs.open_diff(key, f"{name} ({label})", diff_text, icon_path)
+        self._select_workspace("editor")
+
     def _on_chat_run_checks(self) -> None:
         """Run the default check preset internally from the chat follow-up chip."""
         if not self.checks_panel.run_command("npx tsc --noEmit"):
@@ -2239,7 +2299,9 @@ class MainWindow(QMainWindow):
         if app is not None:
             app.setStyleSheet(build_qss(name))
         tokens = tokens_for(name)
+        self._tokens = tokens
         self._refresh_rail_icons(tokens)
+        self._refresh_status_icons()
         self.editor_tabs.set_theme(tokens)
         self.terminal.apply_theme(tokens)
         self.chat_panel.apply_theme(tokens)

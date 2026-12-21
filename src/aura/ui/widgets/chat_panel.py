@@ -114,6 +114,10 @@ class _VerifyWorker(QThread):
         self._cwd = cwd
         self._targets = targets or []
         self._use_daemon = use_daemon
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
 
     def run(self) -> None:  # noqa: D102 (QThread API)
         code, output = -1, ""
@@ -124,24 +128,31 @@ class _VerifyWorker(QThread):
                 code, output = get_daemon().run(self._targets, self._cwd)
             except Exception:
                 code, output = -1, ""
-        if code == -1 or not self._targets:
+        if (code == -1 or not self._targets) and not self._cancelled:
             try:
                 argv = shlex.split(self._command, posix=os.name != "nt")
-                proc = subprocess.run(
+                proc = subprocess.Popen(
                     argv,
                     cwd=self._cwd or None,
-                    shell=False,
-                    capture_output=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=600,
-                    check=False,
                 )
-                output = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
-                code = proc.returncode
-            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                deadline = time.monotonic() + 600
+                while proc.poll() is None:
+                    if self._cancelled or time.monotonic() > deadline:
+                        proc.kill()
+                        break
+                    time.sleep(0.05)
+                out, err = proc.communicate()
+                output = (out or "") + (("\n" + err) if err else "")
+                code = -999 if self._cancelled else proc.returncode
+            except (OSError, ValueError) as exc:
                 output, code = f"{type(exc).__name__}: {exc}", -1
+        if self._cancelled and code != -999:
+            code, output = -999, "[verify cancelled]"
         self.finished_with_result.emit(code, self._command, output[-20000:])
 
 
@@ -1073,7 +1084,7 @@ class _BackgroundAgentCard(QFrame):
     def finish(self, ok: bool, detail: str = "") -> None:
         self.status_label.setText(detail or ("done" if ok else "failed"))
         self.cancel_btn.setEnabled(False)
-        self.cancel_btn.setText("Stopped" if not ok else "Done")
+        self.cancel_btn.setText("Done" if ok else "Ended")
 
 
 class _PlanCard(QFrame):
@@ -1261,10 +1272,11 @@ class _SubagentFanOutCard(QFrame):
         row_layout.setContentsMargins(8, 6, 8, 6)
         row_layout.setSpacing(8)
 
-        glyph = {"running": "⟳", "completed": "✓", "failed": "!"}.get(status, "?")
-        status_label = QLabel(glyph)
+        status_label = QLabel("")
         status_label.setObjectName("kali-chip-3d")
         status_label.setProperty("state", status)
+        status_label.setFixedSize(16, 16)
+        self._set_status_icon(status_label, status)
         row_layout.addWidget(status_label)
 
         title_label = QLabel(title)
@@ -1274,19 +1286,33 @@ class _SubagentFanOutCard(QFrame):
 
         details_btn = QToolButton()
         details_btn.setObjectName("kali-strip-btn")
-        details_btn.setText("⋯")
+        details_icon = ui_icon("more", "#8b8e96", size=16)
+        if not details_icon.isNull():
+            details_btn.setIcon(details_icon)
+            details_btn.setIconSize(QSize(16, 16))
         details_btn.setToolTip("View subagent details")
         details_btn.clicked.connect(lambda: self.subagent_selected.emit(subagent_id))
         row_layout.addWidget(details_btn)
 
         return row
 
+    _SUBAGENT_STATUS_ICONS = {
+        "running": ("activity", "#d29922"),
+        "completed": ("check", "#3fb950"),
+        "failed": ("close", "#f85149"),
+    }
+
+    def _set_status_icon(self, label: QLabel, status: str) -> None:
+        icon_name, color = self._SUBAGENT_STATUS_ICONS.get(status, ("activity", "#8b8e96"))
+        icon = ui_icon(icon_name, color, size=14)
+        if not icon.isNull():
+            label.setPixmap(icon.pixmap(14, 14))
+
     def _update_subagent_row(self, row: QWidget, title: str, status: str) -> None:
         row.setProperty("state", status)
         status_label = row.findChild(QLabel, "")
         if status_label:
-            glyph = {"running": "⟳", "completed": "✓", "failed": "!"}.get(status, "?")
-            status_label.setText(glyph)
+            self._set_status_icon(status_label, status)
             status_label.setProperty("state", status)
             status_label.style().unpolish(status_label)
             status_label.style().polish(status_label)
@@ -2104,6 +2130,7 @@ class ChatPanel(QWidget):
 
         self.project_pill = QToolButton()
         self.project_pill.setObjectName("chatFooterPill")
+        self._apply_ui_icon(self.project_pill, "folder")
         self.project_pill.setCursor(Qt.CursorShape.PointingHandCursor)
         self.project_pill.setToolTip("Open the local project folder")
         self.project_pill.clicked.connect(self._open_project_folder)
@@ -2113,6 +2140,7 @@ class ChatPanel(QWidget):
 
         self.git_pill = QToolButton()
         self.git_pill.setObjectName("chatFooterPill")
+        self._apply_ui_icon(self.git_pill, "git_branch")
         self.git_pill.setCursor(Qt.CursorShape.PointingHandCursor)
         self.git_pill.setToolTip("Git branch and working-tree changes")
         self.git_pill.clicked.connect(lambda: self.open_git_requested.emit())
@@ -2144,7 +2172,8 @@ class ChatPanel(QWidget):
         # Runtime parameters toggle button
         self.params_btn = QToolButton()
         self.params_btn.setObjectName("kali-pill-btn")
-        self.params_btn.setText("⚙ Params")
+        self._apply_ui_icon(self.params_btn, "settings")
+        self.params_btn.setText("Params")
         self.params_btn.setCheckable(True)
         self.params_btn.setToolTip("Ollama runtime parameters (temperature, context, keep-alive, tools)")
         self.params_btn.toggled.connect(lambda checked: self._params_bar.setVisible(checked))
@@ -2541,7 +2570,7 @@ class ChatPanel(QWidget):
         if not hasattr(self, "details_panel"):
             return
         self.details_panel.setVisible(checked)
-        self.details_btn.setText("✓" if checked else "⚙")
+        self._apply_ui_icon(self.details_btn, "check" if checked else "settings")
 
     def set_permission_mode(self, mode: str) -> None:
         """Sync the chat permission selector without re-emitting the signal."""
@@ -2930,7 +2959,12 @@ class ChatPanel(QWidget):
             return
         btn.setIcon(icon)
         btn.setIconSize(QSize(size, size))
-        self._ui_icon_buttons.append((btn, name, size))
+        registry = self._ui_icon_buttons
+        for i, (existing, _n, _s) in enumerate(registry):
+            if existing is btn:
+                registry[i] = (btn, name, size)
+                return
+        registry.append((btn, name, size))
 
     def apply_theme(self, tokens: dict) -> None:
         self._tokens = tokens
@@ -3054,18 +3088,18 @@ class ChatPanel(QWidget):
             return
         root = self.state.workspace.root
         if root is None:
-            self.project_pill.setText("⌂ Local project  —")
+            self.project_pill.setText("Local project  —")
             self.project_pill.setToolTip("Open a workspace to see its folder.")
-            self.git_pill.setText("⎇ Git  —")
+            self.git_pill.setText("Git  —")
             self.git_pill.setToolTip("Open a Git repository to see its branch.")
             return
         name = Path(root).name or str(root)
-        self.project_pill.setText(f"⌂ Local project  {name}")
+        self.project_pill.setText(f"Local project  {name}")
         self.project_pill.setToolTip(str(root))
         try:
             git = GitAdapter(str(root))
             if not git.is_repo():
-                self.git_pill.setText("⎇ Git  no repo")
+                self.git_pill.setText("Git  no repo")
                 self.git_pill.setToolTip(f"{root}\nNot a Git repository")
                 return
             status = git.status()
@@ -3073,7 +3107,7 @@ class ChatPanel(QWidget):
             if branch.lower().startswith("no commits yet"):
                 branch = branch.rsplit(" on ", 1)[-1] or "HEAD"
             dirty = len(status.entries)
-            text = f"⎇ Git  {branch}"
+            text = f"Git  {branch}"
             if dirty:
                 text += f" · {dirty}"
             self.git_pill.setText(text)
@@ -3081,7 +3115,7 @@ class ChatPanel(QWidget):
                 f"Branch: {branch}\nDirty files: {dirty}\nClick to open the Git panel"
             )
         except Exception:
-            self.git_pill.setText("⎇ Git  unavailable")
+            self.git_pill.setText("Git  unavailable")
             self.git_pill.setToolTip(f"Could not read Git status for {root}")
 
     def _open_project_folder(self) -> None:
@@ -4717,6 +4751,8 @@ class ChatPanel(QWidget):
     @Slot(int, str, str)
     def _on_verify_finished(self, exit_code: int, command: str, output: str) -> None:
         self._verify_running = False
+        if exit_code == -999:
+            return
         try:
             _enabled, max_retries = self._auto_verify_settings()
             signature = failure_signature(output)
@@ -5544,6 +5580,7 @@ class ChatPanel(QWidget):
         worker.failed.connect(
             lambda msg, cid=run_id: self._on_bg_agent_failed(cid, msg)
         )
+        worker.finished.connect(worker.deleteLater)
         entry["worker"] = worker
         worker.start()
 
@@ -5554,6 +5591,9 @@ class ChatPanel(QWidget):
         worker = entry.get("worker")
         if worker is not None:
             worker.cancel()
+        verify_worker = entry.get("verify_worker")
+        if verify_worker is not None:
+            verify_worker.cancel()
         entry["card"].set_status("cancelling…")
 
     def _on_bg_agent_done(self, run_id: str, code: int) -> None:
@@ -5612,6 +5652,9 @@ class ChatPanel(QWidget):
             return
         entry["verify_worker"] = None
         card = entry["card"]
+        if exit_code == -999:
+            self._finish_bg_run(run_id, False, "stopped")
+            return
         if exit_code == 0:
             self._finish_bg_run(run_id, True, "done — tests pass")
             return

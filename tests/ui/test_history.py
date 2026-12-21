@@ -435,6 +435,7 @@ def test_background_agent_runs_parallel_worker_with_card(
     class FakeWorker(QObject):
         line = Signal(str)
         finished_run = Signal(int)
+        finished = Signal()
         failed = Signal(str)
         instances: list[FakeWorker] = []
 
@@ -486,6 +487,7 @@ def test_background_agent_isolated_runs_in_git_worktree(
     class FakeWorker(QObject):
         line = Signal(str)
         finished_run = Signal(int)
+        finished = Signal()
         failed = Signal(str)
         instances: list[FakeWorker] = []
 
@@ -532,6 +534,7 @@ def test_bg_agent_self_heals_then_stops_on_identical_failure(
     class FakeWorker(QObject):
         line = Signal(str)
         finished_run = Signal(int)
+        finished = Signal()
         failed = Signal(str)
         prompts: list[str] = []
 

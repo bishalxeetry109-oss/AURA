@@ -5,7 +5,47 @@ import difflib
 import re
 from dataclasses import dataclass
 
-from aura.ui.qt import QColor, QFont, QTextCharFormat, QTextEdit, QWidget
+from aura.ui.qt import QColor, QFont, QSyntaxHighlighter, QTextCharFormat, QTextEdit, QWidget
+
+
+class UnifiedDiffHighlighter(QSyntaxHighlighter):
+    """Colors unified diff headers, hunk markers, additions, and deletions."""
+
+    def __init__(self, document, tokens: dict) -> None:
+        super().__init__(document)
+        self._tokens = tokens
+
+    def set_tokens(self, tokens: dict) -> None:
+        self._tokens = tokens
+        self.rehighlight()
+
+    def highlightBlock(self, text: str) -> None:  # noqa: N802 (Qt API)
+        if not text:
+            return
+        fmt = QTextCharFormat()
+        if text.startswith(("diff --git", "index ", "--- ", "+++ ")):
+            fmt.setForeground(QColor(self._tokens["text_muted"]))
+            fmt.setFontWeight(QFont.Weight.Bold)
+            self.setFormat(0, len(text), fmt)
+        elif text.startswith("@@"):
+            fmt.setForeground(QColor(self._tokens["accent_soft"]))
+            fmt.setFontWeight(QFont.Weight.Bold)
+            bg = QColor(self._tokens["accent"])
+            bg.setAlpha(28)
+            fmt.setBackground(bg)
+            self.setFormat(0, len(text), fmt)
+        elif text.startswith("+"):
+            fmt.setForeground(QColor(self._tokens["success"]))
+            bg = QColor(self._tokens["success"])
+            bg.setAlpha(24)
+            fmt.setBackground(bg)
+            self.setFormat(0, len(text), fmt)
+        elif text.startswith("-"):
+            fmt.setForeground(QColor(self._tokens["error"]))
+            bg = QColor(self._tokens["error"])
+            bg.setAlpha(24)
+            fmt.setBackground(bg)
+            self.setFormat(0, len(text), fmt)
 
 
 def diff_lines(old: str, new: str, context: int = 3, max_lines: int = 200) -> list[tuple[str, str]]:

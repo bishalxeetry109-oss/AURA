@@ -203,6 +203,8 @@ _UI_BODIES: dict[str, str] = {
         '<polyline points="17 21 17 13 7 13 7 21"/>'
         '<polyline points="7 3 7 8 15 8"/>'
     ),
+    "check": '<polyline points="20 6 9 17 4 12"/>',
+    "folder": '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',
 }
 
 # -- extension -> (body, color) -------------------------------------------

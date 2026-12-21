@@ -3,9 +3,20 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from aura.ui.qt import QFileDialog, QMessageBox, QSize, Qt, QTabWidget, QWidget, Signal
+from aura.ui.qt import (
+    QFileDialog,
+    QFont,
+    QMessageBox,
+    QPlainTextEdit,
+    QSize,
+    Qt,
+    QTabWidget,
+    QWidget,
+    Signal,
+)
 from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
 from aura.ui.widgets.code_editor import CodeEditor
+from aura.ui.widgets.diff_view import UnifiedDiffHighlighter
 from aura.ui.widgets.file_icons import file_icon
 
 
@@ -23,6 +34,7 @@ class EditorTabs(QTabWidget):
         self._editor_preferences = ("JetBrains Mono", 11, 4, False)
         self._completion_settings: tuple[bool, str, str] | None = None
         self._completion_suppressed = None
+        self._diff_tabs: dict[str, QPlainTextEdit] = {}
         self.setTabsClosable(True)
         self.setMovable(True)
         self.setDocumentMode(True)
@@ -36,6 +48,11 @@ class EditorTabs(QTabWidget):
         self._tokens = tokens
         for editor in self._editors():
             editor.apply_theme(tokens)
+        for view in self._diff_tabs.values():
+            view.setStyleSheet(self._diff_stylesheet(tokens))
+            highlighter = getattr(view, "_diff_highlighter", None)
+            if highlighter is not None:
+                highlighter.set_tokens(tokens)
 
     def set_preferences(self, font_family: str, font_size: int, tab_width: int, word_wrap: bool) -> None:
         self._editor_preferences = (font_family, font_size, tab_width, word_wrap)
@@ -79,6 +96,42 @@ class EditorTabs(QTabWidget):
         self.setTabIcon(index, file_icon("Untitled", 16))
         self.setCurrentIndex(index)
         return editor
+
+    # -- diff tabs -----------------------------------------------------
+    def open_diff(self, key: str, title: str, diff_text: str, icon_path: str = "") -> QPlainTextEdit:
+        """Open (or focus) a read-only unified-diff tab, e.g. from the Git panel."""
+        for existing_key, view in list(self._diff_tabs.items()):
+            if self.indexOf(view) < 0:
+                del self._diff_tabs[existing_key]
+            elif existing_key == key:
+                view.setPlainText(diff_text)
+                self.setCurrentIndex(self.indexOf(view))
+                return view
+        view = QPlainTextEdit()
+        view.setObjectName("editorDiffView")
+        view.setReadOnly(True)
+        view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        font = QFont("JetBrains Mono", 9)
+        font.setStyleHint(QFont.StyleHint.Monospace)
+        view.setFont(font)
+        view.setStyleSheet(self._diff_stylesheet(self._tokens))
+        view.setPlainText(diff_text)
+        view._diff_highlighter = UnifiedDiffHighlighter(view.document(), self._tokens)  # noqa: SLF001
+        index = self.addTab(view, title)
+        icon = file_icon(icon_path or title)
+        if not icon.isNull():
+            self.setTabIcon(index, icon)
+        self.setTabToolTip(index, title)
+        self._diff_tabs[key] = view
+        self.setCurrentIndex(index)
+        return view
+
+    @staticmethod
+    def _diff_stylesheet(tokens: dict) -> str:
+        return (
+            f"QPlainTextEdit {{ background:{tokens.get('editor_bg', '#1e1e1e')}; "
+            f"color:{tokens.get('text', '#ddd')}; border:none; padding:8px 10px; }}"
+        )
 
     def _wire_editor(self, editor: CodeEditor) -> None:
         editor.text_changed.connect(lambda e=editor: self._update_tab_title(e))
@@ -145,9 +198,16 @@ class EditorTabs(QTabWidget):
 
     # -- close / save --------------------------------------------------
     def close_tab(self, index: int) -> None:
-        editor = self.widget(index)
-        if not isinstance(editor, CodeEditor):
+        widget = self.widget(index)
+        if not isinstance(widget, CodeEditor):
+            # Non-editor tabs (e.g. git diff views) close without prompts.
+            for key, view in list(self._diff_tabs.items()):
+                if view is widget:
+                    del self._diff_tabs[key]
+            self.removeTab(index)
+            widget.deleteLater()
             return
+        editor = widget
         if editor.is_dirty():
             name = Path(editor.path).name if editor.path else "Untitled"
             res = QMessageBox.question(

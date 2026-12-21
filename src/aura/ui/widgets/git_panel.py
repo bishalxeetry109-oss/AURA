@@ -17,9 +17,7 @@ from aura.ui.qt import (
     QPlainTextEdit,
     QPushButton,
     QSplitter,
-    QSyntaxHighlighter,
     Qt,
-    QTextCharFormat,
     QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
@@ -28,50 +26,11 @@ from aura.ui.qt import (
     Signal,
 )
 from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
+from aura.ui.widgets.diff_view import UnifiedDiffHighlighter
 from aura.ui.widgets.file_icons import file_icon, ui_icon
 
 ROLE_INDEX = 256
 ROLE_STAGED = 257
-
-
-class _DiffHighlighter(QSyntaxHighlighter):
-    """Colors unified diff headers, hunk markers, additions, and deletions."""
-
-    def __init__(self, document, tokens: dict) -> None:
-        super().__init__(document)
-        self._tokens = tokens
-
-    def set_tokens(self, tokens: dict) -> None:
-        self._tokens = tokens
-        self.rehighlight()
-
-    def highlightBlock(self, text: str) -> None:  # noqa: N802 (Qt API)
-        if not text:
-            return
-        fmt = QTextCharFormat()
-        if text.startswith(("diff --git", "index ", "--- ", "+++ ")):
-            fmt.setForeground(QColor(self._tokens["text_muted"]))
-            fmt.setFontWeight(QFont.Weight.Bold)
-            self.setFormat(0, len(text), fmt)
-        elif text.startswith("@@"):
-            fmt.setForeground(QColor(self._tokens["accent_soft"]))
-            fmt.setFontWeight(QFont.Weight.Bold)
-            bg = QColor(self._tokens["accent"])
-            bg.setAlpha(28)
-            fmt.setBackground(bg)
-            self.setFormat(0, len(text), fmt)
-        elif text.startswith("+"):
-            fmt.setForeground(QColor(self._tokens["success"]))
-            bg = QColor(self._tokens["success"])
-            bg.setAlpha(24)
-            fmt.setBackground(bg)
-            self.setFormat(0, len(text), fmt)
-        elif text.startswith("-"):
-            fmt.setForeground(QColor(self._tokens["error"]))
-            bg = QColor(self._tokens["error"])
-            bg.setAlpha(24)
-            fmt.setBackground(bg)
-            self.setFormat(0, len(text), fmt)
 
 
 class GitPanel(QWidget):
@@ -79,6 +38,7 @@ class GitPanel(QWidget):
 
     review_requested_signal = Signal(str)
     worktree_open_requested = Signal(str)
+    open_diff_requested = Signal(str, bool)  # repo-relative path, staged
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -123,7 +83,7 @@ class GitPanel(QWidget):
         self.diff_view.setMinimumHeight(84)
         self.diff_view.setMaximumHeight(260)
         self.diff_view.setPlaceholderText("Select a changed file to view its diff.")
-        self._diff_highlighter = _DiffHighlighter(self.diff_view.document(), self._tokens)
+        self._diff_highlighter = UnifiedDiffHighlighter(self.diff_view.document(), self._tokens)
         layout.addWidget(self.diff_view)
 
     def _icon_button(self, icon_name: str, tip: str, slot) -> QToolButton:
@@ -270,6 +230,7 @@ class GitPanel(QWidget):
         self.tree.setIndentation(12)
         self.tree.setUniformRowHeights(True)
         self.tree.itemClicked.connect(self._show_diff)
+        self.tree.itemDoubleClicked.connect(self._open_diff_in_editor)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._show_context_menu)
         return self.tree
@@ -621,16 +582,28 @@ class GitPanel(QWidget):
             return f"{e.path}  ({idx})"
         return f"{e.path}  ({wt})"
 
+    def diff_text(self, path: str, staged: bool) -> str:
+        """Unified diff for a repo-relative path (staged or worktree side)."""
+        if not self._adapter or not self._adapter.is_repo():
+            return ""
+        try:
+            return self._adapter.diff(path, staged=staged)
+        except Exception as exc:
+            return f"Error loading diff: {exc}"
+
     def _show_diff(self, item: QTreeWidgetItem, _column: int) -> None:
         path = item.data(0, ROLE_INDEX)
         staged = bool(item.data(0, ROLE_STAGED))
-        if not path or not self._adapter or not self._adapter.is_repo():
+        if not path:
             return
-        try:
-            diff_text = self._adapter.diff(path, staged=staged)
-        except Exception as exc:
-            diff_text = f"Error loading diff: {exc}"
-        self.diff_view.setPlainText(diff_text)
+        self.diff_view.setPlainText(self.diff_text(path, staged))
+
+    def _open_diff_in_editor(self, item: QTreeWidgetItem, _column: int) -> None:
+        path = item.data(0, ROLE_INDEX)
+        staged = bool(item.data(0, ROLE_STAGED))
+        if not path or path not in self._staged_paths + self._unstaged_paths:
+            return
+        self.open_diff_requested.emit(path, staged)
 
     def _show_commit_diff(self, item: QTreeWidgetItem, _column: int) -> None:
         commit_hash = item.data(0, ROLE_INDEX)
@@ -658,4 +631,5 @@ class GitPanel(QWidget):
             menu.addAction("Stage", lambda: self._run_git(lambda: self._adapter.stage([path])))
         menu.addSeparator()
         menu.addAction("View diff", lambda: self._show_diff(item, 0))
+        menu.addAction("Open Diff in Editor", lambda: self._open_diff_in_editor(item, 0))
         menu.exec(self.tree.viewport().mapToGlobal(pos))
