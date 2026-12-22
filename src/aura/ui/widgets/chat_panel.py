@@ -2087,6 +2087,13 @@ class ChatPanel(QWidget):
         self._action_bg_worktree.triggered.connect(
             lambda _checked=False: self._run_prompt_in_background(isolated=True)
         )
+        self._action_bg_stop_all = self._agent_menu.addAction(
+            "Stop all background agents"
+        )
+        self._action_bg_stop_all.setToolTip(
+            "Cancel every running background agent and its verify step."
+        )
+        self._action_bg_stop_all.triggered.connect(self._stop_all_bg_agents)
 
         # Kilo session section
         self._agent_menu.addSeparator()
@@ -5641,6 +5648,8 @@ class ChatPanel(QWidget):
             "worktree": str(worktree) if worktree is not None else "",
             "retries": 0,
             "last_sig": "",
+            "title": title,
+            "prompt": full_prompt[:500],
         }
         card.cancel_requested.connect(lambda cid=run_id: self._cancel_bg_agent(cid))
         self.chat_layout.insertWidget(self.chat_layout.count() - 1, card)
@@ -5675,6 +5684,29 @@ class ChatPanel(QWidget):
         entry["worker"] = worker
         worker.start()
         self._update_strip()
+
+    def _stop_all_bg_agents(self) -> None:
+        """Cancel every running background agent (worker + verify step)."""
+        running = [
+            rid
+            for rid, entry in self._bg_agents.items()
+            if self._bg_agent_running(entry)
+        ]
+        if not running:
+            self._set_status("No background agents running")
+            return
+        for rid in running:
+            self._cancel_bg_agent(rid)
+        self._set_status(f"Stopping {len(running)} background agent(s)")
+
+    @staticmethod
+    def _bg_agent_running(entry: dict) -> bool:
+        for key in ("worker", "verify_worker"):
+            w = entry.get(key)
+            running = getattr(w, "isRunning", None)
+            if callable(running) and running():
+                return True
+        return False
 
     def _cancel_bg_agent(self, run_id: str) -> None:
         entry = self._bg_agents.get(run_id)
@@ -5785,8 +5817,42 @@ class ChatPanel(QWidget):
         card.set_status(detail)
         card.finish(ok, detail)
         self._set_status(f"Background agent {run_id} {detail}")
+        self.activity.emit(
+            "done" if ok else "fail", f"Background agent {run_id}", detail[:160]
+        )
+        self._audit_bg_run(run_id, entry, ok, detail)
         self._update_strip()
         self._scroll_chat_to_bottom()
+
+    def _audit_bg_run(self, run_id: str, entry: dict, ok: bool, detail: str) -> None:
+        """Record a finished background agent run in the session audit log."""
+        storage = self.state.storage
+        cwd = str(entry.get("cwd") or "")
+        if storage is None or not cwd:
+            return
+        session_id = self._ide_session_id
+        if not session_id or self._ide_session_root != cwd:
+            session_id = self._ensure_ide_session(Path(cwd))
+        if not session_id:
+            return
+        try:
+            storage.log_audit(
+                session_id,
+                "background_agent",
+                {
+                    "run_id": run_id,
+                    "title": str(entry.get("title") or ""),
+                    "prompt": str(entry.get("prompt") or ""),
+                    "cwd": cwd,
+                    "worktree": str(entry.get("worktree") or ""),
+                    "retries": int(entry.get("retries") or 0),
+                    "autonomous": self._autonomous_enabled(),
+                },
+                {"ok": ok, "detail": detail},
+                approved=ok,
+            )
+        except (OSError, sqlite3.Error):
+            pass
 
     @staticmethod
     def _ensure_worktrees_ignored(root: Path) -> None:
@@ -5981,14 +6047,11 @@ class ChatPanel(QWidget):
         model = self.kilo_model.currentText().strip()
         if model:
             parts.append(model)
-        bg = 0
-        for s in getattr(self, "_bg_agents", {}).values():
-            for key in ("worker", "verify_worker"):
-                w = s.get(key)
-                running = getattr(w, "isRunning", None)
-                if callable(running) and running():
-                    bg += 1
-                    break
+        bg = sum(
+            1
+            for s in getattr(self, "_bg_agents", {}).values()
+            if self._bg_agent_running(s)
+        )
         if bg:
             parts.append(f"{bg} agent{'s' if bg > 1 else ''} running")
         status = self._kilo_discovery_status

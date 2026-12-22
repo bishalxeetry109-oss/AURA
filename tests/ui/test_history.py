@@ -587,3 +587,61 @@ def test_bg_agent_card_open_button_emits_worktree(qapp) -> None:
 
     plain = cp._BackgroundAgentCard("t2")
     assert plain.open_btn.isHidden()
+
+
+def test_bg_agent_finish_writes_audit_entry(qapp, app_state, tmp_path: Path) -> None:
+    from aura.ui.widgets import chat_panel as cp
+
+    panel = ChatPanel(app_state)
+    card = cp._BackgroundAgentCard("t", parent=panel.chat_body)
+    panel._bg_agents["r1"] = {
+        "worker": None,
+        "verify_worker": None,
+        "card": card,
+        "cwd": str(tmp_path),
+        "worktree": "",
+        "retries": 0,
+        "last_sig": "",
+        "title": "fix bug",
+        "prompt": "fix the bug",
+    }
+    panel._finish_bg_run("r1", True, "done")
+
+    with app_state.storage._connect() as conn:
+        rows = conn.execute(
+            "SELECT tool_name, approved FROM audit_log"
+        ).fetchall()
+    assert ("background_agent", 1) in rows
+    panel.close()
+
+
+def test_stop_all_bg_agents_cancels_workers_and_verifiers(qapp, app_state, tmp_path: Path) -> None:
+    from aura.ui.widgets import chat_panel as cp
+
+    class FakeRunning:
+        def __init__(self) -> None:
+            self.cancelled = False
+
+        def isRunning(self) -> bool:
+            return True
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+    panel = ChatPanel(app_state)
+    worker, verifier = FakeRunning(), FakeRunning()
+    for rid, w, vw in (("r1", worker, None), ("r2", None, verifier), ("r3", None, None)):
+        panel._bg_agents[rid] = {
+            "worker": w,
+            "verify_worker": vw,
+            "card": cp._BackgroundAgentCard(rid, parent=panel.chat_body),
+            "cwd": str(tmp_path),
+            "retries": 0,
+            "last_sig": "",
+        }
+
+    panel._stop_all_bg_agents()
+
+    assert worker.cancelled and verifier.cancelled
+    assert panel.status_label.text() == "Stopping 2 background agent(s)"
+    panel.close()

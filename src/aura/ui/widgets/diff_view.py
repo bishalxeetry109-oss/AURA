@@ -5,7 +5,17 @@ import difflib
 import re
 from dataclasses import dataclass
 
-from aura.ui.qt import QColor, QFont, QSyntaxHighlighter, QTextCharFormat, QTextEdit, QWidget
+from aura.ui.qt import (
+    QColor,
+    QFont,
+    QHBoxLayout,
+    QPlainTextEdit,
+    QSyntaxHighlighter,
+    QTextCharFormat,
+    QTextCursor,
+    QTextEdit,
+    QWidget,
+)
 
 
 class UnifiedDiffHighlighter(QSyntaxHighlighter):
@@ -225,3 +235,120 @@ class DiffView(QTextEdit):
 
     def text_lines(self) -> list[str]:
         return self.toPlainText().splitlines()
+
+
+class SideBySideDiffView(QWidget):
+    """Two-column diff reconstructed from unified diff text.
+
+    Every diff row emits exactly one line per pane so the columns stay
+    line-aligned: additions leave the left side blank, deletions leave the
+    right side blank, context appears on both.
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._tokens: dict = {}
+        self.setObjectName("sideBySideDiff")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        font = QFont("JetBrains Mono", 9)
+        font.setStyleHint(QFont.StyleHint.Monospace)
+        self._left = self._make_pane(font)
+        self._right = self._make_pane(font)
+        layout.addWidget(self._left, 1)
+        layout.addWidget(self._right, 1)
+        self._left.verticalScrollBar().valueChanged.connect(
+            self._right.verticalScrollBar().setValue
+        )
+
+    @staticmethod
+    def _make_pane(font: QFont) -> QPlainTextEdit:
+        pane = QPlainTextEdit()
+        pane.setReadOnly(True)
+        pane.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        pane.setFont(font)
+        return pane
+
+    def set_tokens(self, tokens: dict) -> None:
+        self._tokens = tokens
+        bg = tokens.get("editor_bg", "#1e1e1e")
+        fg = tokens.get("text", "#ddd")
+        border = tokens.get("border", "#333")
+        sheet = (
+            f"QPlainTextEdit {{ background:{bg}; color:{fg}; border:none; "
+            f"padding:8px 10px; }}"
+        )
+        self._left.setStyleSheet(sheet)
+        self._right.setStyleSheet(
+            sheet + f"border-left:1px solid {border};"
+        )
+        if getattr(self, "_last_text", None) is not None:
+            self.set_diff_text(self._last_text)
+
+    def set_diff_text(self, diff_text: str) -> None:
+        self._last_text = diff_text
+        rows = self._parse(diff_text)
+        self._paint(self._left, [r[0] for r in rows])
+        self._paint(self._right, [r[1] for r in rows])
+
+    @staticmethod
+    def _parse(diff_text: str) -> list[tuple[tuple[str, str] | None, tuple[str, str] | None]]:
+        """Return (left, right) rows; each entry is (kind, text) or None."""
+        rows: list[tuple[tuple[str, str] | None, tuple[str, str] | None]] = []
+        in_hunk = False
+        for raw in diff_text.splitlines():
+            if raw.startswith("@@"):
+                in_hunk = True
+                rows.append((("hunk", raw), None))
+                continue
+            if not in_hunk:
+                if raw.startswith(("diff --git", "index ", "--- ", "+++ ", "new file", "deleted file", "similarity", "rename")):
+                    rows.append((("meta", raw), None))
+                continue
+            if raw.startswith("\\"):
+                continue
+            if raw.startswith("+"):
+                rows.append((None, ("add", raw[1:])))
+            elif raw.startswith("-"):
+                rows.append((("del", raw[1:]), None))
+            elif raw.startswith(" ") or raw == "":
+                text = raw[1:] if raw.startswith(" ") else ""
+                rows.append((("same", text), ("same", text)))
+            else:
+                rows.append((("same", raw), ("same", raw)))
+        return rows
+
+    def _paint(self, pane: QPlainTextEdit, cells: list) -> None:
+        pane.clear()
+        cursor = QTextCursor(pane.document())
+        tokens = self._tokens
+        for cell in cells:
+            if cell is None:
+                cursor.insertText("\n")
+                continue
+            kind, text = cell
+            fmt = QTextCharFormat()
+            if tokens:
+                if kind == "add":
+                    color = tokens.get("success", "#27C978")
+                elif kind == "del":
+                    color = tokens.get("error", "#F06464")
+                elif kind == "hunk":
+                    color = tokens.get("accent_soft", "#5798FF")
+                elif kind == "meta":
+                    color = tokens.get("text_muted", "#A3ADBD")
+                else:
+                    color = tokens.get("text", "#F4F6FA")
+                fmt.setForeground(QColor(color))
+                if kind in {"add", "del"}:
+                    bg = QColor(tokens.get("success" if kind == "add" else "error", "#888"))
+                    bg.setAlpha(24)
+                    fmt.setBackground(bg)
+                elif kind == "hunk":
+                    bg = QColor(tokens.get("accent", "#5798FF"))
+                    bg.setAlpha(28)
+                    fmt.setBackground(bg)
+                    fmt.setFontWeight(QFont.Weight.Bold)
+            cursor.insertText(text + "\n", fmt)
+        pane.moveCursor(QTextEdit.CursorMoveOperation.Start)
