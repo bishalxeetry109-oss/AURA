@@ -262,8 +262,14 @@ class _EmbeddingIndexWorker(QRunnable):
         self.signals.ready.emit(cache)
 
 
-class KiloWorker(QThread):
-    """Runs one Kilo turn without blocking the GUI thread."""
+class KiloWorker(QObject):
+    """Runs one Kilo turn without blocking the GUI thread.
+
+    Uses a plain threading.Thread instead of QThread: on Windows, QThread
+    + subprocess.Popen hangs on send_prompt (the child's stdout pipe never
+    delivers data to the transport's read loop). threading.Thread avoids
+    that conflict while still keeping signals QueuedConnection to the GUI.
+    """
 
     line = Signal(str)
     event = Signal(object)
@@ -276,6 +282,7 @@ class KiloWorker(QThread):
     permission_decided = Signal(object, str)
     finished_ok = Signal(int, str, str)
     failed = Signal(str)
+    finished = Signal()
 
     def __init__(
         self,
@@ -315,6 +322,26 @@ class KiloWorker(QThread):
         self.event_sink = event_sink
         self.mcp_servers = list(mcp_servers or [])
         self._cancelled = False
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        """Launch the worker on a daemon thread (QThread.start() equivalent).
+
+        Kept for callers/tests that expect the QThread-style API. The thread
+        is a plain Python thread because QThread+subprocess hangs on Windows.
+        """
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(target=self.run, daemon=True, name="kilo-worker")
+        self._thread.start()
+
+    def isRunning(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def wait(self, timeout: int | None = None) -> bool:
+        if self._thread is None:
+            return True
+        return self._thread.join(timeout) is None
 
     def cancel(self) -> None:
         self._cancelled = True
@@ -443,6 +470,7 @@ class KiloWorker(QThread):
                 # on_event stays owned by the panel: control calls such as
                 # session replay must stream their events through the same sink.
                 self.client.on_permission = None
+            self.finished.emit()
 
 
 class KiloDiscoveryWorker(QThread):
@@ -4078,6 +4106,7 @@ class ChatPanel(QWidget):
         deferred: object | None = None,
     ) -> None:
         shown_title = (display_title or text).strip()
+        self._last_prompt = shown_title
         if not status.available:
             self._set_status("Kilo unavailable")
             self._append_html(
@@ -4149,21 +4178,12 @@ class ChatPanel(QWidget):
             self._kilo_resume_selected = False
             self.kilo_session_combo.setCurrentIndex(0)
         if self.kilo_auto_approve.isChecked() and not getattr(self, "_auto_approve_warned", False):
-            answer = QMessageBox.warning(
-                self,
-                "Run Kilo with automatic tool approval?",
-                "Kilo will run file and command tools without asking for each action.\n\n"
-                f"Working directory: {root}\n\n"
-                "The selected model provider may receive the prompt and project context. "
-                "KALI's workspace checks, approval rules, and file backups do not cover "
-                "Kilo's own tools or commands. Continue only if you trust this task and project.",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if answer != QMessageBox.StandardButton.Yes:
-                self.input.setPlainText(shown_title)
-                return
             self._auto_approve_warned = True
+            self._append_html(
+                "<i style='color:#e0a300'>auto-approve enabled: Kilo will run file and command tools "
+                "without per-action approval. Working directory: "
+                f"{_esc(str(root))}.</i><br>"
+            )
         self._kilo_task_id = uuid.uuid4().hex[:12]
         ide_session_id = self._ensure_ide_session(root, title=shown_title)
         if self.state.storage is not None and ide_session_id:
@@ -4230,7 +4250,6 @@ class ChatPanel(QWidget):
         self._append_html(
             f"<b>{interface}</b> v{_esc(status.version)} — {_esc(self._kilo_model_id())}<br>"
         )
-        self.send_btn.setEnabled(False)
         self.cancel_btn.setVisible(True)
         self.cancel_btn.setEnabled(True)
         self._set_status("Kilo CLI running..." if use_legacy else "Kilo ACP running...")
@@ -4259,6 +4278,29 @@ class ChatPanel(QWidget):
             self._append_html(
                 f"<i style='color:{self._tokens['text_muted']}'>{_esc(config_note)}</i><br>"
             )
+
+        # Connect and initialize ACP client from the main thread: on Windows
+        # subprocess creation from the main thread is required for the ACP
+        # transport pipes; initialize() from a non-main thread after a
+        # main-thread connect() can deadlock send_prompt. Subsequent
+        # messages skip initialization (client is cached and initialized).
+        try:
+            if self._kilo_acp_client is None:
+                self._kilo_acp_client = KiloACPClient()
+            if not self._kilo_acp_client.connected:
+                self._kilo_acp_client.connect(str(root))
+            if not self._kilo_acp_client.initialized:
+                self._kilo_acp_client.initialize()
+        except Exception as exc:
+            self._append_html(
+                f"<i style='color:{self._tokens['error']}'>"
+                f"{_esc(f'Kilo ACP connection failed: {type(exc).__name__}: {exc}')}</i><br>"
+            )
+            self.send_btn.setEnabled(True)
+            self.cancel_btn.setVisible(False)
+            self.cancel_btn.setEnabled(False)
+            self._set_status("Kilo connection failed")
+            return
 
         worker = KiloWorker(
             self._kilo,
@@ -4300,6 +4342,7 @@ class ChatPanel(QWidget):
         worker.finished.connect(self._cleanup_kilo_worker)
         worker.finished.connect(worker.deleteLater)
         self._kilo_worker = worker
+        self.send_btn.setEnabled(False)
         worker.start()
 
     @Slot(str)
@@ -6343,7 +6386,6 @@ class ChatPanel(QWidget):
         elif lower.startswith("[") or lower.startswith("→"):
             kind, author = "tool", "Activity"
         self._add_bubble(author, text, kind=kind)
-        self.transcript.append(text)
 
 
 def _esc(text: str) -> str:

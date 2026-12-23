@@ -39,7 +39,7 @@ from aura.ui.qt import (
     Signal,
 )
 from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
-from aura.ui.widgets.file_icons import ui_icon
+from aura.ui.widgets.file_icons import file_icon, ui_icon
 from aura.ui.widgets.highlighter import HAVE_PYGMENTS, PygmentsHighlighter
 
 MAX_HIGHLIGHT_BYTES = 2_000_000
@@ -400,6 +400,75 @@ class CodeEditorWidget(QPlainTextEdit):
         menu.exec(event.globalPos())
 
 
+class _BreadcrumbBar(QWidget):
+    """VS Code-style path breadcrumb shown above the editor surface."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("breadcrumbBar")
+        self.setVisible(False)
+        self._row = QHBoxLayout(self)
+        self._row.setContentsMargins(12, 2, 12, 2)
+        self._row.setSpacing(4)
+        self._row.addStretch(1)
+
+    def set_path(self, path: str, root: str = "") -> None:
+        while self._row.count() > 1:
+            item = self._row.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self.setVisible(bool(path))
+        if not path:
+            return
+        segments = self._segments(path, root)
+        for index, segment in enumerate(segments):
+            if index:
+                sep = QLabel("")
+                sep.setFixedSize(10, 10)
+                sep_icon = ui_icon("chevron_right", "#8b8e96", size=10)
+                if not sep_icon.isNull():
+                    sep.setPixmap(sep_icon.pixmap(10, 10))
+                self._row.insertWidget(self._row.count() - 1, sep)
+            is_file = index == len(segments) - 1
+            if is_file:
+                file_icon_pm = file_icon(path, 14).pixmap(14, 14)
+                if not file_icon_pm.isNull():
+                    holder = QWidget()
+                    holder_layout = QHBoxLayout(holder)
+                    holder_layout.setContentsMargins(0, 0, 0, 0)
+                    holder_layout.setSpacing(4)
+                    icon_label = QLabel("")
+                    icon_label.setPixmap(file_icon_pm)
+                    icon_label.setFixedSize(14, 14)
+                    holder_layout.addWidget(icon_label)
+                    name_label = QLabel(segment)
+                    name_label.setObjectName("breadcrumbFile")
+                    name_label.setToolTip(path)
+                    holder_layout.addWidget(name_label)
+                    self._row.insertWidget(self._row.count() - 1, holder)
+                    continue
+            label = QLabel(segment)
+            label.setObjectName("breadcrumbFile" if is_file else "breadcrumbSegment")
+            label.setToolTip(path if is_file else str(Path(path).parent))
+            self._row.insertWidget(self._row.count() - 1, label)
+
+    @staticmethod
+    def _segments(path: str, root: str) -> list[str]:
+        target = Path(path)
+        rel = None
+        if root:
+            try:
+                rel = target.resolve().relative_to(Path(root).resolve())
+            except (OSError, ValueError):
+                rel = None
+        if rel is not None and rel.parts:
+            return list(rel.parts)
+        anchor = target.anchor
+        parts = [part for part in target.parts if part not in (anchor, "")]
+        return parts[-4:] if len(parts) > 4 else parts
+
+
 class CodeEditor(QWidget):
     """Tab content widget: text area + optional find bar."""
 
@@ -414,9 +483,11 @@ class CodeEditor(QWidget):
         path: str | None = None,
         parent: QWidget | None = None,
         tokens: dict | None = None,
+        workspace_root: str | None = None,
     ) -> None:
         super().__init__(parent)
         self.path = path
+        self._workspace_root = workspace_root or ""
         self._dirty = False
         self._tokens = tokens or DEFAULT_TOKENS
         self._highlighter: PygmentsHighlighter | None = None
@@ -441,6 +512,9 @@ class CodeEditor(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
+
+        self.breadcrumb = _BreadcrumbBar(self)
+        layout.addWidget(self.breadcrumb)
 
         self.find_bar = self._build_find_bar()
         self.find_bar.setVisible(False)
@@ -573,6 +647,7 @@ class CodeEditor(QWidget):
     # -- file IO -------------------------------------------------------
     def load(self, path: str) -> None:
         self.path = path
+        self._update_breadcrumb()
         try:
             size = Path(path).stat().st_size
         except OSError:
@@ -584,6 +659,15 @@ class CodeEditor(QWidget):
         self._dirty = False
         self.editor.document().setModified(False)
         self._start_lsp(path, text)
+
+    def set_workspace_root(self, root: str) -> None:
+        self._workspace_root = root or ""
+        self._update_breadcrumb()
+
+    def _update_breadcrumb(self) -> None:
+        bar = getattr(self, "breadcrumb", None)
+        if bar is not None:
+            bar.set_path(self.path or "", self._workspace_root)
 
     # -- LSP -------------------------------------------------------------
 

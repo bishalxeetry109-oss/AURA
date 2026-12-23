@@ -4,45 +4,134 @@ from __future__ import annotations
 from pathlib import Path
 
 from aura.ui.qt import (
+    QApplication,
     QFileDialog,
     QFont,
+    QHBoxLayout,
     QMenu,
     QMessageBox,
     QPlainTextEdit,
     QSize,
+    QStackedWidget,
     Qt,
     QTabWidget,
+    QToolButton,
+    QVBoxLayout,
     QWidget,
     Signal,
 )
 from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
 from aura.ui.widgets.code_editor import CodeEditor
-from aura.ui.widgets.diff_view import UnifiedDiffHighlighter
-from aura.ui.widgets.file_icons import file_icon
+from aura.ui.widgets.diff_view import SideBySideDiffView, UnifiedDiffHighlighter
+from aura.ui.widgets.file_icons import file_icon, ui_icon
 
 
-class _DiffTabView(QPlainTextEdit):
-    """Read-only diff tab; double-click or context menu opens the source file."""
+class _DiffTabView(QWidget):
+    """Diff tab with unified/side-by-side toggle; opens the source file."""
 
     open_file_requested = Signal(str)
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, tokens: dict | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.file_path = ""
+        self._diff_text = ""
+        self._tokens: dict = tokens or {}
 
-    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802 (Qt API)
-        if self.file_path:
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        bar = QHBoxLayout()
+        bar.setContentsMargins(8, 4, 8, 0)
+        bar.addStretch(1)
+        self._view_toggle = QToolButton()
+        self._view_toggle.setObjectName("diffViewToggle")
+        self._view_toggle.setAutoRaise(True)
+        self._view_toggle.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._view_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        menu = QMenu(self._view_toggle)
+        self._unified_action = menu.addAction("Unified")
+        self._split_action = menu.addAction("Side by Side")
+        self._view_toggle.setMenu(menu)
+        bar.addWidget(self._view_toggle)
+        layout.addLayout(bar)
+
+        self._stack = QStackedWidget()
+        self._unified = QPlainTextEdit()
+        self._unified.setReadOnly(True)
+        self._unified.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        font = QFont("JetBrains Mono", 9)
+        font.setStyleHint(QFont.StyleHint.Monospace)
+        self._unified.setFont(font)
+        self._unified._diff_highlighter = UnifiedDiffHighlighter(self._unified.document(), self._tokens)  # noqa: SLF001
+        self._split = SideBySideDiffView()
+        self._stack.addWidget(self._unified)
+        self._stack.addWidget(self._split)
+        layout.addWidget(self._stack, 1)
+
+        self._unified_action.triggered.connect(lambda: self._set_mode(0))
+        self._split_action.triggered.connect(lambda: self._set_mode(1))
+        self._set_mode(0)
+
+        for child in (self._unified, self._split, *self._split.findChildren(QWidget)):
+            child.installEventFilter(self)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 (Qt API)
+        etype = event.type()
+        if etype == event.Type.MouseButtonDblClick and self.file_path:
             self.open_file_requested.emit(self.file_path)
-            return
-        super().mouseDoubleClickEvent(event)
+            return True
+        if etype == event.Type.ContextMenu:
+            self._show_context_menu(event.globalPos())
+            return True
+        return super().eventFilter(obj, event)
 
-    def contextMenuEvent(self, event) -> None:  # noqa: N802 (Qt API)
+    def _show_context_menu(self, pos) -> None:
         menu = QMenu(self)
         if self.file_path:
             menu.addAction("Open File", lambda: self.open_file_requested.emit(self.file_path))
             menu.addSeparator()
-        menu.addAction("Copy", self.copy)
-        menu.exec(event.globalPos())
+        menu.addAction("Copy", self._copy_current)
+        menu.exec(pos)
+
+    def _copy_current(self) -> None:
+        if self._stack.currentWidget() is self._split:
+            QApplication.clipboard().setText(self._diff_text)
+        else:
+            self._unified.selectAll()
+            self._unified.copy()
+            cursor = self._unified.textCursor()
+            cursor.clearSelection()
+            self._unified.setTextCursor(cursor)
+
+    def _set_mode(self, index: int) -> None:
+        self._stack.setCurrentIndex(index)
+        self._unified_action.setCheckable(True)
+        self._split_action.setCheckable(True)
+        self._unified_action.setChecked(index == 0)
+        self._split_action.setChecked(index == 1)
+        icon = ui_icon("split", "#8b8e96", size=14) if index == 1 else ui_icon("unified", "#8b8e96", size=14)
+        self._view_toggle.setIcon(icon)
+        self._view_toggle.setText("Side by Side" if index == 1 else "Unified")
+
+    def setPlainText(self, text: str) -> None:
+        self._diff_text = text
+        self._unified.setPlainText(text)
+        self._unified._diff_highlighter.rehighlight()  # noqa: SLF001
+        self._split.set_diff_text(text)
+
+    def apply_theme(self, tokens: dict) -> None:
+        self._tokens = tokens
+        self._unified.setStyleSheet(self._diff_stylesheet(tokens))
+        self._unified._diff_highlighter.set_tokens(tokens)  # noqa: SLF001
+        self._split.set_tokens(tokens)
+
+    @staticmethod
+    def _diff_stylesheet(tokens: dict) -> str:
+        return (
+            f"QPlainTextEdit {{ background:{tokens.get('editor_bg', '#1e1e1e')}; "
+            f"color:{tokens.get('text', '#ddd')}; border:none; padding:8px 10px; }}"
+        )
 
 
 class EditorTabs(QTabWidget):
@@ -61,6 +150,7 @@ class EditorTabs(QTabWidget):
         self._completion_settings: tuple[bool, str, str] | None = None
         self._completion_suppressed = None
         self._diff_tabs: dict[str, QPlainTextEdit] = {}
+        self.workspace_root = ""
         self.setTabsClosable(True)
         self.setMovable(True)
         self.setDocumentMode(True)
@@ -69,16 +159,19 @@ class EditorTabs(QTabWidget):
         self.tabCloseRequested.connect(self.close_tab)
         self.currentChanged.connect(self._on_current_changed)
 
+    def set_workspace_root(self, root: str) -> None:
+        """Update the breadcrumb base for all open editors."""
+        self.workspace_root = root or ""
+        for editor in self._editors():
+            editor.set_workspace_root(self.workspace_root)
+
     def set_theme(self, tokens: dict) -> None:
         """Apply a theme to all open editors and to editors opened later."""
         self._tokens = tokens
         for editor in self._editors():
             editor.apply_theme(tokens)
         for view in self._diff_tabs.values():
-            view.setStyleSheet(self._diff_stylesheet(tokens))
-            highlighter = getattr(view, "_diff_highlighter", None)
-            if highlighter is not None:
-                highlighter.set_tokens(tokens)
+            view.apply_theme(tokens)
 
     def set_preferences(self, font_family: str, font_size: int, tab_width: int, word_wrap: bool) -> None:
         self._editor_preferences = (font_family, font_size, tab_width, word_wrap)
@@ -102,7 +195,7 @@ class EditorTabs(QTabWidget):
                 if line:
                     editor.goto_line(line)
                 return editor
-        editor = CodeEditor(normalized, self, tokens=self._tokens)
+        editor = CodeEditor(normalized, self, tokens=self._tokens, workspace_root=self.workspace_root)
         self._apply_preferences(editor)
         self._wire_editor(editor)
         index = self.addTab(editor, Path(normalized).name)
@@ -115,7 +208,7 @@ class EditorTabs(QTabWidget):
         return editor
 
     def new_untitled(self) -> CodeEditor:
-        editor = CodeEditor(None, self, tokens=self._tokens)
+        editor = CodeEditor(None, self, tokens=self._tokens, workspace_root=self.workspace_root)
         self._apply_preferences(editor)
         self._wire_editor(editor)
         index = self.addTab(editor, "Untitled")
@@ -133,17 +226,11 @@ class EditorTabs(QTabWidget):
                 view.setPlainText(diff_text)
                 self.setCurrentIndex(self.indexOf(view))
                 return view
-        view = _DiffTabView()
+        view = _DiffTabView(self._tokens)
         view.file_path = icon_path
         view.setObjectName("editorDiffView")
-        view.setReadOnly(True)
-        view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        font = QFont("JetBrains Mono", 9)
-        font.setStyleHint(QFont.StyleHint.Monospace)
-        view.setFont(font)
-        view.setStyleSheet(self._diff_stylesheet(self._tokens))
+        view.apply_theme(self._tokens)
         view.setPlainText(diff_text)
-        view._diff_highlighter = UnifiedDiffHighlighter(view.document(), self._tokens)  # noqa: SLF001
         view.open_file_requested.connect(self.diff_file_open_requested.emit)
         index = self.addTab(view, title)
         icon = file_icon(icon_path or title)

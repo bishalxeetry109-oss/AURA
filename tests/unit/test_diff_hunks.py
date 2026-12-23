@@ -73,3 +73,29 @@ def test_hunk_has_header_and_lines() -> None:
     assert isinstance(h.lines, list)
     assert h.start_old >= 1
     assert h.start_new >= 1
+
+
+def test_side_by_side_parse_aligns_rows() -> None:
+    from aura.ui.widgets.diff_view import SideBySideDiffView
+
+    diff = (
+        "diff --git a/x.py b/x.py\n"
+        "index 111..222 100644\n"
+        "--- a/x.py\n"
+        "+++ b/x.py\n"
+        "@@ -1,3 +1,3 @@\n"
+        " ctx\n"
+        "-old\n"
+        "+new\n"
+        " tail\n"
+    )
+    rows = SideBySideDiffView._parse(diff)
+    assert rows[0] == (("meta", "diff --git a/x.py b/x.py"), None)
+    assert rows[0][1] is None
+    hunk = [r for r in rows if r[0] and r[0][0] == "hunk"]
+    assert hunk and hunk[0][0][1].startswith("@@")
+    body = rows[-4:]
+    assert body[0] == (("same", "ctx"), ("same", "ctx"))
+    assert body[1] == (("del", "old"), None)
+    assert body[2] == (None, ("add", "new"))
+    assert body[3] == (("same", "tail"), ("same", "tail"))

@@ -227,7 +227,7 @@ class DiffView(QTextEdit):
                 }.get(kind, self._tokens.get("text", "#F4F6FA"))
                 fmt.setForeground(QColor(color))
             cursor.insertText(self._prefix(kind) + text + "\n", fmt)
-        self.moveCursor(QTextEdit.CursorMoveOperation.Start)
+        self.moveCursor(QTextCursor.MoveOperation.Start)
         self.setVisible(True)
 
     def _prefix(self, kind: str) -> str:
@@ -260,6 +260,9 @@ class SideBySideDiffView(QWidget):
         layout.addWidget(self._right, 1)
         self._left.verticalScrollBar().valueChanged.connect(
             self._right.verticalScrollBar().setValue
+        )
+        self._right.verticalScrollBar().valueChanged.connect(
+            self._left.verticalScrollBar().setValue
         )
 
     @staticmethod
@@ -303,7 +306,11 @@ class SideBySideDiffView(QWidget):
                 rows.append((("hunk", raw), None))
                 continue
             if not in_hunk:
-                if raw.startswith(("diff --git", "index ", "--- ", "+++ ", "new file", "deleted file", "similarity", "rename")):
+                meta_prefixes = (
+                    "diff --git", "index ", "--- ", "+++ ",
+                    "new file", "deleted file", "similarity", "rename",
+                )
+                if raw.startswith(meta_prefixes):
                     rows.append((("meta", raw), None))
                 continue
             if raw.startswith("\\"):
@@ -351,4 +358,4 @@ class SideBySideDiffView(QWidget):
                     fmt.setBackground(bg)
                     fmt.setFontWeight(QFont.Weight.Bold)
             cursor.insertText(text + "\n", fmt)
-        pane.moveCursor(QTextEdit.CursorMoveOperation.Start)
+        pane.moveCursor(QTextCursor.MoveOperation.Start)

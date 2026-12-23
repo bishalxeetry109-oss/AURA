@@ -11,6 +11,7 @@ from aura.ai.model_capabilities import ModelCapabilityStore
 from aura.branding import APP_DISPLAY_NAME, APP_TAGLINE
 from aura.core.config import AppConfig
 from aura.core.context_budget import MAX_INDEX_FILES, WorkspaceIndex, format_bytes, workspace_index_stats
+from aura.core.lsp_client import language_id_for_path
 from aura.core.permissions import MODE_LABELS, normalize_mode
 from aura.core.state import AppState
 from aura.ui.dialogs.history_dialog import HistoryDialog
@@ -1635,6 +1636,15 @@ class MainWindow(QMainWindow):
         self.budget_label.setObjectName("budgetIndicator")
         self.budget_label.setVisible(False)
 
+        # VS Code-style right-hand indicators: cursor position and language
+        # mode stay visible instead of flashing through showMessage.
+        self.cursor_label = QLabel("Ln –, Col –")
+        self.cursor_label.setObjectName("cursorIndicator")
+        self.cursor_label.setToolTip("Cursor position")
+        self.lang_label = QLabel("Plain Text")
+        self.lang_label.setObjectName("langIndicator")
+        self.lang_label.setToolTip("Language mode of the active editor")
+
         # Qoder-style status indicators: agent state and provider health live
         # in the status bar instead of a header.
         self.agent_label = QLabel("")
@@ -1681,6 +1691,8 @@ class MainWindow(QMainWindow):
         bar.addPermanentWidget(self.budget_label)
         bar.addPermanentWidget(self.usage_label)
         bar.addPermanentWidget(self.cost_label)
+        bar.addPermanentWidget(self.cursor_label)
+        bar.addPermanentWidget(self.lang_label)
         bar.addPermanentWidget(self.health_chip)
         self.refresh_usage_indicator()
         self._refresh_status_icons()
@@ -2075,6 +2087,7 @@ class MainWindow(QMainWindow):
         self.local_models_panel.base_url_changed.connect(self._on_local_base_url_changed)
         self.local_models_panel.models_discovered.connect(self.chat_panel.set_runtime_models)
         self.editor_tabs.current_file_changed.connect(lambda _path: self._refresh_context())
+        self.editor_tabs.current_file_changed.connect(self._update_lang_status)
         self.editor_tabs.ai_action_requested.connect(self._on_editor_ai_action)
         self.chat_panel.code_insert_requested.connect(self._insert_code_into_editor)
         self.chat_panel.context_requested.connect(self._attach_workspace_context)
@@ -2255,6 +2268,7 @@ class MainWindow(QMainWindow):
 
     def _on_agent_activity(self, phase: str, title: str, detail: str) -> None:
         if phase == "start":
+            self._select_workspace("agent")
             self.activity_panel.start_task(title)
         else:
             self.activity_panel.add(title, detail, phase)
@@ -2393,6 +2407,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Workspace Error", str(exc))
             return
         self.explorer.set_root(str(root))
+        self.editor_tabs.set_workspace_root(str(root))
         self.explorer_panel.set_root([str(r) for r in self.state.workspace.roots])
         self.search_panel.set_root([str(r) for r in self.state.workspace.roots])
         self.terminal.set_cwd(str(root))
@@ -2587,8 +2602,43 @@ class MainWindow(QMainWindow):
         editor = self.editor_tabs.open_file(path)
         editor.goto_line(line)
 
+    _LANGUAGE_NAMES = {
+        "python": "Python",
+        "javascript": "JavaScript",
+        "typescript": "TypeScript",
+        "tsx": "TypeScript React",
+        "jsx": "JavaScript React",
+        "json": "JSON",
+        "jsonc": "JSON with Comments",
+        "markdown": "Markdown",
+        "html": "HTML",
+        "css": "CSS",
+        "rust": "Rust",
+        "go": "Go",
+        "cpp": "C++",
+        "c": "C",
+        "csharp": "C#",
+        "java": "Java",
+        "ruby": "Ruby",
+        "php": "PHP",
+        "shell": "Shell Script",
+        "yaml": "YAML",
+        "toml": "TOML",
+        "xml": "XML",
+        "sql": "SQL",
+    }
+
     def _update_cursor_status(self, line: int, col: int) -> None:
-        self.statusBar().showMessage(f"Ln {line}, Col {col}")
+        label = getattr(self, "cursor_label", None)
+        if label is not None:
+            label.setText(f"Ln {line}, Col {col}")
+
+    def _update_lang_status(self, path: str) -> None:
+        label = getattr(self, "lang_label", None)
+        if label is None:
+            return
+        lang_id = language_id_for_path(path) if path else None
+        label.setText(self._LANGUAGE_NAMES.get(lang_id or "", "Plain Text"))
 
     def show_command_palette(self) -> None:
         palette = CommandPalette(self)

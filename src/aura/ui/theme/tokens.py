@@ -1082,6 +1082,17 @@ QToolButton:pressed {{
 QToolButton:disabled {{
     color: {t["text_faint"]};
 }}
+QToolButton#diffViewToggle {{
+    font-size: 8pt;
+    padding: 2px 8px;
+    border: 1px solid {t["border_subtle"]};
+    border-radius: {r_sm}px;
+    color: {t["text_muted"]};
+}}
+QToolButton#diffViewToggle:hover {{
+    background: {t["surface_alt"]};
+    color: {t["text"]};
+}}
 
 /* Status bar — refined bottom strip */
 QStatusBar {{
@@ -1097,7 +1108,9 @@ QStatusBar QLabel#usageIndicator,
 QStatusBar QLabel#costIndicator,
 QStatusBar QLabel#modelIndicator,
 QStatusBar QLabel#projectIndicator,
-QStatusBar QLabel#agentIndicator {{
+QStatusBar QLabel#agentIndicator,
+QStatusBar QLabel#cursorIndicator,
+QStatusBar QLabel#langIndicator {{
     color: {t["text_muted"]};
     padding: 0 8px;
     font-family: {MONO_STACK};
@@ -1106,7 +1119,9 @@ QStatusBar QLabel#agentIndicator {{
 QStatusBar QLabel#costIndicator,
 QStatusBar QLabel#modelIndicator,
 QStatusBar QLabel#usageIndicator,
-QStatusBar QLabel#agentIndicator {{
+QStatusBar QLabel#agentIndicator,
+QStatusBar QLabel#cursorIndicator,
+QStatusBar QLabel#langIndicator {{
     border-left: 1px solid {t["border_subtle"]};
 }}
 QStatusBar QLabel#budgetIndicator {{
@@ -1270,6 +1285,23 @@ QTabBar::tab {{
     font-size: 8.5pt;
     font-weight: 500;
 }}
+/* Editor breadcrumbs */
+QWidget#breadcrumbBar {{
+    background: {t["editor_bg"]};
+    border-bottom: 1px solid {t["border_subtle"]};
+}}
+QLabel#breadcrumbSegment {{
+    color: {t["text_muted"]};
+    font-size: 8pt;
+    padding: 0 2px;
+}}
+QLabel#breadcrumbFile {{
+    color: {t["text"]};
+    font-size: 8pt;
+    font-weight: 500;
+    padding: 0 2px;
+}}
+
 /* Editor tabs sit on the editor surface, like VS Code */
 QTabWidget#editorTabs QTabBar {{
     background: {t["editor_bg"]};

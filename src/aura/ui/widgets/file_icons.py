@@ -229,6 +229,15 @@ _UI_BODIES: dict[str, str] = {
     ),
     "chevron_right": '<polyline points="9 18 15 12 9 6"/>',
     "chevron_down": '<polyline points="6 9 12 15 18 9"/>',
+    "split": (
+        '<rect x="3" y="4" width="18" height="16" rx="2"/>'
+        '<line x1="12" y1="4" x2="12" y2="20"/>'
+    ),
+    "unified": (
+        '<rect x="3" y="4" width="18" height="16" rx="2"/>'
+        '<line x1="3" y1="9" x2="21" y2="9"/>'
+        '<line x1="3" y1="15" x2="21" y2="15"/>'
+    ),
 }
 
 # -- extension -> (body, color) -------------------------------------------
