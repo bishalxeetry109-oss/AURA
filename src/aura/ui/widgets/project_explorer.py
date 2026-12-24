@@ -260,7 +260,9 @@ class ProjectExplorer(QWidget):
         self.tree.setModel(self.proxy)
         self.tree.setHeaderHidden(True)
         self.tree.setIndentation(12)
-        self.tree.setIconSize(QSize(20, 20))
+        self.tree.setIconSize(QSize(16, 16))
+        self.tree.setUniformRowHeights(True)
+        self.tree.setStyleSheet("QTreeView::item { height: 22px; }")
         self.tree.setItemDelegate(
             _ExplorerItemDelegate(self.tree, self.proxy, self.model, self.tree)
         )
