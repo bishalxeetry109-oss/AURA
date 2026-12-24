@@ -9,6 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from aura.ui.widgets import chat_panel_kilo
+
 try:
     import PySide6  # noqa: F401
 except Exception:
@@ -452,7 +454,7 @@ def test_background_agent_runs_parallel_worker_with_card(
         def cancel(self):
             self.cancelled = True
 
-    monkeypatch.setattr(cp, "_BackgroundAgentWorker", FakeWorker)
+    monkeypatch.setattr(chat_panel_kilo, "_BackgroundAgentWorker", FakeWorker)
     panel = ChatPanel(app_state)
     panel.kilo_autonomous.setChecked(True)
     panel.input.setPlainText("fix the bug")
@@ -482,7 +484,6 @@ def test_background_agent_isolated_runs_in_git_worktree(
     subprocess.run(["git", "-C", str(tmp_path), "commit", "-m", "init"], check=True, capture_output=True)
 
     from aura.ui.qt import QObject, Signal
-    from aura.ui.widgets import chat_panel as cp
 
     class FakeWorker(QObject):
         line = Signal(str)
@@ -503,7 +504,7 @@ def test_background_agent_isolated_runs_in_git_worktree(
         def cancel(self):
             pass
 
-    monkeypatch.setattr(cp, "_BackgroundAgentWorker", FakeWorker)
+    monkeypatch.setattr(chat_panel_kilo, "_BackgroundAgentWorker", FakeWorker)
     panel = ChatPanel(app_state)
     panel.input.setPlainText("fix the bug")
 
@@ -549,7 +550,7 @@ def test_bg_agent_self_heals_then_stops_on_identical_failure(
         def cancel(self):
             pass
 
-    monkeypatch.setattr(cp, "_BackgroundAgentWorker", FakeWorker)
+    monkeypatch.setattr(chat_panel_kilo, "_BackgroundAgentWorker", FakeWorker)
     panel = ChatPanel(app_state)
     card = cp._BackgroundAgentCard("t", parent=panel.chat_body)
     panel._bg_agents["r1"] = {

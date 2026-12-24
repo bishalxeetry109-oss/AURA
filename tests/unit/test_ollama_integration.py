@@ -61,7 +61,7 @@ def test_kilo_config_writes_local_ollama_provider(tmp_path: Path) -> None:
     )
     assert change.changed is True
     data = json.loads(cfg.read_text(encoding="utf-8"))
-    assert data["provider"]["ollama"]["baseURL"] == "http://localhost:11434/v1"
+    assert data["provider"]["ollama"]["options"]["baseURL"] == "http://localhost:11434/v1"
     assert data["model"] == "ollama/qwen3-coder:30b"
     assert data["provider"]["ollama"]["models"]["qwen3-coder:30b"]["limit"]["context"] == 32768
     assert data["provider"]["ollama"]["models"]["qwen3-coder:30b"]["tool_call"] is True
@@ -85,7 +85,7 @@ def test_kilo_config_preserves_other_settings(tmp_path: Path) -> None:
     data = json.loads(cfg.read_text(encoding="utf-8"))
     assert data["theme"] == "dark"
     assert data["provider"]["openai"]["apiKey"] == "x"
-    assert data["provider"]["ollama"]["baseURL"].endswith("/v1")
+    assert data["provider"]["ollama"]["options"]["baseURL"].endswith("/v1")
 
 
 def test_model_fit_marks_large_models_too_heavy_for_16gb() -> None:

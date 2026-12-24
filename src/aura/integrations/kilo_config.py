@@ -103,11 +103,14 @@ class KiloConfigManager:
         if isinstance(ollama, dict):
             result["has_ollama_provider"] = True
             options = ollama.get("options") if isinstance(ollama.get("options"), dict) else {}
+            # Kilo reads the base URL from provider.ollama.options.baseURL.
+            # Prefer that (current) location; fall back to the legacy flat key
+            # that older builds wrote and Kilo itself ignores.
             result["base_url"] = str(
-                ollama.get("baseURL")
-                or ollama.get("base_url")
-                or options.get("baseURL")
+                options.get("baseURL")
                 or options.get("base_url")
+                or ollama.get("baseURL")
+                or ollama.get("base_url")
                 or ""
             )
             models = ollama.get("models")
@@ -161,7 +164,16 @@ class KiloConfigManager:
         ollama = provider.setdefault("ollama", {})
         if not isinstance(ollama, dict):
             raise ValueError("Kilo config 'provider.ollama' must be an object")
-        ollama["baseURL"] = base_url.rstrip("/")
+        # Kilo reads the Ollama base URL from provider.ollama.options.baseURL.
+        # Writing it directly under provider.ollama (the old flat key) is
+        # ignored by the Kilo ACP agent, which made every prompt fail with
+        # "Internal error: Invalid URL". Migrate any legacy flat key.
+        options = ollama.setdefault("options", {})
+        if not isinstance(options, dict):
+            raise ValueError("Kilo config 'provider.ollama.options' must be an object")
+        options["baseURL"] = base_url.rstrip("/")
+        ollama.pop("baseURL", None)
+        ollama.pop("base_url", None)
 
         model_id = model.removeprefix("ollama/") if model.startswith("ollama/") else model
         data["model"] = f"ollama/{model_id}"

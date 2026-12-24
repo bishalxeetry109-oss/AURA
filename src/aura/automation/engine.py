@@ -447,6 +447,102 @@ class AutomationEngine:
         return f"Checkpoint created: {checkpoint_id}"
 
     def _run_agent_task(self, prompt: str, *, timeout: int) -> str:
-        if not prompt.strip():
+        """Run a prompt through the Kilo ACP agent and return its text output.
+
+        Previously this returned a fake success string because the in-house
+        runtime was removed. It now drives the same Kilo ACP client the chat
+        panel uses (writing the project Kilo config first so the local Ollama
+        base URL is placed where Kilo actually reads it). Any failure raises so
+        the automation step is reported as FAILED with a real error instead of
+        silently "succeeding" with a disabled message.
+        """
+        from aura.integrations.kilo_acp import (
+            AgentMessageDelta,
+            KiloACPClient,
+            RuntimeErrorEvent,
+        )
+        from aura.integrations.kilo_config import KiloConfigManager, default_project_config_path
+
+        root = self.state.workspace.root
+        if root is None:
+            raise RuntimeError("No workspace is open; open a folder before running an agent task.")
+        if not prompt or not prompt.strip():
             raise ValueError("Agent task prompt is empty.")
-        return "Agent runtime removed: agentic task execution is disabled."
+
+        ai = getattr(getattr(getattr(self.state, "model_manager", None), "config", None), "ai", None)
+        model = str(getattr(ai, "model_name", "") or "qwen2.5-coder:3b").strip()
+        base_url = str(getattr(ai, "base_url", "") or "").strip() or "http://127.0.0.1:11434"
+        if not model.startswith("ollama/"):
+            model = f"ollama/{model}"
+        if not base_url.rstrip("/").endswith("/v1"):
+            base_url = base_url.rstrip("/") + "/v1"
+
+        # Write the project Kilo config so ACP can reach the local model. Kilo
+        # reads provider.ollama.options.baseURL; a flat baseURL is ignored and
+        # every prompt fails with "Internal error: Invalid URL".
+        try:
+            KiloConfigManager(default_project_config_path(Path(root))).ensure_local_ollama(
+                model=model.removeprefix("ollama/"),
+                base_url=base_url,
+                tool_call=True,
+            )
+        except Exception:
+            pass  # non-fatal; ACP will surface a clear error if the config is unusable
+
+        chunks: list[str] = []
+        auth_errors: list[str] = []
+
+        def _on_event(event) -> None:
+            from aura.integrations.kilo_acp import ToolFailure
+
+            if isinstance(event, AgentMessageDelta):
+                chunks.append(event.text)
+            elif isinstance(event, RuntimeErrorEvent):
+                auth_errors.append(event.error.message)
+
+        # Prompt timeout: honor the action budget but never cut an agent turn
+        # below two minutes, which is the practical minimum for a tool loop.
+        prompt_timeout = max(120, int(timeout))
+        client = KiloACPClient(
+            startup_timeout=20.0,
+            request_timeout=120.0,
+            prompt_timeout=prompt_timeout,
+            on_event=_on_event,
+        )
+        try:
+            client.connect(str(root))
+            client.initialize()
+            session = client.create_session(
+                str(root),
+                mcp_servers=[
+                    {
+                        "name": "kali-ide-context",
+                        "command": sys.executable,
+                        "args": ["-m", "aura.integrations.ide_context_server", "--root", str(root)],
+                        "env": [],
+                    }
+                ],
+            )
+            session_id = str(session.get("sessionId", ""))
+            if session_id:
+                try:
+                    client.set_model(session_id, model)
+                except Exception:
+                    pass  # keep the session default if the model isn't selectable
+            result = client.send_prompt(session_id, prompt, timeout=prompt_timeout)
+            if auth_errors:
+                raise RuntimeError(f"Kilo agent error: {auth_errors[0]}")
+            if result.stop_reason not in ("end_turn", "max_tokens", "stop", "length"):
+                raise RuntimeError(f"Agent stopped abnormally: {result.stop_reason}")
+        except Exception as exc:
+            raise RuntimeError(f"Agent task failed: {type(exc).__name__}: {exc}") from exc
+        finally:
+            try:
+                client.shutdown()
+            except Exception:
+                pass
+
+        output = "".join(chunks).strip()
+        if not output:
+            raise RuntimeError("Agent produced no output.")
+        return output[:20000]

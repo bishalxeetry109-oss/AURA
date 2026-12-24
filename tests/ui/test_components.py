@@ -1,3 +1,6 @@
+import asyncio
+import threading
+
 import pytest
 
 try:
@@ -151,6 +154,19 @@ def test_settings_workspace_collects_only_active_preferences(qapp):
     workspace.close()
 
 
+def _pump_until(qapp, condition, timeout_ms=10000):
+    """Pump Qt events until ``condition()`` holds or timeout (worker results land)."""
+    from aura.ui.qt import QThreadPool
+
+    for _ in range(timeout_ms // 20):
+        qapp.processEvents()
+        QThreadPool.globalInstance().waitForDone(20)
+        qapp.processEvents()
+        if condition():
+            return True
+    return False
+
+
 def test_model_dialog_explains_when_ollama_has_no_installed_models(
     qapp, monkeypatch
 ):
@@ -169,9 +185,44 @@ def test_model_dialog_explains_when_ollama_has_no_installed_models(
 
     dialog._test_connection()
 
-    assert messages
+    assert _pump_until(qapp, lambda: bool(messages))
     assert messages[0][1] == "Ollama has no models"
     assert "ollama pull qwen2.5-coder:3b" in messages[0][2]
+    assert dialog.test_btn.isEnabled()
+    assert dialog._connection_test_worker is None
+    dialog.close()
+
+
+def test_model_dialog_connection_failure_reports_error_and_reenables(
+    qapp, monkeypatch
+):
+    dialog = ModelDialog(AppConfig())
+    errors = []
+    release = threading.Event()
+
+    async def boom(_self):
+        await asyncio.get_running_loop().run_in_executor(None, release.wait, 10)
+        raise RuntimeError("no provider")
+
+    monkeypatch.setattr(ModelManager, "list_models", boom)
+    monkeypatch.setattr(
+        QMessageBox,
+        "critical",
+        lambda *_args: errors.append(_args),
+    )
+
+    dialog._test_connection()
+
+    # The probe runs on a worker thread: _test_connection returns without
+    # blocking, the button is disabled while it is in flight.
+    assert dialog.test_btn.isEnabled() is False
+    assert dialog._connection_test_worker is not None
+    release.set()
+
+    assert _pump_until(qapp, lambda: bool(errors))
+    assert "RuntimeError" in errors[0][2]
+    assert dialog._connection_test_worker is None
+    assert dialog.test_btn.isEnabled()
     dialog.close()
 
 
@@ -193,3 +244,42 @@ def test_editor_tabs(qapp, tmp_path):
     assert tabs.count() == 1
     assert tabs.current_editor() is not None
     tabs.close()
+
+def test_model_dialog_runtime_refresh_updates_labels_off_gui_thread(qapp, monkeypatch):
+    from aura.ui.dialogs import model_dialog as md
+
+    class FakeStatus:
+        installed = True
+        version = "0.5.0"
+        api_reachable = True
+        models = ["m1", "m2"]
+        running_models = []
+        error = ""
+
+    class FakeMgr:
+        def __init__(self, base_url=None):
+            pass
+
+        def status(self):
+            return FakeStatus()
+
+    class FakeHW:
+        ram_total_bytes = 0
+        disk_free_bytes = 0
+        gpu_name = None
+        gpu_vram_bytes = 0
+        acceleration = "none"
+
+    monkeypatch.setattr(md, "OllamaRuntimeManager", FakeMgr)
+    monkeypatch.setattr(md, "detect_hardware", lambda: FakeHW())
+    monkeypatch.setattr(md, "recommend_profiles", lambda hw: [])
+
+    dialog = ModelDialog(AppConfig())
+    dialog._refresh_runtime()
+
+    assert _pump_until(qapp, lambda: "Installed: yes" in dialog.runtime_status.text())
+    assert "Version: 0.5.0" in dialog.runtime_status.text()
+    assert "Models installed: 2" in dialog.runtime_status.text()
+    assert dialog._runtime_check_worker is None
+    assert dialog.recommendations.count() == 0
+    dialog.close()

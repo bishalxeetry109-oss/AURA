@@ -6,6 +6,9 @@ from pathlib import Path
 
 from aura.automation.engine import AutomationEngine
 from aura.automation.models import ActionConfig, ActionType, TriggerConfig, TriggerType, Workflow
+import aura.integrations.kilo_acp as acp_mod
+from aura.integrations.kilo_acp import ACPPromptResult, AgentMessageDelta
+import aura.integrations.kilo_config as kc_mod
 
 
 class _Events:
@@ -116,3 +119,102 @@ def test_automation_command_runs_without_a_shell(tmp_path: Path) -> None:
 
     assert run.status.value == "completed"
     assert "hello" in run.steps[0].output.lower()
+
+
+class _NoopChange:
+    changed = False
+
+
+class _FakeKiloClient:
+    """Stand-in Kilo ACP client used by automation tests (no real kilo/ollama needed)."""
+
+    def __init__(self, *args, on_event=None, **kwargs):
+        self.calls: list[tuple] = []
+        self.on_event = on_event
+
+    def connect(self, cwd: str) -> None:
+        self.calls.append(("connect", cwd))
+
+    def initialize(self) -> None:
+        self.calls.append(("initialize",))
+
+    def create_session(self, cwd: str, *, mcp_servers=None) -> dict:
+        self.calls.append(("create_session", mcp_servers))
+        return {"sessionId": "agent-s1"}
+
+    def set_model(self, session_id: str, model_id: str) -> None:
+        self.calls.append(("set_model", model_id))
+
+    def send_prompt(self, session_id: str, prompt: str, *, timeout: float) -> ACPPromptResult:
+        self.calls.append(("send_prompt", prompt))
+        if self.on_event is not None:
+            self.on_event(AgentMessageDelta(session_id, prompt))
+        return ACPPromptResult(
+            session_id=session_id,
+            stop_reason="end_turn",
+            elapsed_seconds=0.1,
+            first_event_seconds=0.05,
+        )
+
+    def shutdown(self) -> None:
+        self.calls.append(("shutdown",))
+
+
+def test_run_agent_task_runs_real_agent_not_disabled_stub(
+    tmp_path: Path, monkeypatch
+) -> None:
+    seen: list[str] = []
+
+    class _Client(_FakeKiloClient):
+        def send_prompt(self, session_id: str, prompt: str, *, timeout: float) -> ACPPromptResult:
+            seen.append(prompt)
+            return super().send_prompt(session_id, prompt, timeout=timeout)
+
+    monkeypatch.setattr(acp_mod, "KiloACPClient", _Client)
+    monkeypatch.setattr(
+        kc_mod.KiloConfigManager, "ensure_local_ollama", lambda self, **kw: _NoopChange()
+    )
+
+    state = _State(tmp_path)
+    engine = AutomationEngine(state=state)
+    wf = Workflow(
+        name="Agent Task",
+        project_root=str(tmp_path),
+        trigger=TriggerConfig(type=TriggerType.MANUAL),
+        actions=[ActionConfig(type=ActionType.RUN_AGENT_TASK, prompt="write a function", timeout_seconds=120)],
+    )
+    engine.upsert_workflow(wf)
+    run = engine.run_workflow(wf)
+    assert run.status.value == "completed"
+    assert run.steps[0].status.value == "completed"
+    # It actually ran the agent instead of returning the disabled stub message.
+    assert "disabled" not in run.steps[0].output
+    assert run.steps[0].output == "write a function"
+    assert seen and seen[0] == "write a function"
+
+
+def test_run_agent_task_propagates_real_error(tmp_path: Path, monkeypatch) -> None:
+    class _BadClient(_FakeKiloClient):
+        def send_prompt(self, session_id: str, prompt: str, *, timeout: float) -> ACPPromptResult:
+            raise RuntimeError("connection refused")
+
+    monkeypatch.setattr(acp_mod, "KiloACPClient", _BadClient)
+    monkeypatch.setattr(
+        kc_mod.KiloConfigManager, "ensure_local_ollama", lambda self, **kw: _NoopChange()
+    )
+
+    state = _State(tmp_path)
+    engine = AutomationEngine(state=state)
+    wf = Workflow(
+        name="Agent Fail",
+        project_root=str(tmp_path),
+        trigger=TriggerConfig(type=TriggerType.MANUAL),
+        actions=[ActionConfig(type=ActionType.RUN_AGENT_TASK, prompt="boom", timeout_seconds=120)],
+    )
+    engine.upsert_workflow(wf)
+    run = engine.run_workflow(wf)
+    assert run.status.value == "failed"
+    assert run.steps[0].status.value == "failed"
+    # A real error surfaces; never the fake "disabled" success message.
+    assert "disabled" not in (run.steps[0].error or "")
+    assert "Agent task failed" in (run.steps[0].error or "")
