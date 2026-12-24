@@ -52,6 +52,26 @@ from aura.ui.qt import (
     QWidget,
     Signal,
 )
+from aura.ui.widgets.activity_panel import ActivityPanel
+from aura.ui.widgets.automation_panel import AutomationPanel
+from aura.ui.widgets.changes_panel import ChangesPanel
+from aura.ui.widgets.chat_panel import ChatPanel
+from aura.ui.widgets.checks_panel import ChecksPanel
+from aura.ui.widgets.command_palette import CommandPalette, QuickOpenDialog
+from aura.ui.widgets.context_sidebar import ContextSidebar
+from aura.ui.widgets.editor_tabs import EditorTabs
+from aura.ui.widgets.explorer_panel import TAB_FILES, TAB_GIT, TAB_SEARCH, ExplorerPanel
+from aura.ui.widgets.file_icons import ui_icon
+from aura.ui.widgets.git_panel import GitPanel
+from aura.ui.widgets.local_models_panel import LocalModelsPanel
+from aura.ui.widgets.output_panel import OutputPanel
+from aura.ui.widgets.preview_panel import PreviewPanel
+from aura.ui.widgets.project_explorer import ProjectExplorer
+from aura.ui.widgets.search_panel import SearchPanel
+from aura.ui.widgets.session_history import SessionHistoryPage
+from aura.ui.widgets.settings_workspace import SettingsWorkspace
+from aura.ui.widgets.spatial_map import SpatialArchitectureWidget
+from aura.ui.widgets.terminal_panel import TerminalPanel
 
 try:
     from PySide6.QtSvg import QSvgRenderer  # type: ignore
@@ -128,6 +148,7 @@ class _CommitMsgWorker(QRunnable):
             self.signals.failed.emit(f"{type(exc).__name__}: {exc}")
 
 
+
 class _InlineEditWorker(QRunnable):
     """One-shot LLM call that applies an instruction to a code selection."""
 
@@ -183,26 +204,6 @@ class _InlineEditWorker(QRunnable):
             self.signals.done.emit(cleaned)
         except Exception as exc:
             self.signals.failed.emit(f"{type(exc).__name__}: {exc}")
-from aura.ui.widgets.activity_panel import ActivityPanel
-from aura.ui.widgets.automation_panel import AutomationPanel
-from aura.ui.widgets.changes_panel import ChangesPanel
-from aura.ui.widgets.chat_panel import ChatPanel
-from aura.ui.widgets.checks_panel import ChecksPanel
-from aura.ui.widgets.command_palette import CommandPalette, QuickOpenDialog
-from aura.ui.widgets.context_sidebar import ContextSidebar
-from aura.ui.widgets.editor_tabs import EditorTabs
-from aura.ui.widgets.explorer_panel import TAB_FILES, TAB_GIT, TAB_SEARCH, ExplorerPanel
-from aura.ui.widgets.file_icons import ui_icon
-from aura.ui.widgets.git_panel import GitPanel
-from aura.ui.widgets.local_models_panel import LocalModelsPanel
-from aura.ui.widgets.output_panel import OutputPanel
-from aura.ui.widgets.preview_panel import PreviewPanel
-from aura.ui.widgets.project_explorer import ProjectExplorer
-from aura.ui.widgets.search_panel import SearchPanel
-from aura.ui.widgets.session_history import SessionHistoryPage
-from aura.ui.widgets.settings_workspace import SettingsWorkspace
-from aura.ui.widgets.spatial_map import SpatialArchitectureWidget
-from aura.ui.widgets.terminal_panel import TerminalPanel
 
 _PROVIDER_HEALTH_TIMEOUT_SECONDS = 8.0
 

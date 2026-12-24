@@ -3647,59 +3647,59 @@ QFrame#explorerEmpty {{
     background: transparent;
     border: none;
 }}
-QWidget#inlinePromptBar {
+QWidget#inlinePromptBar {{
     background: {t["surface"]};
     border: 1px solid {t["border_strong"]};
     border-radius: {r_md}px;
-}
-QLabel#inlinePromptKey {
+}}
+QLabel#inlinePromptKey {{
     color: {t["accent_soft"]};
     font-size: 8pt;
     font-weight: 600;
-}
-QLineEdit#inlinePromptInput {
+}}
+QLineEdit#inlinePromptInput {{
     background: transparent;
     border: none;
     color: {t["text"]};
     font-size: 10pt;
-}
-QWidget#inlineDiffPreview {
+}}
+QWidget#inlineDiffPreview {{
     background: {t["surface"]};
     border: 1px solid {t["border_strong"]};
     border-radius: {r_md}px;
-}
-QLabel#inlineDiffTitle {
+}}
+QLabel#inlineDiffTitle {{
     color: {t["text"]};
     font-size: 9pt;
     font-weight: 600;
-}
-QPlainTextEdit#inlineDiffView {
+}}
+QPlainTextEdit#inlineDiffView {{
     background: {t["editor_bg"]};
     border: 1px solid {t["border"]};
     border-radius: {r_sm}px;
     color: {t["text"]};
-}
-QPushButton#inlineAcceptButton {
+}}
+QPushButton#inlineAcceptButton {{
     background: {t["accent"]};
     color: #ffffff;
     border: none;
     border-radius: {r_sm}px;
     padding: 4px 14px;
     font-weight: 600;
-}
-QPushButton#inlineAcceptButton:hover {
+}}
+QPushButton#inlineAcceptButton:hover {{
     background: {t["accent_strong"]};
-}
-QPushButton#inlineRejectButton {
+}}
+QPushButton#inlineRejectButton {{
     background: transparent;
     color: {t["text_muted"]};
     border: 1px solid {t["border"]};
     border-radius: {r_sm}px;
     padding: 4px 14px;
-}
-QPushButton#inlineRejectButton:hover {
+}}
+QPushButton#inlineRejectButton:hover {{
     background: {t["surface_hover"]};
     color: {t["text"]};
-}
+}}
 {cyber_extra}
 """
