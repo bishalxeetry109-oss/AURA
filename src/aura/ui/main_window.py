@@ -126,6 +126,63 @@ class _CommitMsgWorker(QRunnable):
             self.signals.done.emit(message)
         except Exception as exc:
             self.signals.failed.emit(f"{type(exc).__name__}: {exc}")
+
+
+class _InlineEditWorker(QRunnable):
+    """One-shot LLM call that applies an instruction to a code selection."""
+
+    def __init__(self, base_url: str, model: str, api_key: str, instruction: str, code: str) -> None:
+        super().__init__()
+        self.base_url = base_url
+        self.model = model
+        self.api_key = api_key
+        self.instruction = instruction
+        self.code = code
+        self.signals = _CommitMsgWorkerSignals()
+
+    def run(self) -> None:  # noqa: N802 (Qt API)
+        try:
+            import httpx
+
+            prompt = (
+                "Apply this instruction to the code. Return ONLY the full "
+                "replacement code with no explanations and no markdown fences."
+                f"\n\nInstruction: {self.instruction}\n\nCurrent code:\n{self.code[:8000]}"
+            )
+            url = self.base_url.rstrip("/")
+            headers = {}
+            if self.api_key:
+                headers["Authorization"] = f"Bearer {self.api_key}"
+            if url.endswith("/v1") or "/v1/" in url or "api.openai.com" in url:
+                response = httpx.post(
+                    f"{url}/chat/completions",
+                    json={
+                        "model": self.model,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "max_tokens": 1200,
+                    },
+                    headers=headers,
+                    timeout=120,
+                )
+                result = response.json()["choices"][0]["message"]["content"]
+            else:
+                response = httpx.post(
+                    f"{url}/api/generate",
+                    json={"model": self.model, "prompt": prompt, "stream": False},
+                    timeout=180,
+                )
+                result = response.json().get("response", "")
+            cleaned = result.strip()
+            if cleaned.startswith(chr(96) * 3):
+                lines = cleaned.splitlines()
+                if lines and lines[0].startswith(chr(96) * 3):
+                    lines = lines[1:]
+                if lines and lines[-1].startswith(chr(96) * 3):
+                    lines = lines[:-1]
+                cleaned = chr(10).join(lines)
+            self.signals.done.emit(cleaned)
+        except Exception as exc:
+            self.signals.failed.emit(f"{type(exc).__name__}: {exc}")
 from aura.ui.widgets.activity_panel import ActivityPanel
 from aura.ui.widgets.automation_panel import AutomationPanel
 from aura.ui.widgets.changes_panel import ChangesPanel
@@ -2292,6 +2349,7 @@ class MainWindow(QMainWindow):
         self.editor_tabs.current_file_changed.connect(lambda _path: self._refresh_context())
         self.editor_tabs.current_file_changed.connect(self._update_lang_status)
         self.editor_tabs.ai_action_requested.connect(self._on_editor_ai_action)
+        self.editor_tabs.inline_edit_requested.connect(self._on_inline_edit)
         editor_b = self.editor_tabs_b
         editor_b.cursor_position_changed.connect(self._update_cursor_status)
         editor_b.diff_file_open_requested.connect(editor_b.open_file)
@@ -2300,6 +2358,7 @@ class MainWindow(QMainWindow):
         editor_b.current_file_changed.connect(lambda _path: self._refresh_context())
         editor_b.current_file_changed.connect(self._update_lang_status)
         editor_b.ai_action_requested.connect(self._on_editor_ai_action)
+        editor_b.inline_edit_requested.connect(self._on_inline_edit)
         self.explorer.file_deleted.connect(editor_b.handle_external_delete)
         self.chat_panel.code_insert_requested.connect(self._insert_code_into_editor)
         self.chat_panel.context_requested.connect(self._attach_workspace_context)
@@ -2519,6 +2578,41 @@ class MainWindow(QMainWindow):
     def _on_commit_message_failed(self, err: str) -> None:
         self.git_panel.ai_msg_btn.setEnabled(True)
         self.statusBar().showMessage(f"Commit message failed: {err}", 5000)
+
+    def _on_inline_edit(self, instruction: str, code: str) -> None:
+        """Run the Ctrl+K inline edit: model rewrites the selection in place."""
+        group = self.sender()
+        editor = None
+        if isinstance(group, EditorTabs):
+            editor = group.current_editor()
+        if editor is None:
+            editor = self.editor_tabs.current_editor()
+        ai = self.state.config_service.config.ai
+        base_url = str(getattr(ai, "base_url", "") or "")
+        model = str(getattr(ai, "model_name", "") or "")
+        api_key = str(getattr(ai, "api_key", "") or "")
+        if not base_url or not model:
+            self.statusBar().showMessage("Configure a model first (Tools: AI Model)", 4000)
+            return
+        self._inline_edit_editor = editor
+        self.statusBar().showMessage("AI edit: generating replacement\u2026", 3000)
+        worker = _InlineEditWorker(base_url, model, api_key, instruction, code)
+        worker.signals.done.connect(self._on_inline_edit_done)
+        worker.signals.failed.connect(self._on_inline_edit_failed)
+        QThreadPool.globalInstance().start(worker)
+
+    def _on_inline_edit_done(self, new_code: str) -> None:
+        editor = getattr(self, "_inline_edit_editor", None)
+        if editor is None:
+            return
+        if not new_code.strip():
+            self.statusBar().showMessage("AI edit: model returned nothing", 4000)
+            return
+        editor.show_inline_diff(new_code)
+        self.statusBar().showMessage("AI edit ready \u2014 Accept or Reject in the editor", 4000)
+
+    def _on_inline_edit_failed(self, err: str) -> None:
+        self.statusBar().showMessage(f"AI edit failed: {err}", 5000)
 
     def _show_changes_dock(self) -> None:
         """Agent changes run internally; surfaces a lightweight status note."""

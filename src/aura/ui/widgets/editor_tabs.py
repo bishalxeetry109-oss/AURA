@@ -141,6 +141,7 @@ class EditorTabs(QTabWidget):
     file_saved = Signal(str)
     file_closed = Signal(str)
     ai_action_requested = Signal(str, str, str)  # action, file_path, code
+    inline_edit_requested = Signal(str, str)  # instruction, selected code
     diff_file_open_requested = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -306,6 +307,7 @@ class EditorTabs(QTabWidget):
         editor.text_changed.connect(lambda e=editor: self._update_tab_title(e))
         editor.cursor_position_changed.connect(self.cursor_position_changed.emit)
         editor.ai_action_requested.connect(self.ai_action_requested.emit)
+        editor.inline_edit_requested.connect(self.inline_edit_requested.emit)
         editor.definition_reached.connect(self._on_definition_reached)
 
     def _apply_preferences(self, editor: CodeEditor) -> None:

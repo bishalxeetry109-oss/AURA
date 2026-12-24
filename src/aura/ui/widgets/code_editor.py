@@ -39,10 +39,109 @@ from aura.ui.qt import (
     Signal,
 )
 from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
+from aura.ui.widgets.diff_view import UnifiedDiffHighlighter
 from aura.ui.widgets.file_icons import file_icon, ui_icon
+
+try:
+    from PySide6.QtGui import QKeySequence, QShortcut  # type: ignore
+except Exception:  # pragma: no cover - PyQt6 fallback
+    try:
+        from PyQt6.QtGui import QKeySequence, QShortcut  # type: ignore
+    except Exception:
+        QShortcut = None  # type: ignore
+        QKeySequence = None  # type: ignore
 from aura.ui.widgets.highlighter import HAVE_PYGMENTS, PygmentsHighlighter
 
 MAX_HIGHLIGHT_BYTES = 2_000_000
+
+
+class _InlinePromptBar(QWidget):
+    """Cursor-style inline edit prompt, floating over the editor surface."""
+
+    submitted = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("inlinePromptBar")
+        self.setFixedHeight(36)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(10, 4, 10, 4)
+        row.setSpacing(8)
+        key = QLabel("Ctrl+K")
+        key.setObjectName("inlinePromptKey")
+        row.addWidget(key)
+        self.input = QLineEdit()
+        self.input.setObjectName("inlinePromptInput")
+        self.input.setPlaceholderText("Edit selection with AI\u2026  (Enter to run, Esc to cancel)")
+        self.input.returnPressed.connect(self._submit)
+        row.addWidget(self.input, 1)
+        self.hide()
+
+    def _submit(self) -> None:
+        text = self.input.text().strip()
+        if text:
+            self.submitted.emit(text)
+            self.input.clear()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        if event.key() == Qt.Key.Key_Escape:
+            self.hide()
+            return
+        super().keyPressEvent(event)
+
+
+class _InlineDiffPreview(QWidget):
+    """In-place unified diff of the AI edit, with Accept / Reject."""
+
+    accepted = Signal()
+    rejected = Signal()
+
+    def __init__(self, tokens: dict, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("inlineDiffPreview")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 6, 10, 8)
+        lay.setSpacing(6)
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        title = QLabel("AI edit")
+        title.setObjectName("inlineDiffTitle")
+        top.addWidget(title)
+        top.addStretch(1)
+        reject_btn = QPushButton("Reject")
+        reject_btn.setObjectName("inlineRejectButton")
+        reject_btn.clicked.connect(self.rejected.emit)
+        top.addWidget(reject_btn)
+        accept_btn = QPushButton("Accept")
+        accept_btn.setObjectName("inlineAcceptButton")
+        accept_btn.clicked.connect(self.accepted.emit)
+        top.addWidget(accept_btn)
+        lay.addLayout(top)
+        self.diff_view = QPlainTextEdit()
+        self.diff_view.setObjectName("inlineDiffView")
+        self.diff_view.setReadOnly(True)
+        self.diff_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.diff_view.setFixedHeight(190)
+        mono = QFont("JetBrains Mono", 9)
+        mono.setStyleHint(QFont.StyleHint.Monospace)
+        self.diff_view.setFont(mono)
+        self._highlighter = UnifiedDiffHighlighter(self.diff_view.document(), tokens)
+        lay.addWidget(self.diff_view)
+        self.hide()
+
+    def set_diff(self, diff_text: str) -> None:
+        self.diff_view.setPlainText(diff_text)
+        self._highlighter.rehighlight()
+
+    def set_tokens(self, tokens: dict) -> None:
+        self._highlighter.set_tokens(tokens)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        if event.key() == Qt.Key.Key_Escape:
+            self.rejected.emit()
+            return
+        super().keyPressEvent(event)
+
 
 PAIRS = {"(": ")", "[": "]", "{": "}", '"': '"', "'": "'"}
 
@@ -501,11 +600,87 @@ class CodeEditor(QWidget):
         if path:
             self.load(path)
 
+    inline_edit_requested = Signal(str, str)
+
+    # -- AI inline edit (Cursor Ctrl+K) -----------------------------------
+    def _ensure_inline_widgets(self) -> None:
+        if getattr(self, "_inline_prompt", None) is None:
+            self._inline_prompt = _InlinePromptBar(self)
+            self._inline_prompt.submitted.connect(self._on_inline_submit)
+        if getattr(self, "_inline_preview", None) is None:
+            self._inline_preview = _InlineDiffPreview(self._tokens, self)
+            self._inline_preview.accepted.connect(self._accept_inline_edit)
+            self._inline_preview.rejected.connect(self._dismiss_inline)
+        if getattr(self, "_inline_shortcut", None) is None and QShortcut is not None:
+            self._inline_shortcut = QShortcut(QKeySequence("Ctrl+K"), self)
+            self._inline_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+            self._inline_shortcut.activated.connect(self.show_inline_prompt)
+
+    def show_inline_prompt(self) -> None:
+        """Open the inline prompt anchored to the current selection."""
+        self._ensure_inline_widgets()
+        cursor = self.editor.textCursor()
+        if not cursor.hasSelection():
+            cursor.select(QTextCursor.SelectionType.LineUnderCursor)
+            self.editor.setTextCursor(cursor)
+        self._inline_anchor = (cursor.selectionStart(), cursor.selectionEnd())
+        self._inline_old = cursor.selectedText().replace(chr(0x2029), chr(10))
+        self._inline_preview.hide()
+        prompt = self._inline_prompt
+        prompt.resize(max(self.width() - 24, 280), prompt.height())
+        prompt.move(12, self.editor.y() + 6)
+        prompt.show()
+        prompt.raise_()
+        prompt.input.setFocus()
+        prompt.input.selectAll()
+
+    def _on_inline_submit(self, instruction: str) -> None:
+        self._inline_prompt.hide()
+        self.inline_edit_requested.emit(instruction, self._inline_old or "")
+
+    def show_inline_diff(self, new_text: str) -> None:
+        """Show the in-place unified diff for the pending AI edit."""
+        import difflib
+
+        self._ensure_inline_widgets()
+        self._inline_new = new_text
+        old_lines = (self._inline_old or "").splitlines() or [""]
+        new_lines = (new_text or "").splitlines() or [""]
+        diff = chr(10).join(
+            difflib.unified_diff(
+                old_lines, new_lines, fromfile="current", tofile="ai edit", lineterm=""
+            )
+        )
+        if not diff.strip():
+            self._dismiss_inline()
+            return
+        preview = self._inline_preview
+        preview.set_diff(diff)
+        preview.resize(max(self.width() - 24, 320), preview.sizeHint().height())
+        preview.move(12, self.editor.y() + 6)
+        preview.show()
+        preview.raise_()
+
+    def _accept_inline_edit(self) -> None:
+        start, end = getattr(self, "_inline_anchor", (0, 0))
+        cursor = self.editor.textCursor()
+        cursor.setPosition(start)
+        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        cursor.insertText(self._inline_new or "")
+        self._dismiss_inline()
+
+    def _dismiss_inline(self) -> None:
+        self._inline_preview.hide()
+        self._inline_prompt.hide()
+
     def apply_theme(self, tokens: dict) -> None:
         self._tokens = tokens
         self.editor.apply_theme(tokens)
         if self._highlighter is not None:
             self._highlighter.set_colors(tokens["syntax"])
+        preview = getattr(self, "_inline_preview", None)
+        if preview is not None:
+            preview.set_tokens(tokens)
 
     # -- construction --------------------------------------------------
     def _build_ui(self) -> None:
