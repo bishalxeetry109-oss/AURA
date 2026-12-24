@@ -105,7 +105,7 @@ def test_settings_workspace_saves_and_applies_preferences(qapp, tmp_path: Path) 
     assert ConfigService(state.config_service.path).load().editor.font_size == 15
 
     win._select_workspace("editor")
-    assert win.workspace_stack.currentWidget() is win.editor_tabs
+    assert win.workspace_stack.currentWidget() is win.editor_split_container
     win.close()
 
 
