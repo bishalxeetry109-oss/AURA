@@ -8,6 +8,7 @@ from aura.ui.qt import (
     QFileDialog,
     QFont,
     QHBoxLayout,
+    QLabel,
     QMenu,
     QMessageBox,
     QPlainTextEdit,
@@ -162,55 +163,6 @@ class EditorTabs(QTabWidget):
         self.currentChanged.connect(lambda _i: self._update_welcome())
         self._build_welcome_overlay()
         self.currentChanged.connect(lambda _i: self._update_welcome())
-
-    def _build_welcome_overlay(self) -> None:
-        """Cursor-style empty-state pane shown when no tabs are open."""
-        from aura.branding import APP_DISPLAY_NAME
-
-        bs = chr(92)  # single backslash, keeps the shortcut literal intact
-        self._welcome = QWidget(self)
-        self._welcome.setObjectName("welcomeOverlay")
-        lay = QVBoxLayout(self._welcome)
-        lay.setContentsMargins(24, 24, 24, 24)
-        lay.addStretch(1)
-
-        logo = QLabel("K")
-        logo.setObjectName("welcomeLogo")
-        logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lay.addWidget(logo)
-
-        title = QLabel(APP_DISPLAY_NAME)
-        title.setObjectName("welcomeTitle")
-        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lay.addWidget(title)
-
-        items = QLabel(
-            "Open Folder \u2014 Ctrl+Shift+O\n"
-            "Open File \u2014 Ctrl+O\n"
-            "New File \u2014 Ctrl+N\n"
-            "Command Palette \u2014 Ctrl+K\n"
-            "Split Editor \u2014 Ctrl+" + bs
-        )
-        items.setObjectName("welcomeItem")
-        items.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lay.addWidget(items)
-
-        lay.addStretch(1)
-        self._welcome.hide()
-        self._update_welcome()
-
-    def _update_welcome(self) -> None:
-        """Show the welcome pane only when the last tab is closed."""
-        welcome = getattr(self, "_welcome", None)
-        if welcome is not None:
-            welcome.setVisible(self.count() == 0)
-            welcome.raise_()
-
-    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt API)
-        super().resizeEvent(event)
-        welcome = getattr(self, "_welcome", None)
-        if welcome is not None:
-            welcome.setGeometry(self.rect())
 
     def _build_welcome_overlay(self) -> None:
         """Cursor-style empty-state pane shown when no tabs are open."""

@@ -3531,78 +3531,78 @@ QLabel#welcomeItem {{
    Sidebar (Explorer) — Cursor-flat override
    Flat surfaces, no cards, compact rows, text-only chrome
    ====================================================== */
-QWidget#explorerPanel {
+QWidget#explorerPanel {{
     background: {t["sidebar"]};
     border: none;
-}
+}}
 /* Workspace header: flat strip, no card box */
-QFrame#projectSelector {
+QFrame#projectSelector {{
     background: transparent;
     border: none;
     border-bottom: 1px solid {t["border_subtle"]};
     border-radius: 0;
     padding: 2px 0;
-}
-QFrame#projectSelector:hover {
+}}
+QFrame#projectSelector:hover {{
     background: {t["surface_alt"]};
-}
-QLabel#projectSelectorIcon {
+}}
+QLabel#projectSelectorIcon {{
     background: transparent;
     border: none;
-}
-QLabel#projectSelectorName {
+}}
+QLabel#projectSelectorName {{
     color: {t["text"]};
     font-size: 9pt;
     font-weight: 600;
     background: transparent;
-}
-QLabel#projectSelectorPath {
+}}
+QLabel#projectSelectorPath {{
     color: {t["text_faint"]};
     font-size: 7.5pt;
     background: transparent;
-}
+}}
 /* View switcher: transparent strip under the header */
-QWidget#explorerTabRow {
+QWidget#explorerTabRow {{
     background: transparent;
     border: none;
-}
-QToolButton#explorerTabButton {
+}}
+QToolButton#explorerTabButton {{
     background: transparent;
     color: {t["text_faint"]};
     border: none;
     border-radius: {r_sm}px;
     padding: 4px;
-}
-QToolButton#explorerTabButton:hover {
+}}
+QToolButton#explorerTabButton:hover {{
     background: {t["surface_hover"]};
     color: {t["text"]};
-}
-QToolButton#explorerTabButton:checked {
+}}
+QToolButton#explorerTabButton:checked {{
     background: {t["surface_hover"]};
     color: {t["accent_soft"]};
-}
+}}
 /* Action bar + buttons: quiet, hover-only */
-QWidget#explorerActionBar {
+QWidget#explorerActionBar {{
     background: transparent;
     border: none;
-}
-QToolButton#explorerActionButton {
+}}
+QToolButton#explorerActionButton {{
     background: transparent;
     color: {t["text_faint"]};
     border: none;
     border-radius: {r_sm}px;
     padding: 2px;
-}
-QToolButton#explorerActionButton:hover {
+}}
+QToolButton#explorerActionButton:hover {{
     background: {t["surface_hover"]};
     color: {t["text"]};
-}
+}}
 /* Filter box: invisible chrome until focus */
-QWidget#explorerFilterBar {
+QWidget#explorerFilterBar {{
     background: transparent;
     border: none;
-}
-QLineEdit#searchBar {
+}}
+QLineEdit#searchBar {{
     background: transparent;
     color: {t["text"]};
     border: 1px solid transparent;
@@ -3610,42 +3610,42 @@ QLineEdit#searchBar {
     border-radius: 0;
     padding: 3px 6px;
     font-size: 8.5pt;
-}
-QLineEdit#searchBar:focus {
+}}
+QLineEdit#searchBar:focus {{
     border-bottom: 1px solid {t["accent"]};
     background: {t["surface_recessed"]};
-}
+}}
 /* File tree: full-bleed rows on the sidebar surface */
-QTreeView#explorerTree {
+QTreeView#explorerTree {{
     background: {t["sidebar"]};
     border: none;
     outline: none;
     padding-top: 2px;
-}
-QTreeView#explorerTree::item {
+}}
+QTreeView#explorerTree::item {{
     background: transparent;
     color: {t["text_muted"]};
     border: none;
     border-radius: {r_sm}px;
     margin: 0 6px;
     padding: 2px 4px;
-}
-QTreeView#explorerTree::item:hover {
+}}
+QTreeView#explorerTree::item:hover {{
     background: {t["surface_hover"]};
     color: {t["text"]};
-}
-QTreeView#explorerTree::item:selected {
+}}
+QTreeView#explorerTree::item:selected {{
     background: {t["surface_alt"]};
     color: {t["text"]};
-}
-QTreeView#explorerTree::branch {
+}}
+QTreeView#explorerTree::branch {{
     background: transparent;
     border: none;
-}
+}}
 /* Empty state: flat, no boxed card */
-QFrame#explorerEmpty {
+QFrame#explorerEmpty {{
     background: transparent;
     border: none;
-}
+}}
 {cyber_extra}
 """

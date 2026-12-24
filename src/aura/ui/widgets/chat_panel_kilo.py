@@ -303,6 +303,7 @@ class ChatPanelKiloMixin:
         keep_alive = str(getattr(ai, "ollama_keep_alive", "30m") or "30m")
         change = manager.ensure_local_ollama(
             model=model_name,
+            small_model=model_name,
             base_url=self._ollama_v1_base_url(),
             context=context,
             output=output,

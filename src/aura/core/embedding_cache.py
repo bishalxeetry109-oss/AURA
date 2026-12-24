@@ -142,7 +142,15 @@ class EmbeddingCache:
         self.chunk_lines = max(5, chunk_lines)
         self.dim = dim
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        # WAL + a real busy timeout: this store is opened from the context
+        # server, index workers and tests at once, and the default rollback
+        # journal fails fast with "database is locked".
+        self._conn = sqlite3.connect(str(self.db_path), timeout=30.0, check_same_thread=False)
+        try:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA busy_timeout=30000")
+        except sqlite3.Error:
+            pass
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(_SCHEMA)

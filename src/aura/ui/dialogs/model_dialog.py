@@ -488,6 +488,7 @@ class ModelDialog(QDialog):
             mgr = KiloConfigManager(cfg_path)
             change = mgr.ensure_local_ollama(
                 model=model,
+                small_model=model,
                 base_url=base_v1,
                 context=int(self.ollama_context.value()),
                 output=int(self.ollama_output.value()),
@@ -711,6 +712,7 @@ class ModelDialog(QDialog):
             mgr = KiloConfigManager(cfg_path)
             change = mgr.ensure_local_ollama(
                 model=model,
+                small_model=model,
                 base_url=base_v1,
                 context=int(self.ollama_context.value()),
                 output=int(self.ollama_output.value()),
