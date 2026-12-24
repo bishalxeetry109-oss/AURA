@@ -1303,16 +1303,30 @@ QLabel#breadcrumbFile {{
 }}
 
 /* Editor tabs sit on the editor surface, like VS Code */
-QTabWidget#editorTabs QTabBar, QTabWidget#editorTabsB QTabBar {{
+QTabWidget#editorTabs::pane, QTabWidget#editorTabsB::pane {{
+    border: none;
     background: {t["editor_bg"]};
 }}
-QTabWidget#editorTabs QTabBar::tab, QTabWidget#editorTabsB QTabBar::tab {{
-    padding: 5px 10px 4px 10px;
+QTabWidget#editorTabs QTabBar, QTabWidget#editorTabsB QTabBar {{
+    background: {t["sidebar"]};
 }}
-QTabBar::tab:selected {{
-    background: {t["surface_alt"]};
+QTabWidget#editorTabs QTabBar::tab, QTabWidget#editorTabsB QTabBar::tab {{
+    background: {t["sidebar"]};
+    color: {t["text_muted"]};
+    border: none;
+    border-top: 1px solid transparent;
+    padding: 6px 12px 5px 12px;
+}}
+QTabWidget#editorTabs QTabBar::tab:hover:!selected, QTabWidget#editorTabsB QTabBar::tab:hover:!selected {{
     color: {t["text"]};
-    border-bottom: 2px solid {t["accent"]};
+}}
+QTabBar#editorTabBar::tab:selected {{
+    background: {t["editor_bg"]};
+}}
+QTabWidget#editorTabs QTabBar::tab:selected, QTabWidget#editorTabsB QTabBar::tab:selected {{
+    background: {t["editor_bg"]};
+    color: {t["text"]};
+    border-top: 1px solid {t["border"]};
     font-weight: 600;
 }}
 QTabBar::tab:hover:!selected {{
@@ -3453,6 +3467,7 @@ QToolButton#dockTitleButton:hover {{
     background: {t["surface_hover"]};
     color: {t["text"]};
 }}
+QToolButton#splitOpenButton,
 QToolButton#splitCloseButton {{
     background: transparent;
     color: {t["text_faint"]};
@@ -3461,6 +3476,7 @@ QToolButton#splitCloseButton {{
     font-size: 8pt;
     padding: 1px 4px;
 }}
+QToolButton#splitOpenButton:hover,
 QToolButton#splitCloseButton:hover {{
     background: {t["surface_hover"]};
     color: {t["text"]};

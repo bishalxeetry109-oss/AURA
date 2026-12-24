@@ -651,6 +651,19 @@ class MainWindow(QMainWindow):
 
     def _build_widgets(self) -> None:
         self.editor_tabs = EditorTabs(self)
+        split_btn = QToolButton(self.editor_tabs)
+        split_btn.setObjectName("splitOpenButton")
+        split_btn.setToolTip("Split editor (Ctrl+\\)")
+        split_btn.setAutoRaise(True)
+        split_btn.setFixedSize(20, 20)
+        split_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        split_btn.clicked.connect(self._toggle_split_editor)
+        split_icon = ui_icon("split", self._rail_icon_color(), size=14)
+        if not split_icon.isNull():
+            split_btn.setIcon(split_icon)
+        else:
+            split_btn.setText(chr(0x25EB))
+        self.editor_tabs.setCornerWidget(split_btn, Qt.Corner.TopRightCorner)
         self.settings_workspace = SettingsWorkspace(
             self.state.config_service.config,
             self,
