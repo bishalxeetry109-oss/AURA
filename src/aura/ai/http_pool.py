@@ -26,6 +26,43 @@ _LIMITS = httpx.Limits(
 )
 
 
+async def close_loop_clients() -> None:
+    """Close every pooled client bound to the running loop.
+
+    Entries are keyed by event loop; a caller that drives one request with
+    ``asyncio.run()`` creates a fresh loop, so without this the sockets of the
+    dead loop are only released at GC (``ResourceWarning: unclosed transport``).
+    """
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    per_loop = _clients.pop(loop, None)
+    if not per_loop:
+        return
+    for client in per_loop.values():
+        try:
+            await client.aclose()
+        except Exception:
+            pass
+
+
+def run_async(coro):
+    """``asyncio.run`` that also closes this loop's pooled HTTP clients.
+
+    Use for one-shot calls from a worker thread: the loop only lives for this
+    call, so its connection pool must not outlive it.
+    """
+
+    async def _wrapped():
+        try:
+            return await coro
+        finally:
+            await close_loop_clients()
+
+    return asyncio.run(_wrapped())
+
+
 def get_client(base_url: str, timeout: float) -> httpx.AsyncClient:
     """Return a pooled AsyncClient for this loop + endpoint.
 

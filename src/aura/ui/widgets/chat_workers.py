@@ -1,0 +1,489 @@
+"""Background workers for the chat panel: verification, agents, symbol/embedding
+indexing and the Kilo ACP worker.
+
+Split out of ``chat_panel.py`` (which re-exports these names for backwards
+compatibility). No panel/widget code lives here: workers talk to the GUI only
+through signals.
+"""
+from __future__ import annotations
+
+import os
+import shlex
+import subprocess
+import threading
+import time
+from collections.abc import Callable
+
+from aura.ai.providers.ollama import OllamaProvider
+from aura.core.permissions import decide_kilo_permission, is_blocked, kilo_command_text
+from aura.integrations.kilo_acp import ACPEvent, ACPUnsupportedOperation, KiloACPClient, PermissionRequest
+from aura.integrations.kilo_cli import KiloCLI, KiloStatus
+from aura.ui.qt import (
+    QObject,
+    QRunnable,
+    QThread,
+    Signal,
+)
+
+
+class _VerifyWorker(QThread):
+    """Runs auto-verify targeted tests off the GUI thread.
+
+    Uses the warm test daemon when available (reuses a persistent pytest
+    worker) and falls back to a cold subprocess otherwise.
+    """
+
+    finished_with_result = Signal(int, str, str)  # exit code, command, output tail
+
+    def __init__(
+        self,
+        command: str,
+        cwd: str,
+        targets: list[str] | None = None,
+        use_daemon: bool = True,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._command = command
+        self._cwd = cwd
+        self._targets = targets or []
+        self._use_daemon = use_daemon
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:  # noqa: D102 (QThread API)
+        code, output = -1, ""
+        if self._targets and self._use_daemon:
+            try:
+                from aura.core.test_daemon import get_daemon
+
+                code, output = get_daemon().run(self._targets, self._cwd)
+            except Exception:
+                code, output = -1, ""
+        if (code == -1 or not self._targets) and not self._cancelled:
+            try:
+                argv = shlex.split(self._command, posix=os.name != "nt")
+                proc = subprocess.Popen(
+                    argv,
+                    cwd=self._cwd or None,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                deadline = time.monotonic() + 600
+                while proc.poll() is None:
+                    if self._cancelled or time.monotonic() > deadline:
+                        proc.kill()
+                        break
+                    time.sleep(0.05)
+                out, err = proc.communicate()
+                output = (out or "") + (("\n" + err) if err else "")
+                code = -999 if self._cancelled else proc.returncode
+            except (OSError, ValueError) as exc:
+                output, code = f"{type(exc).__name__}: {exc}", -1
+        if self._cancelled and code != -999:
+            code, output = -999, "[verify cancelled]"
+        self.finished_with_result.emit(code, self._command, output[-20000:])
+class _BackgroundAgentWorker(QThread):
+    """Runs ``kilo run`` in its own process for a parallel background agent.
+
+    Each worker owns a private ``KiloCLI`` instance, so concurrent runs never
+    share a subprocess or an ACP session — true parallelism alongside the
+    main chat agent.
+    """
+
+    line = Signal(str)
+    finished_run = Signal(int)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        prompt: str,
+        *,
+        model: str,
+        cwd: str,
+        auto_approve: bool,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._cli = KiloCLI()
+        self._prompt = prompt
+        self._model = model
+        self._cwd = cwd
+        self._auto_approve = auto_approve
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+        self._cli.terminate_current()
+
+    def run(self) -> None:  # noqa: D102 (QThread API)
+        try:
+            code = self._cli.run_stream(
+                self._prompt,
+                model=self._model,
+                cwd=self._cwd or None,
+                auto_approve=self._auto_approve,
+                on_line=self.line.emit,
+                cancelled=lambda: self._cancelled,
+            )
+            self.finished_run.emit(code)
+        except Exception as exc:
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
+class _SymbolIndexSignals(QObject):
+    ready = Signal(object)
+class _SymbolIndexWorker(QRunnable):
+    """Builds/refreshes the symbol index off the GUI thread."""
+
+    def __init__(self, root: str) -> None:
+        super().__init__()
+        self._root = root
+        self.signals = _SymbolIndexSignals()
+
+    def run(self) -> None:
+        index = None
+        try:
+            from aura.core.config import data_dir
+            from aura.core.symbol_index import SymbolIndex
+
+            index = SymbolIndex(data_dir() / "symbols.db")
+            index.index_merkle(self._root)
+        except Exception:
+            index = None
+        self.signals.ready.emit(index)
+class _EmbeddingIndexSignals(QObject):
+    ready = Signal(object)
+class _EmbeddingIndexWorker(QRunnable):
+    """Builds/refreshes the embedding cache off the GUI thread."""
+
+    def __init__(self, root: str) -> None:
+        super().__init__()
+        self._root = root
+        self.signals = _EmbeddingIndexSignals()
+
+    def run(self) -> None:
+        cache = None
+        try:
+            from aura.core.config import AppConfig, data_dir
+            from aura.core.embedding_cache import get_embedding_cache
+
+            cfg = AppConfig()
+            embed_model = getattr(cfg.ai, "embed_model", "") or ""
+            chunk_lines = getattr(cfg.ai, "embed_chunk_lines", 40) or 40
+            cache = get_embedding_cache(
+                self._root,
+                model=embed_model,
+                chunk_lines=chunk_lines,
+                data_dir=data_dir(),
+            )
+            cache.index_project(self._root)
+        except Exception:
+            cache = None
+        try:
+            self.signals.ready.emit(cache)
+        except RuntimeError:
+            pass  # panel (signal source) was deleted while indexing
+class KiloWorker(QObject):
+    """Runs one Kilo turn without blocking the GUI thread.
+
+    Uses a plain threading.Thread instead of QThread: on Windows, QThread
+    + subprocess.Popen hangs on send_prompt (the child's stdout pipe never
+    delivers data to the transport's read loop). threading.Thread avoids
+    that conflict while still keeping signals QueuedConnection to the GUI.
+    """
+
+    line = Signal(str)
+    event = Signal(object)
+    status = Signal(str)
+    runtime_info = Signal(object)
+    client_ready = Signal(object)
+    session_ready = Signal(str, str, object)
+    prompt_started = Signal()
+    permission_requested = Signal(object)
+    permission_decided = Signal(object, str)
+    finished_ok = Signal(int, str, str)
+    failed = Signal(str)
+    finished = Signal()
+
+    def __init__(
+        self,
+        cli: KiloCLI,
+        client: KiloACPClient | None,
+        prompt: str,
+        model: str,
+        cwd: str,
+        session_id: str = "",
+        replay_history: bool = False,
+        auto_approve: bool = False,
+        approval_mode: str = "",
+        approval_auto_tools: tuple[str, ...] = (),
+        approval_deny_patterns: tuple[str, ...] | None = None,
+        legacy: bool = False,
+        deferred: object | None = None,
+        raw_prompt: str = "",
+        event_sink: Callable[[ACPEvent], None] | None = None,
+        mcp_servers: list[dict] | None = None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.cli = cli
+        self.client = client
+        self.prompt = prompt
+        self.model = model
+        self.cwd = cwd
+        self.session_id = session_id
+        self.replay_history = replay_history
+        self.auto_approve = auto_approve
+        self.approval_mode = approval_mode
+        self.approval_auto_tools = tuple(approval_auto_tools or ())
+        self.approval_deny_patterns = list(approval_deny_patterns) if approval_deny_patterns else None
+        self.legacy = legacy
+        self.deferred = deferred
+        self.raw_prompt = raw_prompt or prompt
+        self.event_sink = event_sink
+        self.mcp_servers = list(mcp_servers or [])
+        self._cancelled = False
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        """Launch the worker on a daemon thread (QThread.start() equivalent).
+
+        Kept for callers/tests that expect the QThread-style API. The thread
+        is a plain Python thread because QThread+subprocess hangs on Windows.
+        """
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(target=self.run, daemon=True, name="kilo-worker")
+        self._thread.start()
+
+    def isRunning(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def wait(self, timeout: int | None = None) -> bool:
+        if self._thread is None:
+            return True
+        return self._thread.join(timeout) is None
+
+    def cancel(self) -> None:
+        self._cancelled = True
+        if self.legacy:
+            self.cli.cancel_current()
+        elif self.client is not None:
+            self.client.cancel_prompt()
+
+    def resolve_permission(self, request_id: int | str, option_id: str | None) -> None:
+        if self.client is None:
+            raise RuntimeError("Kilo ACP client is not available for the permission response")
+        self.client.resolve_permission(request_id, option_id)
+
+    def _forward_event(self, event: ACPEvent) -> None:
+        if not isinstance(event, PermissionRequest):
+            self.event.emit(event)
+
+    def _request_permission(self, request: PermissionRequest) -> None:
+        # Per-command policy first (config approval mode), then the legacy
+        # all-or-nothing auto-approve checkbox, otherwise ask the user.
+        decision = "ask"
+        if self.approval_mode:
+            decision = decide_kilo_permission(
+                self.approval_mode,
+                request.tool_call,
+                auto_approve_tools=self.approval_auto_tools,
+                deny_patterns=self.approval_deny_patterns,
+            )
+        elif self.auto_approve:
+            blocked_text = kilo_command_text(request.tool_call) or request.title
+            decision = "deny" if is_blocked(blocked_text, self.approval_deny_patterns) else "allow"
+
+        if decision == "ask":
+            self.permission_requested.emit(request)
+            return
+
+        preferred = ("allow_once", "allow_always") if decision == "allow" else ("reject_once", "reject_always")
+        option = next(
+            (item for kind in preferred if (item := next((o for o in request.options if o.kind == kind), None))),
+            None,
+        )
+        selected = option.option_id if option is not None else None
+        if self.client is None:
+            raise RuntimeError("Kilo ACP client is not available for the permission response")
+        if option is None:
+            # No suitable option offered: fall back to asking the user.
+            self.permission_requested.emit(request)
+            return
+        self.client.resolve_permission(request.request_id, selected)
+        verb = "Auto-approved" if decision == "allow" else "Auto-denied"
+        self.status.emit(f"{verb} ({decision}): {request.title}")
+        self.permission_decided.emit(request, selected or "")
+
+    def run(self) -> None:
+        try:
+            if self.legacy:
+                code = self.cli.run_stream(
+                    self.prompt,
+                    model=self.model,
+                    cwd=self.cwd or None,
+                    auto_approve=self.auto_approve,
+                    on_line=self.line.emit,
+                    cancelled=lambda: self._cancelled,
+                )
+                self.finished_ok.emit(code, "", f"legacy CLI exit code {code}")
+                return
+            client = self.client or KiloACPClient()
+            self.client = client
+            client.on_event = self.event_sink or self._forward_event
+            client.on_permission = self._request_permission
+            if not client.connected:
+                client.connect(self.cwd)
+            capabilities = client.get_capabilities() if client.initialized else client.initialize()
+            auth_result = client.get_auth_status() if capabilities.auth_status else None
+            auth_status = client.auth_status
+            if auth_result is not None and auth_status == "unknown":
+                auth_status = "status returned"
+            self.runtime_info.emit(
+                {
+                    "version": capabilities.runtime_version,
+                    "protocol_version": capabilities.protocol_version,
+                    "auth_status": auth_status,
+                    "auth_methods": capabilities.auth_methods,
+                }
+            )
+            self.client_ready.emit(client)
+            if self._cancelled:
+                self.finished_ok.emit(1, self.session_id, "cancelled")
+                return
+            if self.session_id:
+                session = client.load_session(
+                    self.session_id,
+                    self.cwd,
+                    replay_events=self.replay_history,
+                    mcp_servers=self.mcp_servers,
+                )
+                active_session_id = self.session_id
+            else:
+                session = client.create_session(self.cwd, mcp_servers=self.mcp_servers)
+                active_session_id = str(session.get("sessionId", ""))
+            if self.model:
+                try:
+                    session = client.set_model(active_session_id, self.model)
+                except ACPUnsupportedOperation as exc:
+                    self.status.emit(str(exc))
+            self.session_ready.emit(
+                active_session_id,
+                capabilities.runtime_version,
+                session,
+            )
+            if self._cancelled:
+                self.finished_ok.emit(1, active_session_id, "cancelled")
+                return
+            if self.deferred is not None:
+                # Enhancement overlapped with the session setup above; swap the
+                # raw prompt tail for the rewrite before dispatching (bounded
+                # wait, falls back to the raw prompt on timeout/failure).
+                self.prompt = self.deferred.apply_to(self.prompt, self.raw_prompt)
+            self.prompt_started.emit()
+            result = client.send_prompt(active_session_id, self.prompt)
+            self.finished_ok.emit(result.exit_code, result.session_id, result.stop_reason)
+        except Exception as exc:
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
+        finally:
+            if self.client is not None:
+                # on_event stays owned by the panel: control calls such as
+                # session replay must stream their events through the same sink.
+                self.client.on_permission = None
+            self.finished.emit()
+class KiloDiscoveryWorker(QThread):
+    """Runs Kilo availability/model probes outside the Qt GUI thread."""
+
+    completed = Signal(object, object, object, str)
+
+    def __init__(self, cli: KiloCLI, *, include_all_models: bool = True, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.cli = cli
+        self.include_all_models = include_all_models
+        self.extra_models: list[str] = []
+
+    def run(self) -> None:
+        try:
+            status = self.cli.status(timeout=5)
+            models = self.cli.free_models(timeout=10) if status.available else []
+            self.extra_models = []
+            if status.available and self.include_all_models:
+                try:
+                    all_models = self.cli.available_models(timeout=10)
+                    known = set(models)
+                    self.extra_models = [m for m in all_models if m not in known and not m.startswith("ollama/")]
+                except Exception:
+                    self.extra_models = []
+            ollama_error = ""
+            ollama_models: list[str] = []
+            try:
+                from aura.ai.http_pool import run_async
+
+                available = run_async(OllamaProvider().list_models())
+                ollama_models = [f"ollama/{model.id}" for model in available]
+            except Exception as exc:
+                ollama_error = f"{type(exc).__name__}: {exc}"
+            self.completed.emit(status, models, ollama_models, ollama_error)
+        except Exception as exc:
+            self.completed.emit(
+                KiloStatus(False, error=f"{type(exc).__name__}: {exc}"),
+                [],
+                [],
+                "",
+            )
+class _KiloConnectWorker(QThread):
+    """Establish and initialize the Kilo ACP connection off the GUI thread.
+
+    ``connect`` spawns the Kilo subprocess and ``initialize`` performs a
+    blocking JSON-RPC handshake bounded by ``KiloACPClient.startup_timeout``.
+    Both used to run on the GUI thread, so the window froze on every cold send.
+    The transport is Future/thread based, so driving the client from a worker
+    thread is safe.
+    """
+
+    connected = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, client, cwd: str, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._client = client
+        self._cwd = cwd
+
+    def run(self) -> None:
+        try:
+            if not self._client.connected:
+                self._client.connect(self._cwd)
+            if not self._client.initialized:
+                self._client.initialize()
+        except Exception as exc:
+            try:
+                self._client.shutdown()
+            except Exception:
+                pass
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
+            return
+        self.connected.emit(self._client)
+
+
+class _KiloControlWorker(QThread):
+    """Executes non-prompt ACP control calls (fork/close/set_mode) off the UI thread."""
+
+    completed = Signal(str, object)
+    failed = Signal(str, str)
+
+    def __init__(self, action: str, fn, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.action = action
+        self.fn = fn
+
+    def run(self) -> None:
+        try:
+            result = self.fn()
+            self.completed.emit(self.action, result)
+        except Exception as exc:
+            self.failed.emit(self.action, f"{type(exc).__name__}: {exc}")

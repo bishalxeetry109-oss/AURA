@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Any
 
 from aura.ai.model_catalog import recommend_profiles
 from aura.ai.model_manager import ModelManager
@@ -32,12 +35,182 @@ from aura.ui.qt import (
     QListWidget,
     QListWidgetItem,
     QMessageBox,
+    QObject,
     QPushButton,
+    QRunnable,
     QScrollArea,
     QSpinBox,
+    QThreadPool,
     QVBoxLayout,
     QWidget,
+    Signal,
 )
+
+_CONNECTION_TEST_TIMEOUT_SECONDS = 15.0
+
+
+class _ConnectionTestSignals(QObject):
+    completed = Signal(bool, str, list)
+
+
+class _ConnectionTestWorker(QRunnable):
+    """Probe the provider's ``list_models`` off the GUI thread.
+
+    Mirrors main_window's ``_ProviderHealthWorker``: ``asyncio.run`` must
+    never execute on the GUI thread, or the whole dialog freezes while a
+    cold/slow endpoint answers.
+    """
+
+    def __init__(self, list_models: Callable[[], Awaitable[list[Any]]]) -> None:
+        super().__init__()
+        self._list_models = list_models
+        self.signals = _ConnectionTestSignals()
+        self._cancelled = False
+        self._signal_lock = threading.Lock()
+
+    def cancel(self) -> None:
+        with self._signal_lock:
+            self._cancelled = True
+
+    def run(self) -> None:
+        from aura.ai.http_pool import run_async
+        from aura.ai.model_manager import ModelConnectionError
+
+        models: list[Any] = []
+        try:
+            models = run_async(
+                asyncio.wait_for(
+                    self._list_models(),
+                    timeout=_CONNECTION_TEST_TIMEOUT_SECONDS,
+                )
+            )
+            result = (True, f"Found {len(models)} model(s)", models)
+        except ModelConnectionError as exc:
+            result = (False, str(exc), [])
+        except TimeoutError:
+            result = (
+                False,
+                f"Connection test timed out after {_CONNECTION_TEST_TIMEOUT_SECONDS:g} seconds",
+                [],
+            )
+        except Exception as exc:
+            result = (False, f"{type(exc).__name__}: {exc}", [])
+        with self._signal_lock:
+            if not self._cancelled:
+                try:
+                    self.signals.completed.emit(*result)
+                except RuntimeError:
+                    pass  # dialog (signal source) was deleted mid-test
+
+
+class _RuntimeCheckSignals(QObject):
+    completed = Signal(str, str, str, str, list)
+
+
+class _RuntimeCheckWorker(QRunnable):
+    """Gather Ollama runtime status, Kilo labels and hardware info off the GUI thread.
+
+    ``OllamaRuntimeManager.status()`` probes the local API and ``detect_hardware()``
+    can take hundreds of milliseconds on Windows; both would freeze the dialog
+    when run on the GUI thread. The worker emits plain strings/lists and the
+    dialog paints them in ``_on_runtime_check_result``.
+    """
+
+    def __init__(self, base_url: str, project_root: Path | None, expected_model: str) -> None:
+        super().__init__()
+        self._base_url = base_url
+        self._project_root = project_root
+        self._expected_model = expected_model
+        self.signals = _RuntimeCheckSignals()
+        self._cancelled = False
+        self._signal_lock = threading.Lock()
+
+    def cancel(self) -> None:
+        with self._signal_lock:
+            self._cancelled = True
+
+    def run(self) -> None:
+        status_text = self._runtime_status_text()
+        kilo_text, ext_text = _kilo_label_texts(self._project_root, self._expected_model)
+        hw_text, recs = self._hardware_texts()
+        with self._signal_lock:
+            if not self._cancelled:
+                try:
+                    self.signals.completed.emit(status_text, kilo_text, ext_text, hw_text, recs)
+                except RuntimeError:
+                    pass  # dialog (signal source) was deleted mid-check
+
+    def _runtime_status_text(self) -> str:
+        try:
+            mgr = OllamaRuntimeManager(base_url=self._base_url)
+            st = mgr.status()
+            parts = [
+                f"Installed: {'yes' if st.installed else 'no'}",
+                f"Version: {st.version or 'unknown'}",
+                f"API reachable: {'yes' if st.api_reachable else 'no'}",
+                f"Models installed: {len(st.models)}",
+            ]
+            if st.running_models:
+                parts.append(f"Loaded: {OllamaRuntimeManager.format_running_models(st.running_models)}")
+            if st.error:
+                parts.append(f"Error: {st.error}")
+            return " | ".join(parts)
+        except Exception as exc:
+            return f"Runtime check failed: {exc}"
+
+    def _hardware_texts(self) -> tuple[str, list[tuple[str, str, dict[str, Any]]]]:
+        try:
+            hw = detect_hardware()
+            ram = f"{hw.ram_total_bytes / (1024**3):.1f} GB" if hw.ram_total_bytes else "unknown"
+            disk = f"{hw.disk_free_bytes / (1024**3):.1f} GB free" if hw.disk_free_bytes else "unknown"
+            gpu = hw.gpu_name or "unknown GPU"
+            vram = f"{hw.gpu_vram_bytes / (1024**3):.1f} GB VRAM" if hw.gpu_vram_bytes else "VRAM unknown"
+            text = f"RAM {ram} | Disk {disk} | GPU {gpu} ({vram}) | Accel {hw.acceleration}"
+            recs: list[tuple[str, str, dict[str, Any]]] = []
+            for rec in recommend_profiles(hw):
+                label = f"[{rec['fit_status']}] {rec['label']}"
+                if rec.get("fit_reasons"):
+                    label += " \u2014 " + "; ".join(rec["fit_reasons"][:2])
+                recs.append((label, rec["id"], rec))
+            return text, recs
+        except Exception as exc:
+            return f"Hardware check failed: {exc}", []
+
+
+def _kilo_label_texts(project_root: Path | None, expected_model: str) -> tuple[str, str]:
+    """Kilo config + rules/MCP label texts. File reads only, safe off the GUI thread."""
+    target = (
+        default_project_config_path(project_root)
+        if project_root is not None
+        else default_global_config_path()
+    )
+    scope = "project" if project_root is not None else "global"
+    exists = "exists" if target.exists() else "will be created"
+    effective_msg = ""
+    try:
+        eff = inspect_effective_ollama(project_root, expected_model=expected_model)
+        eff_scope = eff.get("effective_scope") or "none"
+        ready = "ready" if eff.get("configured") else "unconfigured"
+        effective_msg = f" | Effective: {eff_scope} ({ready})"
+    except Exception:
+        pass
+    ext_text = "Unavailable"
+    try:
+        rules = discover_rules(project_root)
+        mcp_global = KiloConfigManager(default_global_config_path()).list_mcp_servers()
+        mcp_proj = (
+            KiloConfigManager(default_project_config_path(project_root)).list_mcp_servers()
+            if project_root is not None
+            else {}
+        )
+        mcp_names = sorted({*mcp_global.keys(), *mcp_proj.keys()})
+        mcp_text = ", ".join(mcp_names[:4]) if mcp_names else "none"
+        if len(mcp_names) > 4:
+            mcp_text += f" (+{len(mcp_names) - 4})"
+        ext_text = f"{len(rules)} rule file(s) | MCP servers ({len(mcp_names)}): {mcp_text}"
+    except Exception:
+        pass
+    return f"{scope}: {target} ({exists}){effective_msg}", ext_text
 
 
 class ModelDialog(QDialog):
@@ -53,6 +226,8 @@ class ModelDialog(QDialog):
         self._config = config.model_copy(deep=True)
         self._ai: AISettings = self._config.ai
         self._project_root = Path(project_root) if project_root else None
+        self._connection_test_worker: _ConnectionTestWorker | None = None
+        self._runtime_check_worker: _RuntimeCheckWorker | None = None
         self._build_ui()
         self._load()
         self._refresh_model_list()
@@ -293,37 +468,10 @@ class ModelDialog(QDialog):
     def _refresh_kilo_config_label(self) -> None:
         if not hasattr(self, "kilo_config_label"):
             return
-        target = self._kilo_config_target()
-        scope = "project" if self._project_root is not None else "global"
-        exists = "exists" if target.exists() else "will be created"
-        effective_msg = ""
-        try:
-            eff = inspect_effective_ollama(
-                self._project_root,
-                expected_model=self.model_id.text().strip(),
-            )
-            eff_scope = eff.get("effective_scope") or "none"
-            ready = "ready" if eff.get("configured") else "unconfigured"
-            effective_msg = f" | Effective: {eff_scope} ({ready})"
-        except Exception:
-            pass
-        self.kilo_config_label.setText(f"{scope}: {target} ({exists}){effective_msg}")
+        kilo_text, ext_text = _kilo_label_texts(self._project_root, self.model_id.text().strip())
+        self.kilo_config_label.setText(kilo_text)
         if hasattr(self, "kilo_ext_label"):
-            try:
-                rules = discover_rules(self._project_root)
-                mcp_global = KiloConfigManager(default_global_config_path()).list_mcp_servers()
-                mcp_proj = (
-                    KiloConfigManager(default_project_config_path(self._project_root)).list_mcp_servers()
-                    if self._project_root is not None
-                    else {}
-                )
-                mcp_names = sorted({*mcp_global.keys(), *mcp_proj.keys()})
-                mcp_text = ", ".join(mcp_names[:4]) if mcp_names else "none"
-                if len(mcp_names) > 4:
-                    mcp_text += f" (+{len(mcp_names) - 4})"
-                self.kilo_ext_label.setText(f"{len(rules)} rule file(s) | MCP servers ({len(mcp_names)}): {mcp_text}")
-            except Exception:
-                self.kilo_ext_label.setText("Unavailable")
+            self.kilo_ext_label.setText(ext_text)
 
     def _test_kilo_ollama(self) -> None:
         model = self.model_id.text().strip() or "qwen2.5-coder:3b"
@@ -379,77 +527,84 @@ class ModelDialog(QDialog):
             self.test_kilo_btn.setEnabled(True)
             self.test_kilo_btn.setText("Test Kilo + Ollama")
 
+    def done(self, result: int) -> None:
+        # Workers still running when the dialog closes must not touch widgets.
+        if self._connection_test_worker is not None:
+            self._connection_test_worker.cancel()
+            self._connection_test_worker = None
+        if self._runtime_check_worker is not None:
+            self._runtime_check_worker.cancel()
+            self._runtime_check_worker = None
+        super().done(result)
+
     def _test_connection(self) -> None:
+        if self._connection_test_worker is not None:
+            QMessageBox.information(self, "Test Connection", "A connection test is already running.")
+            return
         cfg = self._apply_to_config(AppConfig()).ai
         mm = ModelManager(self._config)
         # Temporarily override with dialog values
         mm.config.ai = cfg
         self.test_btn.setEnabled(False)
         self.test_btn.setText("Testing...")
-        try:
-            models = asyncio.run(mm.list_models())
-            self.available_list.clear()
-            for m in models[:100]:
-                item = QListWidgetItem(m.label or m.id)
-                item.setData(256, m.id)
-                self.available_list.addItem(item)
-            if not models and cfg.provider == "ollama":
-                model = mm.get_model()
-                QMessageBox.warning(
-                    self,
-                    "Ollama has no models",
-                    f"Ollama is reachable, but no local models are installed. "
-                    f"Run `ollama pull {model}` and test again.",
-                )
-            else:
-                QMessageBox.information(
-                    self,
-                    "Connection OK",
-                    f"Found {len(models)} model(s). Available models listed above.",
-                )
-        except Exception as exc:
-            QMessageBox.critical(self, "Connection Failed", f"{type(exc).__name__}: {exc}")
-        finally:
-            self.test_btn.setEnabled(True)
-            self.test_btn.setText("Test Connection")
+        worker = _ConnectionTestWorker(mm.list_models)
+        self._connection_test_worker = worker
+        worker.signals.completed.connect(self._on_connection_test_result)
+        QThreadPool.globalInstance().start(worker)
+
+    def _on_connection_test_result(self, ok: bool, detail: str, models: list) -> None:
+        self._connection_test_worker = None
+        self.test_btn.setEnabled(True)
+        self.test_btn.setText("Test Connection")
+        if not ok:
+            QMessageBox.critical(self, "Connection Failed", detail)
+            return
+        self.available_list.clear()
+        for m in models[:100]:
+            item = QListWidgetItem(m.label or m.id)
+            item.setData(256, m.id)
+            self.available_list.addItem(item)
+        if not models and self._current_provider() == "ollama":
+            model = self.model_id.text().strip() or "qwen2.5-coder:3b"
+            QMessageBox.warning(
+                self,
+                "Ollama has no models",
+                f"Ollama is reachable, but no local models are installed. "
+                f"Run `ollama pull {model}` and test again.",
+            )
+        else:
+            QMessageBox.information(
+                self,
+                "Connection OK",
+                f"Found {len(models)} model(s). Available models listed above.",
+            )
 
     def _refresh_runtime(self) -> None:
-        try:
-            mgr = OllamaRuntimeManager(base_url=self.base_url.text().strip() or "http://127.0.0.1:11434")
-            st = mgr.status()
-            parts = [
-                f"Installed: {'yes' if st.installed else 'no'}",
-                f"Version: {st.version or 'unknown'}",
-                f"API reachable: {'yes' if st.api_reachable else 'no'}",
-                f"Models installed: {len(st.models)}",
-            ]
-            if st.running_models:
-                parts.append(f"Loaded: {OllamaRuntimeManager.format_running_models(st.running_models)}")
-            if st.error:
-                parts.append(f"Error: {st.error}")
-            self.runtime_status.setText(" | ".join(parts))
-        except Exception as exc:
-            self.runtime_status.setText(f"Runtime check failed: {exc}")
-        self._refresh_kilo_config_label()
+        # Status, Kilo labels and hardware info are gathered off the GUI
+        # thread; a stale in-flight check is cancelled so the newest wins.
+        if self._runtime_check_worker is not None:
+            self._runtime_check_worker.cancel()
+        base_url = self.base_url.text().strip() or "http://127.0.0.1:11434"
+        worker = _RuntimeCheckWorker(base_url, self._project_root, self.model_id.text().strip())
+        self._runtime_check_worker = worker
+        worker.signals.completed.connect(self._on_runtime_check_result)
+        QThreadPool.globalInstance().start(worker)
 
-        try:
-            hw = detect_hardware()
-            ram = f"{hw.ram_total_bytes / (1024**3):.1f} GB" if hw.ram_total_bytes else "unknown"
-            disk = f"{hw.disk_free_bytes / (1024**3):.1f} GB free" if hw.disk_free_bytes else "unknown"
-            gpu = hw.gpu_name or "unknown GPU"
-            vram = f"{hw.gpu_vram_bytes / (1024**3):.1f} GB VRAM" if hw.gpu_vram_bytes else "VRAM unknown"
-            self.hardware_label.setText(f"RAM {ram} | Disk {disk} | GPU {gpu} ({vram}) | Accel {hw.acceleration}")
-            self.recommendations.clear()
-            for rec in recommend_profiles(hw):
-                label = f"[{rec['fit_status']}] {rec['label']}"
-                if rec.get("fit_reasons"):
-                    label += " — " + "; ".join(rec["fit_reasons"][:2])
-                item = QListWidgetItem(label)
-                item.setData(256, rec["id"])
-                item.setData(257, rec)
-                self.recommendations.addItem(item)
-        except Exception as exc:
-            self.hardware_label.setText(f"Hardware check failed: {exc}")
+    def _on_runtime_check_result(
+        self, status_text: str, kilo_text: str, ext_text: str, hw_text: str, recs: list
+    ) -> None:
+        self._runtime_check_worker = None
+        self.runtime_status.setText(status_text)
+        self.kilo_config_label.setText(kilo_text)
+        if hasattr(self, "kilo_ext_label"):
+            self.kilo_ext_label.setText(ext_text)
+        self.hardware_label.setText(hw_text)
+        self.recommendations.clear()
+        for label, rec_id, rec in recs:
+            item = QListWidgetItem(label)
+            item.setData(256, rec_id)
+            item.setData(257, rec)
+            self.recommendations.addItem(item)
 
     def _on_recommendation_clicked(self, item: QListWidgetItem) -> None:
         rec = item.data(257) or {}
@@ -581,6 +736,17 @@ class ModelDialog(QDialog):
         config.ai.local_only = self.local_only.isChecked()
         config.ai.ollama_context_tokens = int(self.ollama_context.value())
         config.ai.ollama_output_tokens = int(self.ollama_output.value())
+        # These are the user's choices, not defaults: record them so .env can
+        # never silently override a value picked in this dialog.
+        for key in (
+            "ai.provider",
+            "ai.base_url",
+            "ai.api_key",
+            "ai.model_name",
+            "ai.local_only",
+        ):
+            if key not in config.explicit_keys:
+                config.explicit_keys.append(key)
         return config
 
     def apply_to(self, config: AppConfig) -> AppConfig:

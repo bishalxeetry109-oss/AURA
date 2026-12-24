@@ -60,6 +60,17 @@ except Exception:  # pragma: no cover - PyQt6 fallback
         from PyQt6.QtSvg import QSvgRenderer  # type: ignore
     except Exception:
         QSvgRenderer = None  # type: ignore
+
+try:
+    from PySide6.QtGui import QShortcut  # type: ignore
+    from PySide6.QtWidgets import QSplitter  # type: ignore
+except Exception:  # pragma: no cover - PyQt6 fallback
+    try:
+        from PyQt6.QtGui import QShortcut  # type: ignore
+        from PyQt6.QtWidgets import QSplitter  # type: ignore
+    except Exception:
+        QSplitter = None  # type: ignore
+        QShortcut = None  # type: ignore
 from aura.ui.theme.tokens import LAYOUT, PANEL, build_qss, resolve_theme, tokens_for
 from aura.ui.widgets.activity_panel import ActivityPanel
 from aura.ui.widgets.automation_panel import AutomationPanel
@@ -199,10 +210,11 @@ class _ProviderHealthWorker(QRunnable):
             self._cancelled = True
 
     def run(self) -> None:
+        from aura.ai.http_pool import run_async
         from aura.ai.model_manager import ModelConnectionError
 
         try:
-            models = asyncio.run(
+            models = run_async(
                 asyncio.wait_for(
                     self._list_models(),
                     timeout=_PROVIDER_HEALTH_TIMEOUT_SECONDS,
@@ -223,7 +235,10 @@ class _ProviderHealthWorker(QRunnable):
         try:
             with self._signal_lock:
                 if not self._cancelled:
-                    self.signals.completed.emit(*result)
+                    try:
+                        self.signals.completed.emit(*result)
+                    except RuntimeError:
+                        pass  # window (signal source) was deleted mid-check
         finally:
             with _PROVIDER_HEALTH_SIGNALS_LOCK:
                 _ACTIVE_PROVIDER_HEALTH_SIGNALS.discard(self.signals)
@@ -464,7 +479,7 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(LAYOUT["min_window_width"], LAYOUT["min_window_height"])
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint)
         self._drag_pos = None
-        self._current_workspace = "agent"
+        self._current_workspace = "editor"
         self._provider_health_worker: _ProviderHealthWorker | None = None
         self._automation_thread: QThread | None = None
         self._automation_worker: _AutomationWorker | None = None
@@ -574,8 +589,9 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
         try:
-            for row in self.editor_tabs.workspace_diagnostics(limit=limit):
-                _add(row)
+            for group in self._editor_groups():
+                for row in group.workspace_diagnostics(limit=limit):
+                    _add(row)
         except Exception:
             pass
         rows.sort(key=lambda r: (r.get("severity", 1) != 1, str(r.get("path")), r.get("line", 0)))
@@ -641,7 +657,38 @@ class MainWindow(QMainWindow):
             mcp_manager=getattr(self.state, "mcp_manager", None),
         )
         self.workspace_stack = QStackedWidget(self)
-        self.workspace_stack.addWidget(self.editor_tabs)
+        # VS Code parity: split-editor support. Group B stays hidden until
+        # the user splits (Ctrl+\ or the View command).
+        self.editor_tabs_b = EditorTabs(self)
+        self.editor_tabs_b.setObjectName("editorTabsB")
+        close_split_btn = QToolButton(self.editor_tabs_b)
+        close_split_btn.setObjectName("splitCloseButton")
+        close_split_btn.hide()
+        close_split_btn.setText("✕")
+        close_split_btn.setToolTip("Open group B (Ctrl+\\)")
+        close_split_btn.setAutoRaise(True)
+        close_split_btn.setFixedSize(18, 18)
+        close_split_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_split_btn.clicked.connect(self._toggle_split_editor)
+        self.editor_tabs_b.setCornerWidget(close_split_btn, Qt.Corner.TopRightCorner)
+        self._split_close_btn = close_split_btn
+        self.editor_splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        self.editor_splitter.setObjectName("editorSplitter")
+        self.editor_splitter.setChildrenCollapsible(False)
+        self.editor_splitter.addWidget(self.editor_tabs)
+        self.editor_splitter.addWidget(self.editor_tabs_b)
+        self.editor_tabs_b.hide()
+        self.editor_split_container = QWidget(self)
+        self.editor_split_container.setObjectName("editorSplitContainer")
+        split_lay = QVBoxLayout(self.editor_split_container)
+        split_lay.setContentsMargins(0, 0, 0, 0)
+        split_lay.setSpacing(0)
+        split_lay.addWidget(self.editor_splitter)
+        self.workspace_stack.addWidget(self.editor_split_container)
+        if QShortcut is not None:
+            self._split_shortcut = QShortcut(QKeySequence("Ctrl+\\"), self)
+            self._split_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+            self._split_shortcut.activated.connect(self._toggle_split_editor)
         self.workspace_stack.addWidget(self.settings_workspace)
 
         # Wrap the stack + titlebar so the frameless titlebar sits above the
@@ -692,25 +739,18 @@ class MainWindow(QMainWindow):
         self._build_status_bar()
 
     def _build_workspace_pages(self) -> None:
-        """Central pages: full-screen agent chat, editor, settings + models.
+        """Central pages: editor, models, history and settings.
 
-        Qoder-style shell: the agent chat is a full-screen page in the
-        workspace stack rather than a dock, and local model management lives
-        inside the settings page instead of its own dock.
-
-        The agent page hosts the chat panel, which now owns the sessions
-        rail inside itself (Devin-style: sessions live in the chat section).
+        Cursor-style shell: the agent chat lives in a right-hand dock
+        (see _build_docks); the workspace stack holds the editor (default),
+        the models page, the session history page and settings.
         """
         self.sessions_sidebar = self.chat_panel.sessions_sidebar
         self.sessions_sidebar.session_selected.connect(self._on_session_selected)
         self.sessions_sidebar.new_session_requested.connect(self._on_new_session)
-        agent_page = QWidget(self)
-        agent_layout = QHBoxLayout(agent_page)
-        agent_layout.setContentsMargins(0, 0, 0, 0)
-        agent_layout.setSpacing(0)
-        agent_layout.addWidget(self.chat_panel, 1)
-        self.agent_page = agent_page
-        self.workspace_stack.addWidget(agent_page)
+        # Cursor layout: the agent chat lives in a right-hand dock next to
+        # the editor (built in _build_docks), not as a full-screen page.
+        self.agent_page = None
 
         # Web-parity views: a dedicated Ollama & Kilo models page and a
         # full-page session history with search, filters and JSON import.
@@ -977,11 +1017,9 @@ class MainWindow(QMainWindow):
             self._leave_settings()
         self._current_workspace = key
         if key == "agent":
-            # Qoder: the agent chat is a full-screen page; the sidebar is shown by default.
-            self.workspace_stack.setCurrentWidget(self.agent_page)
-            # Restore sessions sidebar visibility (user can toggle focus mode with expand_btn)
-            if expand_btn is not None and expand_btn.isChecked():
-                expand_btn.setChecked(False)
+            # Cursor layout: the agent chat is a right-hand dock; the editor
+            # stays visible as the central widget.
+            self._show_chat_dock(True)
             self._refresh_sessions_sidebar()
             self.chat_panel.input.setFocus()
         elif key == "models":
@@ -991,14 +1029,12 @@ class MainWindow(QMainWindow):
             self.workspace_stack.setCurrentWidget(self.history_page)
             self._refresh_sessions_sidebar()
         elif key in ("repository", "git"):
-            # Files/Git are views inside the agent sidebar's activity strip
-            # now (VS Code single-sidebar), so these rail entries open them.
-            self._select_workspace("agent")
-            self.chat_panel.select_sidebar_view(
-                "files" if key == "repository" else "git"
-            )
+            # VS Code parity: Files and Git are tabs of the left Explorer
+            # sidebar, so these rail entries open the sidebar on that tab.
+            self._show_explorer_dock(True)
+            self.explorer_panel.switch_tab("git" if key == "git" else "files")
         else:
-            self.workspace_stack.setCurrentWidget(self.editor_tabs)
+            self.workspace_stack.setCurrentWidget(self.editor_split_container)
             if key == "editor":
                 self.editor_tabs.setFocus()
 
@@ -1042,9 +1078,9 @@ class MainWindow(QMainWindow):
                 tabs.setTabIcon(index, icon)
 
     def _open_sidebar_view(self, view: str) -> None:
-        """Activity-bar entry: open the agent page on the requested view."""
-        self._select_workspace("agent")
-        self.chat_panel.select_sidebar_view(view)
+        """Activity-bar entry: open the left Explorer sidebar on a view."""
+        self._show_explorer_dock(True)
+        self.explorer_panel.switch_tab(view if view in ("files", "search", "git") else "files")
         self._sync_dock_rail()
 
     def _on_rail_git_count(self, count: int) -> None:
@@ -1065,17 +1101,16 @@ class MainWindow(QMainWindow):
 
     def _leave_settings(self) -> None:
         target = {
-            "agent": self.agent_page,
             "models": self.models_page,
             "history": self.history_page,
-        }.get(self._settings_return_workspace, self.editor_tabs)
+        }.get(self._settings_return_workspace, self.editor_split_container)
         self.workspace_stack.setCurrentWidget(target)
         self._settings_dock_visibility = None
         self._current_workspace = self._settings_return_workspace
 
     def _on_chat_fullscreen(self, on: bool) -> None:
-        """Chat focus mode: hide the nav rail and status bar for max space."""
-        self.nav_rail.setVisible(not on)
+        """Chat focus mode: collapse the left sidebar and status bar for max space."""
+        self._show_explorer_dock(not on)
         status_bar = self.statusBar()
         if status_bar is not None:
             status_bar.setVisible(not on)
@@ -1183,14 +1218,10 @@ class MainWindow(QMainWindow):
 
     # -- dock rail ---------------------------------------------------------
     def _focus_explorer_tab(self, tab: str) -> None:
-        """Open the agent sidebar on the requested view (files/search/git).
-
-        The explorer dock was removed; files, search and git are now views
-        inside the chat sidebar's VS Code-style activity strip.
-        """
-        self._select_workspace("agent")
+        """Open the left Explorer sidebar on the requested view (files/search/git)."""
+        self._show_explorer_dock(True)
         view = tab if tab in ("files", "search", "git") else "files"
-        self.chat_panel.select_sidebar_view(view)
+        self.explorer_panel.switch_tab(view)
 
     def _build_dock_titlebar(
         self,
@@ -1224,15 +1255,88 @@ class MainWindow(QMainWindow):
         if self.terminal_dock is not None:
             self.terminal_dock.setVisible(not self.terminal_dock.isVisible())
 
+    def _toggle_explorer_dock(self) -> None:
+        """Show or hide the left Explorer sidebar (VS Code Ctrl+B parity)."""
+        if getattr(self, "explorer_dock", None) is not None:
+            self.explorer_dock.setVisible(not self.explorer_dock.isVisible())
+            self._sync_dock_rail()
+
+    def _toggle_chat_dock(self) -> None:
+        """Show or hide the right-hand agent chat dock."""
+        if getattr(self, "chat_dock", None) is not None:
+            self.chat_dock.setVisible(not self.chat_dock.isVisible())
+            self._sync_dock_rail()
+
+    def _show_explorer_dock(self, visible: bool) -> None:
+        if getattr(self, "explorer_dock", None) is not None:
+            self.explorer_dock.setVisible(visible)
+            self._sync_dock_rail()
+
+    def _show_chat_dock(self, visible: bool) -> None:
+        if getattr(self, "chat_dock", None) is not None:
+            self.chat_dock.setVisible(visible)
+            self._sync_dock_rail()
+
+    # -- split editor (VS Code parity) ------------------------------------
+    def _editor_groups(self) -> list[EditorTabs]:
+        """All editor groups (primary + optional split group)."""
+        groups = [self.editor_tabs]
+        if getattr(self, "editor_tabs_b", None) is not None:
+            groups.append(self.editor_tabs_b)
+        return groups
+
+    def _editor_set_preferences(self, *args) -> None:
+        for group in self._editor_groups():
+            group.set_preferences(*args)
+
+    def _editor_set_completion(self, *args, **kwargs) -> None:
+        for group in self._editor_groups():
+            group.set_completion_settings(*args, **kwargs)
+
+    def _sync_external_change(self, path: str) -> None:
+        for group in self._editor_groups():
+            group.handle_external_change(path)
+
+    def _sync_external_delete(self, path: str) -> None:
+        for group in self._editor_groups():
+            group.handle_external_delete(path)
+
+    def _toggle_split_editor(self) -> None:
+        """Toggle the split editor view (VS Code Ctrl+\\ parity)."""
+        group_b = self.editor_tabs_b
+        if group_b.isVisible():
+            group_b.hide()
+            self._split_close_btn.hide()
+            self._split_close_btn.setToolTip("Open group B (Ctrl+\\)")
+            self.editor_splitter.setSizes([1])
+            self.editor_tabs.setFocus()
+            self.statusBar().showMessage("Split editor: off", 2000)
+            return
+        group_b.new_untitled()
+        group_b.show()
+        self._split_close_btn.show()
+        self._split_close_btn.setToolTip("Collapse group B (Ctrl+\\)")
+        total = max(self.editor_splitter.width(), 400)
+        half = total // 2
+        self.editor_splitter.setSizes([half, total - half])
+        self.workspace_stack.setCurrentWidget(self.editor_split_container)
+        self.statusBar().showMessage("Split editor: new file", 2000)
+
     def _sync_dock_rail(self) -> None:
         """Reflect dock + sidebar-view state onto the rails."""
-        chat_panel = getattr(self, "chat_panel", None)
-        view = "files"
-        if chat_panel is not None and hasattr(chat_panel, "current_sidebar_view"):
-            view = chat_panel.current_sidebar_view()
-        on_agent = getattr(self, "_current_workspace", "") == "agent"
+        explorer_visible = getattr(self, "explorer_dock", None) is not None and self.explorer_dock.isVisible()
+        view = self.explorer_panel.current_tab() if explorer_visible else ""
         for v, btn in getattr(self, "_rail_view_buttons", {}).items():
-            btn.setChecked(on_agent and view == v)
+            btn.setChecked(explorer_visible and view == v)
+        agent_btn = getattr(self, "_rail_buttons", {}).get("agent")
+        if agent_btn is not None:
+            agent_btn.setChecked(getattr(self, "chat_dock", None) is not None and self.chat_dock.isVisible())
+        if hasattr(self, "explorer_toggle_button"):
+            self.explorer_toggle_button.setChecked(explorer_visible)
+        if hasattr(self, "chat_toggle_button"):
+            self.chat_toggle_button.setChecked(
+                getattr(self, "chat_dock", None) is not None and self.chat_dock.isVisible()
+            )
         if hasattr(self, "docks_toggle_button"):
             self.docks_toggle_button.setChecked(
                 self.terminal_dock is not None and self.terminal_dock.isVisible()
@@ -1282,11 +1386,8 @@ class MainWindow(QMainWindow):
         self.spatial_widget.set_workspace(root, git_modified_paths=git_modified, model_text=model_text)
 
     def _toggle_context(self) -> None:
-        """Toggle the Kilo sidebar in the agent page (Ctrl+B)."""
-        stack = getattr(self.chat_panel, "sidebar_stack", None)
-        target = stack if stack is not None else getattr(self.chat_panel, "sessions_sidebar", None)
-        if target is not None:
-            target.setVisible(not target.isVisible())
+        """Toggle the left Explorer sidebar (VS Code Ctrl+B parity)."""
+        self._toggle_explorer_dock()
 
     def _context_payload(
         self, key: str
@@ -1821,14 +1922,38 @@ class MainWindow(QMainWindow):
         self.budget_label.style().polish(self.budget_label)
 
     def _build_docks(self) -> None:
-        """Web DevDocks parity: right-side dock column + 36px dock rail.
+        """Cursor/VS Code shell: left Explorer sidebar, right Agent dock,
+        bottom Terminal/Output panel and a 36px dock rail on the right edge."""
+        # VS Code parity: the Explorer (files / search / git) is the left
+        # sidebar dock, next to the central editor.
+        self.explorer_dock = QDockWidget("Explorer", self)
+        self.explorer_dock.setObjectName("dock_explorer")
+        self._explorer_title_label = QLabel("Explorer")
+        self._explorer_title_label.setObjectName("dockTitleLabel")
+        self._build_dock_titlebar(
+            self.explorer_dock,
+            self._explorer_title_label,
+            "Hide explorer sidebar",
+            self._toggle_explorer_dock,
+        )
+        self.explorer_dock.setWidget(self.explorer_panel)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.explorer_dock)
+        self.resizeDocks([self.explorer_dock], [PANEL["sidebar"]], Qt.Orientation.Horizontal)
 
-        The explorer panel now lives below the chat section instead of as a
-        right-side dock. Only the terminal remains as a bottom dock.
-        """
-        # Explorer dock removed: files/search/git now live as views inside
-        # the chat sidebar's activity strip (VS Code single-sidebar style).
-        self.explorer_dock = None
+        # Cursor parity: the agent chat is a persistent right-hand panel.
+        self.chat_dock = QDockWidget("Agent", self)
+        self.chat_dock.setObjectName("dock_agent")
+        self._chat_title_label = QLabel("Agent")
+        self._chat_title_label.setObjectName("dockTitleLabel")
+        self._build_dock_titlebar(
+            self.chat_dock,
+            self._chat_title_label,
+            "Hide agent panel",
+            self._toggle_chat_dock,
+        )
+        self.chat_dock.setWidget(self.chat_panel)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.chat_dock)
+        self.resizeDocks([self.chat_dock], [PANEL["agent"]], Qt.Orientation.Horizontal)
 
         # Bottom panel (Cursor-style): Terminal | Output tabs under a flat
         # title bar, docked to the bottom and hidden by default.
@@ -1889,6 +2014,14 @@ class MainWindow(QMainWindow):
         pad.setObjectName("dockRailPad")
         pad.setFixedWidth(30)
         dock_rail.addWidget(pad)
+        self.explorer_toggle_button = dock_button(
+            "files", "Toggle explorer sidebar (Ctrl+B)", self._toggle_explorer_dock, checkable=True
+        )
+        self.explorer_toggle_button.setChecked(True)
+        self.chat_toggle_button = dock_button(
+            "agent", "Toggle agent panel", self._toggle_chat_dock, checkable=True
+        )
+        self.chat_toggle_button.setChecked(True)
         self.docks_toggle_button = dock_button(
             "panel", "Toggle dock panel", self._toggle_dock_panel, checkable=True
         )
@@ -1906,6 +2039,8 @@ class MainWindow(QMainWindow):
             more_btn.setIcon(more_icon)
             self._dock_icon_buttons.append((more_btn, "more"))
         more_menu = QMenu(more_btn)
+        more_menu.addAction(self.explorer_dock.toggleViewAction())
+        more_menu.addAction(self.chat_dock.toggleViewAction())
         more_menu.addAction(self.terminal_dock.toggleViewAction())
         more_menu.addSeparator()
         more_menu.addAction("Settings", self.open_settings)
@@ -2045,7 +2180,7 @@ class MainWindow(QMainWindow):
         self.explorer.file_open_requested.connect(self.editor_tabs.open_file)
         self.explorer.file_open_requested.connect(lambda path: self.explorer.reveal_path(path))
         self.explorer.file_renamed.connect(self._on_file_renamed)
-        self.explorer.file_deleted.connect(self.editor_tabs.handle_external_delete)
+        self.explorer.file_deleted.connect(self._sync_external_delete)
         self.explorer.project_open_requested.connect(self.open_folder_dialog)
         self.explorer.project_create_requested.connect(self._create_project_dialog)
         self.explorer.file_context_requested.connect(self._attach_file_to_agent_chat)
@@ -2089,6 +2224,15 @@ class MainWindow(QMainWindow):
         self.editor_tabs.current_file_changed.connect(lambda _path: self._refresh_context())
         self.editor_tabs.current_file_changed.connect(self._update_lang_status)
         self.editor_tabs.ai_action_requested.connect(self._on_editor_ai_action)
+        editor_b = self.editor_tabs_b
+        editor_b.cursor_position_changed.connect(self._update_cursor_status)
+        editor_b.diff_file_open_requested.connect(editor_b.open_file)
+        editor_b.file_saved.connect(lambda p: self.statusBar().showMessage(f"Saved: {p}", 3000))
+        editor_b.file_saved.connect(self._on_file_saved_reindex)
+        editor_b.current_file_changed.connect(lambda _path: self._refresh_context())
+        editor_b.current_file_changed.connect(self._update_lang_status)
+        editor_b.ai_action_requested.connect(self._on_editor_ai_action)
+        self.explorer.file_deleted.connect(editor_b.handle_external_delete)
         self.chat_panel.code_insert_requested.connect(self._insert_code_into_editor)
         self.chat_panel.context_requested.connect(self._attach_workspace_context)
         self.chat_panel.fullscreen_toggled.connect(self._on_chat_fullscreen)
@@ -2108,7 +2252,7 @@ class MainWindow(QMainWindow):
     def _insert_code_into_editor(self, code: str) -> None:
         editor = self.editor_tabs.current_editor() or self.editor_tabs.new_untitled()
         editor.editor.insertPlainText(code)
-        self.workspace_stack.setCurrentWidget(self.editor_tabs)
+        self.workspace_stack.setCurrentWidget(self.editor_split_container)
         editor.editor.setFocus()
         self.statusBar().showMessage("Inserted code block into editor", 3000)
 
@@ -2277,7 +2421,7 @@ class MainWindow(QMainWindow):
     def _refresh_open_editors(self) -> None:
         """Reload clean tabs after an agent may have changed files externally."""
         for path in self.editor_tabs.open_paths():
-            self.editor_tabs.handle_external_change(path)
+            self._sync_external_change(path)
 
     def _show_changes_dock(self) -> None:
         """Agent changes run internally; surfaces a lightweight status note."""
@@ -2292,9 +2436,9 @@ class MainWindow(QMainWindow):
         for record in records:
             path = str(root / record.file_path)
             if record.change_type == "deleted":
-                self.editor_tabs.handle_external_delete(path)
+                self._sync_external_delete(path)
             else:
-                self.editor_tabs.handle_external_change(path)
+                self._sync_external_change(path)
 
     # -- layout helpers ------------------------------------------------
     def set_theme(self, theme: str) -> None:
@@ -2317,7 +2461,8 @@ class MainWindow(QMainWindow):
         self._tokens = tokens
         self._refresh_rail_icons(tokens)
         self._refresh_status_icons()
-        self.editor_tabs.set_theme(tokens)
+        for group in self._editor_groups():
+            group.set_theme(tokens)
         self.terminal.apply_theme(tokens)
         self.chat_panel.apply_theme(tokens)
         self.git_panel.apply_theme(tokens)
@@ -2407,7 +2552,8 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Workspace Error", str(exc))
             return
         self.explorer.set_root(str(root))
-        self.editor_tabs.set_workspace_root(str(root))
+        for group in self._editor_groups():
+            group.set_workspace_root(str(root))
         self.explorer_panel.set_root([str(r) for r in self.state.workspace.roots])
         self.search_panel.set_root([str(r) for r in self.state.workspace.roots])
         self.terminal.set_cwd(str(root))
@@ -2648,6 +2794,7 @@ class MainWindow(QMainWindow):
         palette.add_command("open_folder", "File: Open Folder", self.open_folder_dialog, "open_folder")
         palette.add_command("save", "File: Save", lambda: self.editor_tabs.save_editor(), "save")
         palette.add_command("save_all", "File: Save All", self.editor_tabs.save_all, "save")
+        palette.add_command("split_editor", "View: Split Editor", self._toggle_split_editor, "split")
         palette.add_command("toggle_find", "Edit: Find / Replace", self._toggle_find, "search")
         palette.add_command("show_explorer", "View: Explorer", lambda: self._focus_explorer_tab(TAB_FILES), "open_folder")
         palette.add_command("show_search", "View: Search", lambda: self._focus_explorer_tab(TAB_SEARCH), "search")
@@ -2708,13 +2855,13 @@ class MainWindow(QMainWindow):
 
     def _apply_settings(self) -> None:
         cfg = self.state.config_service.config
-        self.editor_tabs.set_preferences(
+        self._editor_set_preferences(
             cfg.editor.font_family,
             cfg.editor.font_size,
             cfg.editor.tab_width,
             cfg.editor.word_wrap,
         )
-        self.editor_tabs.set_completion_settings(
+        self._editor_set_completion(
             enabled=bool(getattr(cfg.editor, "completion_enabled", True)),
             model=str(getattr(cfg.editor, "completion_model", "") or "qwen2.5-coder:1.5b"),
             base_url=str(

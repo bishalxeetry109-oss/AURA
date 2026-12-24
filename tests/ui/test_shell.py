@@ -47,19 +47,25 @@ def test_shell_dimensions_come_from_tokens(qapp, tmp_path: Path) -> None:
     # Qoder-style shell: no header bar; the explorer is embedded in the agent page.
     assert not hasattr(win, "header")
     assert win.explorer_panel is not None
-    # The agent chat is a full-screen central page.
+    # Cursor-style shell: the agent chat is a right-hand dock, so selecting
+    # the agent workspace reveals that dock instead of switching pages.
     win._select_workspace("agent")
     qapp.processEvents()
-    assert win.workspace_stack.currentWidget() is win.agent_page
-    # In agent workspace, the explorer panel is hidden (Devin-style)
+    assert win.chat_dock.isVisible()
+    assert win.chat_dock.widget() is win.chat_panel
+    assert win.agent_page is None  # there is no full-screen chat page
+    # The editor workspace is the split-editor container, not one tab group.
     win._select_workspace("editor")
     qapp.processEvents()
-    assert win.workspace_stack.currentWidget() is win.editor_tabs
+    assert win.workspace_stack.currentWidget() is win.editor_split_container
     win.close()
 
 
 def test_rail_buttons_track_workspace(qapp, tmp_path: Path) -> None:
     win = _window(tmp_path)
+    # Docks only report isVisible() once the shell is shown.
+    win.show()
+    qapp.processEvents()
     assert set(win._rail_buttons) == {
         "agent",
         "models",
@@ -67,16 +73,16 @@ def test_rail_buttons_track_workspace(qapp, tmp_path: Path) -> None:
         "settings",
     }
     assert set(win._rail_view_buttons) == {"files", "search", "git", "plan"}
-    # Sidebar views live on the agent page's activity bar.
+    # Sidebar views open the left Explorer dock on that tab (VS Code parity).
     win._open_sidebar_view("git")
-    assert win.workspace_stack.currentWidget() is win.agent_page
-    assert win.chat_panel.current_sidebar_view() == "git"
+    assert win.explorer_dock.isVisible()
+    assert win.explorer_panel.current_tab() == TAB_GIT
     assert win._rail_view_buttons["git"].isChecked()
     assert not win._rail_view_buttons["files"].isChecked()
     # The editor workspace has no dedicated rail button; it is reached via
     # the command palette and still gets its own context header.
     win._select_workspace("editor")
-    assert win.workspace_stack.currentWidget() is win.editor_tabs
+    assert win.workspace_stack.currentWidget() is win.editor_split_container
     assert win.context_sidebar.header.label.text() == "EDITOR"
     win.close()
 
@@ -122,15 +128,14 @@ def test_context_toggle_and_actions(qapp, tmp_path: Path) -> None:
     win = _window(tmp_path)
     win.show()
     qapp.processEvents()
-    # Context toggle now toggles the sidebar rail in the agent page
-    sidebar = win.chat_panel.sidebar_stack
-    assert sidebar.isVisible()
+    # Context toggle drives the left Explorer dock (VS Code Ctrl+B parity).
+    assert win.explorer_dock.isVisible()
     win._toggle_context()
     qapp.processEvents()
-    assert not sidebar.isVisible()
+    assert not win.explorer_dock.isVisible()
     win._toggle_context()
     qapp.processEvents()
-    assert sidebar.isVisible()
+    assert win.explorer_dock.isVisible()
 
     calls: list[str] = []
     win.editor_tabs.open_file = lambda path: calls.append(path)  # type: ignore[method-assign]
@@ -229,8 +234,9 @@ def test_chrome_visible_and_sidebar_explorer_git(qapp, tmp_path: Path) -> None:
     assert win.nav_rail.isVisible()
     assert win.menuBar().isVisible()
     assert win.statusBar().isVisible()
-    # The chat page (agent_page wrapper) is the default workspace.
-    assert win.workspace_stack.currentWidget() is win.agent_page
+    # The chat lives in the right-hand dock, not in a central page.
+    assert win.agent_page is None
+    assert win.chat_dock.widget() is win.chat_panel
     # The explorer panel is embedded in the agent page (Devin-style).
     assert win.explorer_panel is not None
     win._select_workspace("git")

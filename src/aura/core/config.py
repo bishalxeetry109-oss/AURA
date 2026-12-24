@@ -156,23 +156,44 @@ class AppConfig(BaseModel):
     kilo: KiloSettings = Field(default_factory=KiloSettings)
     approval: ApprovalSettings = Field(default_factory=ApprovalSettings)
     theme: str = "cursor"
+    # Dotted names of settings the user explicitly chose in the UI
+    # (e.g. "ai.provider"). Those values always beat .env, even when they
+    # happen to equal the built-in default; keys not listed here still let
+    # .env act as a default.
+    explicit_keys: list[str] = Field(default_factory=list)
 
 
-def apply_env_overrides(config: AppConfig) -> AppConfig:
-    """Let ``.env`` / real environment set local model settings.
+_ENV_AI_MAPPING = {
+    "AURA_PROVIDER": "provider",
+    "AURA_BASE_URL": "base_url",
+    "AURA_MODEL_NAME": "model_name",
+    "AURA_API_KEY": "api_key",
+}
 
-    Only keys that exist in the environment are applied, so config.json stays
-    the source of truth for everything else.
+
+def apply_env_overrides(config: AppConfig, *, explicit: set[str] | None = None) -> AppConfig:
+    """Let ``.env`` / real environment act as local defaults.
+
+    A setting the user saved from the UI always wins: its dotted name is
+    recorded in ``AppConfig.explicit_keys``, so choosing a value that happens
+    to equal the built-in default (e.g. provider ``ollama``) still beats
+    ``.env``. Everything else is filled from the environment while the stored
+    value is empty or still the default, which keeps ``.env`` useful on a
+    fresh install or after the config was wiped.
+
+    Only keys that exist in the environment are applied.
     """
-    mapping = {
-        "AURA_PROVIDER": "provider",
-        "AURA_BASE_URL": "base_url",
-        "AURA_MODEL_NAME": "model_name",
-        "AURA_API_KEY": "api_key",
-    }
-    for env_key, attr in mapping.items():
+    chosen = set(config.explicit_keys) if explicit is None else set(explicit)
+    defaults = AISettings()
+    for env_key, attr in _ENV_AI_MAPPING.items():
         value = os.environ.get(env_key)
-        if value:
+        if not value:
+            continue
+        if f"ai.{attr}" in chosen:
+            continue
+        current = getattr(config.ai, attr, "")
+        default = getattr(defaults, attr, None)
+        if current in ("", None) or current == default:
             setattr(config.ai, attr, value)
     return config
 
@@ -226,6 +247,12 @@ class ConfigService:
             except OSError:
                 pass
             raise
+
+    def mark_explicit(self, *keys: str) -> None:
+        """Remember settings the user chose, so ``.env`` cannot override them."""
+        for key in keys:
+            if key not in self.config.explicit_keys:
+                self.config.explicit_keys.append(key)
 
     def add_recent_workspace(self, workspace: str) -> None:
         ws = str(Path(workspace))

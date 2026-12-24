@@ -1,0 +1,962 @@
+"""Chat card widgets: tool / thought / plan / trace cards, checkpoint chips, message bubbles.
+
+Split out of ``chat_panel.py`` (which re-exports these names for backwards
+compatibility). Pure widget code: no agent, session or storage logic.
+"""
+from __future__ import annotations
+
+import time
+
+from aura.ui.qt import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMenu,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSize,
+    Qt,
+    QTextEdit,
+    QTimer,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+    Signal,
+)
+from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
+from aura.ui.widgets.chat_markdown import prose_to_html, split_markdown_segments
+from aura.ui.widgets.file_icons import ui_icon
+
+
+class _CodeBlock(QFrame):
+    insert_requested = Signal(str)
+
+    def __init__(self, title: str, text: str, *, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("kali-code-block-3d")
+        self._code_text = text
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        title_bar = QFrame()
+        title_bar.setObjectName("kali-code-block-titlebar")
+        title_row = QHBoxLayout(title_bar)
+        title_row.setContentsMargins(12, 6, 10, 6)
+        title_row.setSpacing(6)
+        self.title = QLabel(title)
+        self.title.setObjectName("kali-code-block-title")
+        title_row.addWidget(self.title)
+        title_row.addStretch(1)
+
+        self.copy_btn = QPushButton("Copy")
+        self.copy_btn.setObjectName("kali-btn-ghost-3d")
+        self.copy_btn.clicked.connect(self._copy_code)
+        title_row.addWidget(self.copy_btn)
+
+        self.insert_btn = QPushButton("Insert")
+        self.insert_btn.setObjectName("kali-btn-ghost-3d")
+        self.insert_btn.setToolTip("Insert into active editor")
+        self.insert_btn.clicked.connect(lambda: self.insert_requested.emit(self._code_text))
+        title_row.addWidget(self.insert_btn)
+        layout.addWidget(title_bar)
+
+        self.editor = QTextEdit()
+        self.editor.setReadOnly(True)
+        self.editor.setPlainText(text)
+        self.editor.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
+        self.editor.setObjectName("kali-code-block-editor")
+        self._sync_height(text)
+        layout.addWidget(self.editor)
+
+    def set_code(self, title: str, text: str, *, final: bool = False) -> None:
+        self._code_text = text
+        self.title.setText(title)
+        self.editor.setPlainText(text)
+        self._sync_height(text)
+        bar = self.editor.verticalScrollBar()
+        bar.setValue(bar.maximum())
+        if final and not getattr(self, "_highlighted", False):
+            self._highlighted = True
+            try:
+                from aura.ui.widgets.highlighter import PygmentsHighlighter
+
+                lang = (title or "").strip().lower()
+                pseudo = f"snippet.{lang}" if lang and lang != "code" else None
+                self._highlighter = PygmentsHighlighter(self.editor.document(), pseudo)
+            except Exception:
+                self._highlighter = None
+
+    def _sync_height(self, text: str) -> None:
+        lines = max(3, text.count("\n") + 1)
+        height = min(280, max(76, lines * 18 + 20))
+        self.editor.setMinimumHeight(height)
+        self.editor.setMaximumHeight(280)
+
+    def _copy_code(self) -> None:
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self._code_text)
+        self.copy_btn.setText("Copied")
+        QTimer.singleShot(1400, lambda: self.copy_btn.setText("Copy"))
+_PLAN_STEP_ICONS = {
+    "completed": ("check", "#3fb950"),
+    "done": ("check", "#3fb950"),
+    "in_progress": ("activity", "#4daafc"),
+    "running": ("activity", "#4daafc"),
+}
+def _plan_step_icon(status: str):
+    name, color = _PLAN_STEP_ICONS.get(status, ("circle", "#8b8e96"))
+    return ui_icon(name, color, size=13)
+class _ToolCard(QFrame):
+    """Collapsible tool invocation card for clean agent trace inspection.
+
+    Optimistic rendering: a card is shown on tool start with a running
+    badge, then updated in place to completed/failed (never duplicated).
+    """
+
+    def __init__(
+        self,
+        title: str,
+        detail: str = "",
+        *,
+        state: str = "done",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("kali-tool-card-3d")
+        self.setProperty("state", state)
+        self._expanded = False
+        self._title = title
+        self._detail = detail
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 7, 10, 7)
+        layout.setSpacing(6)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(8)
+
+        self.badge = QLabel("")
+        self.badge.setObjectName("kali-chip-3d")
+        header.addWidget(self.badge)
+
+        self.title_label = QLabel(title)
+        self.title_label.setObjectName("kali-text-strong")
+        self.title_label.setWordWrap(True)
+        header.addWidget(self.title_label, 1)
+
+        self.preview_label = QLabel("")
+        self.preview_label.setObjectName("kali-text-muted")
+        header.addWidget(self.preview_label)
+
+        self.toggle_btn = QPushButton("")
+        self.toggle_btn.setObjectName("kali-btn-ghost-3d")
+        self._set_toggle_icon(False)
+        self.toggle_btn.setVisible(bool(detail.strip()))
+        self.toggle_btn.clicked.connect(self._toggle)
+        header.addWidget(self.toggle_btn)
+        layout.addLayout(header)
+
+        self.detail_view = QPlainTextEdit(detail)
+        self.detail_view.setObjectName("kali-tool-card-body")
+        self.detail_view.setReadOnly(True)
+        self.detail_view.setMaximumHeight(160)
+        self.detail_view.setVisible(False)
+        layout.addWidget(self.detail_view)
+        self.apply_state(state, detail)
+
+    def apply_state(self, state: str, detail: str = "") -> None:
+        """Refresh badge/glyph/preview without rebuilding the card."""
+        self.setProperty("state", state)
+        icon_name, icon_color = {
+            "done": ("check", "#3fb950"),
+            "fail": ("alert", "#f85149"),
+            "running": ("activity", "#4daafc"),
+            "wait": ("info", "#8b8e96"),
+        }.get(state, ("info", "#8b8e96"))
+        icon = ui_icon(icon_name, icon_color, size=12)
+        self.badge.setText("")
+        self.badge.setFixedSize(16, 16)
+        if not icon.isNull():
+            self.badge.setPixmap(icon.pixmap(12, 12))
+        self.badge.setProperty("state", state)
+        self.title_label.setText(self._title)
+        if detail:
+            self._detail = detail
+            self.detail_view.setPlainText(detail)
+            self.detail_view.setMaximumHeight(160)
+        one_line = " ".join((self._detail or "").split())[:72]
+        self.preview_label.setText(one_line)
+        self.preview_label.setVisible(bool(one_line))
+        self.toggle_btn.setVisible(bool((self._detail or "").strip()))
+        style = self.style()
+        style.unpolish(self)
+        style.polish(self)
+
+    def set_running(self, detail: str = "") -> None:
+        self._title = self._title.split(" · started")[0]
+        self.apply_state("running", detail)
+
+    def set_done(self, detail: str = "") -> None:
+        self._title = self._title.split(" · ")[0]
+        self.apply_state("done", detail)
+
+    def set_failed(self, detail: str = "") -> None:
+        self._title = self._title.split(" · ")[0]
+        self.apply_state("fail", detail)
+
+    def _set_toggle_icon(self, expanded: bool) -> None:
+        icon = ui_icon("chevron_down" if expanded else "chevron_right", "#8b8e96", size=12)
+        if not icon.isNull():
+            self.toggle_btn.setIcon(icon)
+            self.toggle_btn.setIconSize(QSize(12, 12))
+
+    def _toggle(self) -> None:
+        self._expanded = not self._expanded
+        self.detail_view.setVisible(self._expanded)
+        self._set_toggle_icon(self._expanded)
+class _ThoughtCard(QFrame):
+    """Collapsible reasoning block for Kilo ACP / reasoning model thoughts."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("kali-tool-card-3d")
+        self.setProperty("state", "thinking")
+        self._expanded = False
+        self._text = ""
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 7, 10, 7)
+        layout.setSpacing(6)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(8)
+        self.title_label = QLabel("Reasoning")
+        self.title_label.setObjectName("kali-text-strong")
+        header.addWidget(self.title_label, 1)
+
+        self.toggle_btn = QPushButton("Show")
+        self.toggle_btn.setObjectName("kali-btn-ghost-3d")
+        self.toggle_btn.clicked.connect(self._toggle)
+        header.addWidget(self.toggle_btn)
+        layout.addLayout(header)
+
+        self.body = QPlainTextEdit()
+        self.body.setObjectName("kali-tool-card-body")
+        self.body.setReadOnly(True)
+        self.body.setMaximumHeight(160)
+        self.body.setVisible(False)
+        layout.addWidget(self.body)
+
+    def append_thought(self, delta: str) -> None:
+        self._text += delta
+        self.title_label.setText(f"Reasoning ({len(self._text)} chars)")
+        self.body.setPlainText(self._text)
+
+    def _toggle(self) -> None:
+        self._expanded = not self._expanded
+        self.body.setVisible(self._expanded)
+        self.toggle_btn.setText("Hide" if self._expanded else "Show")
+class _BackgroundAgentCard(QFrame):
+    """Live card for a parallel ``kilo run`` background agent."""
+
+    cancel_requested = Signal()
+    open_requested = Signal(str)
+
+    def __init__(
+        self,
+        title: str,
+        worktree: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("kali-tool-card-3d")
+        self._worktree = worktree
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 7, 10, 7)
+        layout.setSpacing(6)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(8)
+        self.title_label = QLabel(f"Background agent — {title}")
+        self.title_label.setObjectName("kali-text-strong")
+        header.addWidget(self.title_label, 1)
+        self.status_label = QLabel("running")
+        self.status_label.setObjectName("kali-text-muted")
+        header.addWidget(self.status_label)
+        self.cancel_btn = QPushButton("Stop")
+        self.cancel_btn.setObjectName("kali-btn-ghost-3d")
+        self.cancel_btn.clicked.connect(self.cancel_requested.emit)
+        header.addWidget(self.cancel_btn)
+        self.open_btn = QPushButton("Open")
+        self.open_btn.setObjectName("kali-btn-ghost-3d")
+        self.open_btn.setToolTip("Open this agent's worktree as the workspace")
+        self.open_btn.setVisible(bool(worktree))
+        self.open_btn.clicked.connect(lambda: self.open_requested.emit(worktree))
+        header.addWidget(self.open_btn)
+        layout.addLayout(header)
+
+        self.body = QPlainTextEdit()
+        self.body.setObjectName("kali-tool-card-body")
+        self.body.setReadOnly(True)
+        self.body.setMaximumHeight(180)
+        layout.addWidget(self.body)
+
+        self._text = ""
+
+    def append_line(self, line: str) -> None:
+        self._text += line + "\n"
+        if len(self._text) > 60000:
+            self._text = self._text[-60000:]
+        self.body.setPlainText(self._text)
+        cursor = self.body.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        self.body.setTextCursor(cursor)
+
+    def set_status(self, text: str) -> None:
+        self.status_label.setText(text)
+
+    def finish(self, ok: bool, detail: str = "") -> None:
+        self.status_label.setText(detail or ("done" if ok else "failed"))
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.setText("Done" if ok else "Ended")
+class _PlanCard(QFrame):
+    """Live plan checklist updated from Kilo ACP PlanUpdate events."""
+
+    execute_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("kali-card-3d")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(4)
+
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        self.title = QLabel("Execution Plan")
+        self.title.setObjectName("kali-text-strong")
+        head.addWidget(self.title, 1)
+        self.count_label = QLabel("")
+        self.count_label.setObjectName("kali-text-muted")
+        head.addWidget(self.count_label)
+        self.exec_btn = QPushButton("Execute Plan")
+        self.exec_btn.setObjectName("kali-btn-primary-3d")
+        self.exec_btn.setToolTip("Switch to Code mode and execute this plan step by step")
+        self.exec_btn.clicked.connect(self.execute_requested.emit)
+        head.addWidget(self.exec_btn)
+        layout.addLayout(head)
+
+        self.steps_layout = QVBoxLayout()
+        self.steps_layout.setContentsMargins(0, 0, 0, 0)
+        self.steps_layout.setSpacing(3)
+        layout.addLayout(self.steps_layout)
+
+    def set_steps(self, steps: tuple[dict[str, object], ...] | list[dict[str, object]]) -> None:
+        while self.steps_layout.count():
+            item = self.steps_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        done_count = 0
+        for step in steps:
+            content = str(
+                step.get("content") or step.get("title") or step.get("text") or ""
+            ).strip()
+            if not content:
+                continue
+            status = str(step.get("status", "pending")).lower()
+            if status in {"completed", "done"}:
+                done_count += 1
+            row = QWidget()
+            row.setProperty("state", status)
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.setSpacing(6)
+            icon_label = QLabel("")
+            icon_label.setFixedSize(16, 16)
+            step_icon = _plan_step_icon(status)
+            if not step_icon.isNull():
+                icon_label.setPixmap(step_icon.pixmap(13, 13))
+            row_layout.addWidget(icon_label, 0, Qt.AlignmentFlag.AlignTop)
+            text_label = QLabel(content)
+            text_label.setObjectName("planStepRow")
+            text_label.setProperty("state", status)
+            text_label.setWordWrap(True)
+            row_layout.addWidget(text_label, 1)
+            self.steps_layout.addWidget(row)
+        total = self.steps_layout.count()
+        self.count_label.setText(f"{done_count}/{total}" if total else "")
+        self.setVisible(total > 0)
+class _ExecutionTrace(QFrame):
+    """One collapsible execution trace per assistant turn (D5/G8).
+
+    Groups a turn's tool calls, diffs, code writes and results under a
+    single collapsed header instead of streaming loose cards into the feed.
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("kali-trace-3d")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 6, 10, 6)
+        lay.setSpacing(6)
+
+        self.header = QToolButton()
+        self.header.setObjectName("kali-trace-header")
+        self.header.setText("Execution trace (0 events)")
+        self.header.setCheckable(True)
+        self.header.setChecked(False)
+        self.header.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.header.toggled.connect(self._on_toggle)
+        lay.addWidget(self.header)
+
+        self.body_host = QWidget()
+        self.body_host.setObjectName("kali-trace-body")
+        self.body = QVBoxLayout(self.body_host)
+        self.body.setContentsMargins(0, 0, 0, 0)
+        self.body.setSpacing(6)
+        self.body_host.setVisible(False)
+        lay.addWidget(self.body_host)
+        self._event_count = 0
+
+    def _on_toggle(self, checked: bool) -> None:
+        self.body_host.setVisible(checked)
+
+    def add_event(self, widget: QWidget) -> None:
+        self._event_count += 1
+        self.body.addWidget(widget)
+        self.header.setText(f"Execution trace ({self._event_count} event{'s' if self._event_count != 1 else ''})")
+
+    @property
+    def event_count(self) -> int:
+        return self._event_count
+class _SubagentFanOutCard(QFrame):
+    """Collapsible card showing parallel subagent invocations (fan-out).
+
+    Qoder-style: when Kilo forks multiple subagents, show them as a group
+    with individual status indicators and inline results.
+    """
+
+    subagent_selected = Signal(str)  # subagent_id
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("kali-fanout-card-3d")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(6)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(8)
+
+        self.title = QLabel("Subagent Fan-Out")
+        self.title.setObjectName("kali-text-strong")
+        header.addWidget(self.title, 1)
+
+        self.count_label = QLabel("0 subagents")
+        self.count_label.setObjectName("kali-text-muted")
+        header.addWidget(self.count_label)
+
+        self.toggle_btn = QToolButton()
+        self.toggle_btn.setObjectName("kali-trace-header")
+        self._set_toggle_icon(False)
+        self.toggle_btn.setCheckable(True)
+        self.toggle_btn.setChecked(False)
+        self.toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.toggle_btn.toggled.connect(self._on_toggle)
+        header.addWidget(self.toggle_btn)
+
+        lay.addLayout(header)
+
+        self.body_host = QWidget()
+        self.body_host.setObjectName("kali-fanout-body")
+        self.body = QVBoxLayout(self.body_host)
+        self.body.setContentsMargins(0, 8, 0, 0)
+        self.body.setSpacing(4)
+        self.body_host.setVisible(False)
+        lay.addWidget(self.body_host)
+
+        self._subagents: dict[str, dict] = {}
+
+    def _set_toggle_icon(self, expanded: bool) -> None:
+        icon = ui_icon("chevron_down" if expanded else "chevron_right", "#8b8e96", size=12)
+        if not icon.isNull():
+            self.toggle_btn.setIcon(icon)
+            self.toggle_btn.setIconSize(QSize(12, 12))
+
+    def _on_toggle(self, checked: bool) -> None:
+        self.body_host.setVisible(checked)
+        self._set_toggle_icon(checked)
+
+    def add_subagent(self, subagent_id: str, title: str, status: str = "running") -> None:
+        """Add or update a subagent in the fan-out."""
+        if subagent_id in self._subagents:
+            # Update existing
+            row = self._subagents[subagent_id]["widget"]
+            self._update_subagent_row(row, title, status)
+        else:
+            # Create new row
+            row = self._create_subagent_row(subagent_id, title, status)
+            self._subagents[subagent_id] = {"widget": row, "title": title, "status": status}
+            self.body.addWidget(row)
+
+        self.count_label.setText(f"{len(self._subagents)} subagent{'s' if len(self._subagents) != 1 else ''}")
+
+    def _create_subagent_row(self, subagent_id: str, title: str, status: str) -> QWidget:
+        from aura.ui.qt import QFrame, QHBoxLayout, QLabel, QToolButton
+
+        row = QFrame()
+        row.setObjectName("fanoutRow")
+        row.setProperty("state", status)
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(8, 6, 8, 6)
+        row_layout.setSpacing(8)
+
+        status_label = QLabel("")
+        status_label.setObjectName("kali-chip-3d")
+        status_label.setProperty("state", status)
+        status_label.setFixedSize(16, 16)
+        self._set_status_icon(status_label, status)
+        row_layout.addWidget(status_label)
+
+        title_label = QLabel(title)
+        title_label.setObjectName("kali-text")
+        title_label.setWordWrap(True)
+        row_layout.addWidget(title_label, 1)
+
+        details_btn = QToolButton()
+        details_btn.setObjectName("kali-strip-btn")
+        details_icon = ui_icon("more", "#8b8e96", size=16)
+        if not details_icon.isNull():
+            details_btn.setIcon(details_icon)
+            details_btn.setIconSize(QSize(16, 16))
+        details_btn.setToolTip("View subagent details")
+        details_btn.clicked.connect(lambda: self.subagent_selected.emit(subagent_id))
+        row_layout.addWidget(details_btn)
+
+        return row
+
+    _SUBAGENT_STATUS_ICONS = {
+        "running": ("activity", "#d29922"),
+        "completed": ("check", "#3fb950"),
+        "failed": ("close", "#f85149"),
+    }
+
+    def _set_status_icon(self, label: QLabel, status: str) -> None:
+        icon_name, color = self._SUBAGENT_STATUS_ICONS.get(status, ("activity", "#8b8e96"))
+        icon = ui_icon(icon_name, color, size=14)
+        if not icon.isNull():
+            label.setPixmap(icon.pixmap(14, 14))
+
+    def _update_subagent_row(self, row: QWidget, title: str, status: str) -> None:
+        row.setProperty("state", status)
+        status_label = row.findChild(QLabel, "")
+        if status_label:
+            self._set_status_icon(status_label, status)
+            status_label.setProperty("state", status)
+            status_label.style().unpolish(status_label)
+            status_label.style().polish(status_label)
+        title_label = row.findChild(QLabel, "", Qt.FindChildrenRecursively)
+        if title_label and title_label.objectName() == "kali-text":
+            title_label.setText(title)
+        row.style().unpolish(row)
+        row.style().polish(row)
+class _VerificationGateCard(QFrame):
+    """Qoder-style verification gate: shows auto-verify result with one-click re-run.
+
+    Displays pass/fail status, failure summary, and a 'Re-run' button.
+    """
+
+    re_run_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("kali-verification-gate-3d")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(8)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(8)
+
+        self.status_badge = QLabel("")
+        self.status_badge.setObjectName("kali-chip-3d")
+        self.status_badge.setProperty("state", "pending")
+        self.status_badge.setFixedSize(18, 18)
+        self._set_badge_icon("info", "#8b8e96")
+        header.addWidget(self.status_badge)
+
+        self.title = QLabel("Verification")
+        self.title.setObjectName("kali-text-strong")
+        header.addWidget(self.title, 1)
+
+        self.detail = QLabel("")
+        self.detail.setObjectName("kali-text-muted")
+        self.detail.setWordWrap(True)
+        header.addWidget(self.detail, 1)
+
+        self.rerun_btn = QPushButton("Re-run")
+        self.rerun_btn.setObjectName("kali-btn-secondary-3d")
+        self.rerun_btn.setVisible(False)
+        self.rerun_btn.clicked.connect(self.re_run_requested.emit)
+        header.addWidget(self.rerun_btn)
+
+        lay.addLayout(header)
+
+        self.output_area = QTextEdit()
+        self.output_area.setObjectName("verificationOutput")
+        self.output_area.setReadOnly(True)
+        self.output_area.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
+        self.output_area.setMaximumHeight(120)
+        self.output_area.setVisible(False)
+        lay.addWidget(self.output_area)
+
+        self.setVisible(False)
+
+    def _set_badge_icon(self, name: str, color: str) -> None:
+        icon = ui_icon(name, color, size=14)
+        if not icon.isNull():
+            self.status_badge.setPixmap(icon.pixmap(14, 14))
+
+    def set_result(self, passed: bool, exit_code: int, output: str, command: str) -> None:
+        self.setVisible(True)
+        if passed:
+            self._set_badge_icon("check", "#3fb950")
+            self.status_badge.setProperty("state", "success")
+            self.title.setText("Verification Passed")
+            self.detail.setText(f"{command} exited {exit_code}")
+            self.rerun_btn.setVisible(False)
+        else:
+            self._set_badge_icon("alert", "#f85149")
+            self.status_badge.setProperty("state", "error")
+            self.title.setText("Verification Failed")
+            self.detail.setText(f"{command} exited {exit_code}")
+            self.rerun_btn.setVisible(True)
+            self.output_area.setPlainText(output[:3000])
+            self.output_area.setVisible(True)
+        self.status_badge.style().unpolish(self.status_badge)
+        self.status_badge.style().polish(self.status_badge)
+class _CheckpointChipBar(QFrame):
+    """Qoder-style checkpoint chips: per-turn git checkpoints with one-click rollback.
+
+    Shows a horizontal scroll of checkpoint chips; click to diff, right-click to restore.
+    """
+
+    checkpoint_selected = Signal(str)  # checkpoint_id
+    checkpoint_restore = Signal(str)   # checkpoint_id
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("kali-checkpoint-bar-3d")
+        from aura.ui.qt import QHBoxLayout, QLabel, Qt, QWidget
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(8, 6, 8, 6)
+        lay.setSpacing(6)
+
+        label = QLabel("Checkpoints")
+        label.setObjectName("kali-text-muted")
+        lay.addWidget(label)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setFixedHeight(44)
+
+        self.chips_host = QWidget()
+        self.chips_layout = QHBoxLayout(self.chips_host)
+        self.chips_layout.setContentsMargins(0, 0, 0, 0)
+        self.chips_layout.setSpacing(6)
+        self.chips_layout.addStretch(1)
+
+        self.scroll.setWidget(self.chips_host)
+        lay.addWidget(self.scroll, 1)
+
+        self._checkpoints: list[dict] = []
+
+    def add_checkpoint(self, checkpoint_id: str, label: str, file_count: int, timestamp: float) -> None:
+        from datetime import datetime
+
+        from aura.ui.qt import QPushButton
+
+        # Remove stretch
+        while self.chips_layout.count() and self.chips_layout.itemAt(self.chips_layout.count() - 1).spacerItem():
+            self.chips_layout.takeAt(self.chips_layout.count() - 1)
+
+        time_str = datetime.fromtimestamp(timestamp).strftime("%H:%M:%S")
+        chip = QPushButton(f"{label} ({file_count} files, {time_str})")
+        chip.setObjectName("kali-checkpoint-chip")
+        chip.setProperty("checkpoint_id", checkpoint_id)
+        chip.setToolTip(f"Checkpoint: {label}\n{file_count} files\n{time_str}\nClick to diff, right-click to restore")
+        chip.clicked.connect(lambda: self.checkpoint_selected.emit(checkpoint_id))
+        chip.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        chip.customContextMenuRequested.connect(lambda pos: self._show_restore_menu(chip, pos))
+        self.chips_layout.addWidget(chip)
+
+        self._checkpoints.append({
+            "id": checkpoint_id,
+            "label": label,
+            "file_count": file_count,
+            "timestamp": timestamp,
+        })
+
+        # Re-add stretch
+        self.chips_layout.addStretch(1)
+
+    def _show_restore_menu(self, chip: QPushButton, pos) -> None:
+        menu = QMenu(chip)
+        restore_action = menu.addAction("Restore this checkpoint")
+        restore_action.triggered.connect(
+            lambda: self.checkpoint_restore.emit(chip.property("checkpoint_id"))
+        )
+        menu.exec(chip.mapToGlobal(pos))
+
+    def clear(self) -> None:
+        while self.chips_layout.count():
+            item = self.chips_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self.chips_layout.addStretch(1)
+        self._checkpoints.clear()
+class _MessageBubble(QFrame):
+    """Full-width message row with avatar, author, copy action, and markdown segments."""
+
+    code_insert_requested = Signal(str)
+    diff_apply_requested = Signal(str, str)  # file_path, new_content
+    diff_revert_requested = Signal(str)      # file_path
+
+    _AVATAR_GLYPHS = {
+        "user": "U",
+        "assistant": "K",
+        "tool": "⚙",
+        "error": "!",
+    }
+
+    def __init__(
+        self,
+        author: str,
+        body: str,
+        *,
+        kind: str = "assistant",
+        tokens: dict[str, str] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("kali-message-bubble-3d")
+        self.kind = kind
+        self.raw_text = body
+        self._tokens = tokens or DEFAULT_TOKENS
+        self._segment_widgets: list[tuple[str, QWidget]] = []
+
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 4, 0, 4)
+        outer.setSpacing(10)
+
+        is_user = kind == "user"
+        col = QVBoxLayout()
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(4)
+
+        if not is_user:
+            glyph = self._AVATAR_GLYPHS.get(kind, "?")
+            avatar = QLabel("")
+            avatar.setObjectName("msgAvatar")
+            avatar.setProperty("kind", kind)
+            avatar.setFixedSize(24, 24)
+            avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            avatar_icon = {"tool": "settings", "error": "alert"}.get(kind)
+            icon = ui_icon(avatar_icon, "#a3adbd", size=14) if avatar_icon else None
+            if icon is not None and not icon.isNull():
+                avatar.setPixmap(icon.pixmap(14, 14))
+            else:
+                avatar.setText(glyph)
+            outer.addWidget(avatar, 0, Qt.AlignmentFlag.AlignTop)
+
+        if not is_user:
+            meta = QHBoxLayout()
+            meta.setContentsMargins(0, 0, 0, 0)
+            meta.setSpacing(8)
+            self.author = QLabel(author)
+            self.author.setObjectName("kali-text-strong")
+            meta.addWidget(self.author)
+            self.header_badge = QLabel("")
+            self.header_badge.setObjectName("kali-text-faint")
+            self.header_badge.setVisible(False)
+            meta.addWidget(self.header_badge)
+            self.time_label = QLabel(time.strftime("%H:%M"))
+            self.time_label.setObjectName("kali-text-muted")
+            meta.addWidget(self.time_label)
+            meta.addStretch(1)
+
+            self.usage_label = QLabel("")
+            self.usage_label.setObjectName("kali-text-muted")
+            self.usage_label.setVisible(False)
+            meta.addWidget(self.usage_label)
+
+            if kind == "assistant":
+                self.copy_msg_btn = QPushButton("Copy")
+                self.copy_msg_btn.setObjectName("kali-btn-ghost-3d")
+                self.copy_msg_btn.clicked.connect(self._copy_message)
+                meta.addWidget(self.copy_msg_btn)
+            else:
+                self.copy_msg_btn = None
+            col.addLayout(meta)
+
+        self.bubble = QFrame()
+        self.bubble.setObjectName("kali-message-bubble-inner")
+        self.bubble.setProperty("kind", kind)
+        self._layout = QVBoxLayout(self.bubble)
+        self._layout.setContentsMargins(
+            0 if kind == "assistant" else 12,
+            0 if kind == "assistant" else 8,
+            0 if kind == "assistant" else 12,
+            0 if kind == "assistant" else 8,
+        )
+        self._layout.setSpacing(6)
+
+        self.body = QLabel(body)
+        self.body.setObjectName("kali-message-body")
+        self.body.setWordWrap(True)
+        self.body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.body.setTextFormat(Qt.TextFormat.PlainText)
+        self.body.setVisible(False)
+        self._layout.addWidget(self.body)
+
+        if is_user:
+            # D5/G6: compact right-aligned turn; timestamp lives in the
+            # bubble footer, no avatar column.
+            self.time_label = QLabel(time.strftime("%H:%M"))
+            self.time_label.setObjectName("kali-text-faint")
+            self.time_label.setAlignment(Qt.AlignmentFlag.AlignRight)
+            self._layout.addWidget(self.time_label)
+            self.bubble.setMaximumWidth(560)
+            self.usage_label = QLabel("")
+            self.usage_label.setObjectName("kali-text-muted")
+            self.usage_label.setVisible(False)
+            self.header_badge = QLabel("")
+            self.header_badge.setVisible(False)
+            self.copy_msg_btn = None
+            self.author = QLabel(author)
+            outer.addStretch(1)
+            outer.addLayout(col, 0)
+        else:
+            outer.addLayout(col, 1)
+
+        col.addWidget(self.bubble)
+
+        if body:
+            self.set_text(body)
+
+    def set_header(self, agent: str, routing: str, model: str, is_local: bool, when: str = "") -> None:
+        """Assistant header badges: `ASSISTANT · routing · model · locality · time` (D5/G7)."""
+        if getattr(self, "kind", "") != "assistant":
+            return
+        parts = ["ASSISTANT"]
+        if routing:
+            parts.append(routing)
+        if model:
+            parts.append(model)
+        parts.append("Local" if is_local else "Remote")
+        if when:
+            parts.append(when)
+        self.header_badge.setText(" · ".join(parts))
+        self.header_badge.setVisible(True)
+
+    def set_usage(self, prompt_tokens: int, eval_tokens: int, model: str = "") -> None:
+        if prompt_tokens > 0 or eval_tokens > 0:
+            parts = []
+            if model:
+                parts.append(model)
+            parts.append(f"{prompt_tokens} in · {eval_tokens} out tok")
+            self.usage_label.setText(" · ".join(parts))
+            self.usage_label.setVisible(True)
+
+    def _copy_message(self) -> None:
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self.raw_text)
+        if self.copy_msg_btn is not None:
+            self.copy_msg_btn.setText("Copied")
+            QTimer.singleShot(1400, lambda: self.copy_msg_btn.setText("Copy"))
+
+    def set_text(self, text: str, *, final: bool = False) -> None:
+        self.raw_text = text
+        if self.kind != "assistant":
+            self.body.setTextFormat(Qt.TextFormat.PlainText)
+            self.body.setText(text)
+            self.body.setVisible(bool(text))
+            return
+
+        segments = split_markdown_segments(text)
+        if not segments:
+            for _, widget in self._segment_widgets:
+                widget.deleteLater()
+            self._segment_widgets.clear()
+            self.body.setText("")
+            self.body.setVisible(False)
+            return
+
+        # Fast-path pure single prose turn into self.body to avoid churn while streaming.
+        if len(segments) == 1 and segments[0][0] == "prose" and not self._segment_widgets:
+            self.body.setTextFormat(Qt.TextFormat.RichText)
+            self.body.setOpenExternalLinks(False)
+            self.body.setText(prose_to_html(segments[0][2], self._tokens))
+            self.body.setVisible(True)
+            return
+
+        self.body.setVisible(False)
+        # Update matching leading widgets in place, then replace/append only tail changes.
+        reuse = 0
+        for idx, (seg_kind, lang, content) in enumerate(segments):
+            if idx < len(self._segment_widgets) and self._segment_widgets[idx][0] == seg_kind:
+                widget = self._segment_widgets[idx][1]
+                if seg_kind == "prose" and isinstance(widget, QLabel):
+                    widget.setText(prose_to_html(content, self._tokens))
+                    reuse += 1
+                    continue
+                if seg_kind == "code" and isinstance(widget, _CodeBlock):
+                    widget.set_code(lang, content, final=final)
+                    reuse += 1
+                    continue
+            break
+
+        while len(self._segment_widgets) > reuse:
+            _, stale = self._segment_widgets.pop()
+            self._layout.removeWidget(stale)
+            stale.deleteLater()
+
+        for seg_kind, lang, content in segments[reuse:]:
+            if seg_kind == "code":
+                block = _CodeBlock(lang, content, parent=self.bubble)
+                if final:
+                    block.set_code(lang, content, final=True)
+                block.insert_requested.connect(self.code_insert_requested.emit)
+                self._layout.addWidget(block)
+                self._segment_widgets.append(("code", block))
+            else:
+                lbl = QLabel(prose_to_html(content, self._tokens))
+                lbl.setObjectName("messageBody")
+                lbl.setWordWrap(True)
+                lbl.setTextFormat(Qt.TextFormat.RichText)
+                lbl.setOpenExternalLinks(False)
+                lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                self._layout.addWidget(lbl)
+                self._segment_widgets.append(("prose", lbl))
+
+    def append_text(self, text: str) -> None:
+        self.set_text(self.raw_text + text)
+
+    def add_widget(self, widget: QWidget) -> None:
+        self._layout.addWidget(widget)

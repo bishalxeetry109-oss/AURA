@@ -1303,10 +1303,10 @@ QLabel#breadcrumbFile {{
 }}
 
 /* Editor tabs sit on the editor surface, like VS Code */
-QTabWidget#editorTabs QTabBar {{
+QTabWidget#editorTabs QTabBar, QTabWidget#editorTabsB QTabBar {{
     background: {t["editor_bg"]};
 }}
-QTabWidget#editorTabs QTabBar::tab {{
+QTabWidget#editorTabs QTabBar::tab, QTabWidget#editorTabsB QTabBar::tab {{
     padding: 5px 10px 4px 10px;
 }}
 QTabBar::tab:selected {{
@@ -3414,22 +3414,31 @@ QWidget#modelsPagePanel {{
 /* ======================================================
    Docked panels: flat Cursor-style title bars
    ====================================================== */
-QDockWidget#dock_terminal {{
+QDockWidget#dock_terminal,
+QDockWidget#dock_explorer,
+QDockWidget#dock_agent {{
     border: none;
-    border-top: 1px solid {t["border"]};
     background: {t["sidebar"]};
+}}
+QDockWidget#dock_terminal {{
+    border-top: 1px solid {t["border"]};
+}}
+QDockWidget#dock_explorer {{
+    border-right: 1px solid {t["border"]};
+}}
+QDockWidget#dock_agent {{
+    border-left: 1px solid {t["border"]};
 }}
 QWidget#dockTitleBar {{
     background: {t["sidebar"]};
-    border-bottom: 1px solid {t["border"]};
-    border-top-color: {t["bevel_top"]};
-    min-height: 22px;
+    border: none;
+    min-height: 26px;
 }}
 QLabel#dockTitleLabel {{
     color: {t["text_muted"]};
     font-size: 8pt;
-    font-weight: 600;
-    letter-spacing: 0.5px;
+    font-weight: 500;
+    letter-spacing: 0.3px;
     text-transform: uppercase;
 }}
 QToolButton#dockTitleButton {{
@@ -3438,10 +3447,22 @@ QToolButton#dockTitleButton {{
     border: none;
     border-radius: {r_sm}px;
     font-size: 8pt;
-    padding: 1px 6px;
+    padding: 2px 7px;
 }}
 QToolButton#dockTitleButton:hover {{
-    background: {t["surface_alt"]};
+    background: {t["surface_hover"]};
+    color: {t["text"]};
+}}
+QToolButton#splitCloseButton {{
+    background: transparent;
+    color: {t["text_faint"]};
+    border: none;
+    border-radius: {r_sm}px;
+    font-size: 8pt;
+    padding: 1px 4px;
+}}
+QToolButton#splitCloseButton:hover {{
+    background: {t["surface_hover"]};
     color: {t["text"]};
 }}
 /* Bottom panel tabs */
@@ -3454,25 +3475,41 @@ QTabWidget#kali-bottom-tabs::pane {{
     background: {t["surface"]};
 }}
 QTabWidget#kali-bottom-tabs QTabBar::tab {{
-    background: {t["surface_alt"]};
+    background: transparent;
     color: {t["text_muted"]};
-    border: 1px solid {t["border"]};
-    border-bottom-color: {t["border_subtle"]};
-    border-top-left-radius: {r_sm}px;
-    border-top-right-radius: {r_sm}px;
+    border: none;
+    border-bottom: 2px solid transparent;
     min-width: 70px;
     padding: 4px 10px;
     margin-right: 2px;
     font-size: 8pt;
 }}
 QTabWidget#kali-bottom-tabs QTabBar::tab:selected {{
-    background: {t["surface"]};
     color: {t["text"]};
-    border-bottom-color: {t["surface"]};
+    border-bottom: 2px solid {t["accent"]};
 }}
 QTabWidget#kali-bottom-tabs QTabBar::tab:hover:!selected {{
-    background: {t["surface_hover"]};
+    color: {t["text"]};
 }}
 
+QWidget#welcomeOverlay {{
+    background: {t["editor_bg"]};
+}}
+QLabel#welcomeLogo {{
+    color: {t["accent"]};
+    font-size: 30pt;
+    font-weight: 700;
+}}
+QLabel#welcomeTitle {{
+    color: {t["text"]};
+    font-size: 15pt;
+    font-weight: 600;
+    padding-top: 6px;
+}}
+QLabel#welcomeItem {{
+    color: {t["text_muted"]};
+    font-size: 10pt;
+    padding-top: 12px;
+}}
 {cyber_extra}
 """
