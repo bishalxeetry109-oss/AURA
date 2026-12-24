@@ -72,6 +72,60 @@ except Exception:  # pragma: no cover - PyQt6 fallback
         QSplitter = None  # type: ignore
         QShortcut = None  # type: ignore
 from aura.ui.theme.tokens import LAYOUT, PANEL, build_qss, resolve_theme, tokens_for
+
+
+class _CommitMsgWorkerSignals(QObject):
+    done = Signal(str)
+    failed = Signal(str)
+
+
+class _CommitMsgWorker(QRunnable):
+    """One-shot LLM call that turns a git diff into a commit message."""
+
+    def __init__(self, base_url: str, model: str, api_key: str, diff_text: str) -> None:
+        super().__init__()
+        self.base_url = base_url
+        self.model = model
+        self.api_key = api_key
+        self.diff_text = diff_text
+        self.signals = _CommitMsgWorkerSignals()
+
+    def run(self) -> None:  # noqa: N802 (Qt API)
+        try:
+            import httpx
+
+            prompt = (
+                "Write one concise git commit message for this diff. "
+                "Imperative mood, max 72 characters, no quotes. "
+                "Reply with the message only.\n\n"
+                + self.diff_text[:12000]
+            )
+            url = self.base_url.rstrip("/")
+            headers = {}
+            if self.api_key:
+                headers["Authorization"] = f"Bearer {self.api_key}"
+            if url.endswith("/v1") or "/v1/" in url or "api.openai.com" in url:
+                response = httpx.post(
+                    f"{url}/chat/completions",
+                    json={
+                        "model": self.model,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "max_tokens": 60,
+                    },
+                    headers=headers,
+                    timeout=90,
+                )
+                message = response.json()["choices"][0]["message"]["content"]
+            else:
+                response = httpx.post(
+                    f"{url}/api/generate",
+                    json={"model": self.model, "prompt": prompt, "stream": False},
+                    timeout=120,
+                )
+                message = response.json().get("response", "")
+            self.signals.done.emit(message)
+        except Exception as exc:
+            self.signals.failed.emit(f"{type(exc).__name__}: {exc}")
 from aura.ui.widgets.activity_panel import ActivityPanel
 from aura.ui.widgets.automation_panel import AutomationPanel
 from aura.ui.widgets.changes_panel import ChangesPanel
@@ -2215,6 +2269,7 @@ class MainWindow(QMainWindow):
             lambda _=None: self._select_workspace("git")
         )
         self.chat_panel.run_finished.connect(self.explorer_panel.refresh_git)
+        self.git_panel.commit_message_requested.connect(self._generate_commit_message)
         self.chat_panel.run_finished.connect(self._refresh_open_editors)
         self.chat_panel.activity.connect(self._on_agent_activity)
         self.chat_panel.status_changed.connect(self._set_agent_status)
@@ -2435,6 +2490,35 @@ class MainWindow(QMainWindow):
         """Reload clean tabs after an agent may have changed files externally."""
         for path in self.editor_tabs.open_paths():
             self._sync_external_change(path)
+
+    def _generate_commit_message(self, diff_text: str) -> None:
+        """Generate a commit message from the diff via the configured model."""
+        ai = self.state.config_service.config.ai
+        base_url = str(getattr(ai, "base_url", "") or "")
+        model = str(getattr(ai, "model_name", "") or "")
+        api_key = str(getattr(ai, "api_key", "") or "")
+        if not base_url or not model:
+            self.statusBar().showMessage("Configure a model first (Tools: AI Model)", 4000)
+            return
+        self.git_panel.ai_msg_btn.setEnabled(False)
+        self.statusBar().showMessage("Generating commit message\u2026", 2500)
+        worker = _CommitMsgWorker(base_url, model, api_key, diff_text)
+        worker.signals.done.connect(self._on_commit_message_done)
+        worker.signals.failed.connect(self._on_commit_message_failed)
+        QThreadPool.globalInstance().start(worker)
+
+    def _on_commit_message_done(self, message: str) -> None:
+        self.git_panel.ai_msg_btn.setEnabled(True)
+        stripped = message.strip().strip('"')
+        if not stripped:
+            self.statusBar().showMessage("Model returned an empty message", 4000)
+            return
+        self.git_panel.commit_input.setText(stripped.splitlines()[0][:100])
+        self.statusBar().showMessage("Commit message generated", 3000)
+
+    def _on_commit_message_failed(self, err: str) -> None:
+        self.git_panel.ai_msg_btn.setEnabled(True)
+        self.statusBar().showMessage(f"Commit message failed: {err}", 5000)
 
     def _show_changes_dock(self) -> None:
         """Agent changes run internally; surfaces a lightweight status note."""

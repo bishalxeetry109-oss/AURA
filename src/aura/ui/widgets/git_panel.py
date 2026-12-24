@@ -97,6 +97,7 @@ class GitPanel(QWidget):
     """Source control view: stage, commit, branches, history, remote sync."""
 
     review_requested_signal = Signal(str)
+    commit_message_requested = Signal(str)
     worktree_open_requested = Signal(str)
     open_diff_requested = Signal(str, bool)  # repo-relative path, staged
 
@@ -238,6 +239,12 @@ class GitPanel(QWidget):
         )
         actions.addWidget(unstage_all_btn)
         actions.addStretch(1)
+        self.ai_msg_btn = QPushButton("AI Message")
+        self.ai_msg_btn.setObjectName("compactButton")
+        self.ai_msg_btn.setProperty("secondary", True)
+        self.ai_msg_btn.setToolTip("Generate a commit message from the diff")
+        self.ai_msg_btn.clicked.connect(self._request_commit_message)
+        actions.addWidget(self.ai_msg_btn)
         self.review_btn = QPushButton("Review with AI")
         self.review_btn.setObjectName("compactButton")
         self.review_btn.setProperty("secondary", True)
@@ -470,6 +477,24 @@ class GitPanel(QWidget):
         self.history_toggle.setArrowType(
             Qt.ArrowType.DownArrow if checked else Qt.ArrowType.RightArrow
         )
+
+    def _request_commit_message(self) -> None:
+        """Emit the diff so the app can generate a commit message."""
+        if not self._adapter or not self._adapter.is_repo():
+            self._set_status_style("No git repository", "mutedLabel")
+            return
+        try:
+            try:
+                diff = self._adapter.diff(staged=True)
+            except TypeError:
+                diff = self._adapter.diff()
+        except Exception as exc:
+            self._set_status_style(f"Git diff failed: {exc}", "chip", "fail")
+            return
+        if not diff.strip():
+            self._set_status_style("No changes to summarize", "mutedLabel")
+            return
+        self.commit_message_requested.emit(diff[:24000])
 
     def _request_review(self) -> None:
         if not self._adapter or not self._adapter.is_repo():

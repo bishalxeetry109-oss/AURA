@@ -8,6 +8,7 @@ from aura.ui.qt import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QObject,
     QPushButton,
     QRunnable,
@@ -124,6 +125,20 @@ class SearchPanel(QWidget):
         row.addWidget(self.search_btn)
         body_layout.addLayout(row)
 
+        replace_row = QHBoxLayout()
+        replace_row.setSpacing(8)
+        self.replace_edit = QLineEdit()
+        self.replace_edit.setObjectName("searchBar")
+        self.replace_edit.setPlaceholderText("Replace with\u2026")
+        self.replace_edit.returnPressed.connect(self.replace_all)
+        replace_row.addWidget(self.replace_edit, 1)
+        self.replace_btn = QPushButton("Replace All")
+        self.replace_btn.setObjectName("compactButton")
+        self.replace_btn.setToolTip("Replace all matches in the found files")
+        self.replace_btn.clicked.connect(self.replace_all)
+        replace_row.addWidget(self.replace_btn)
+        body_layout.addLayout(replace_row)
+
         self.results = QTreeWidget()
         self.results.setObjectName("flatTree")
         self.results.setIconSize(QSize(16, 16))
@@ -190,6 +205,57 @@ class SearchPanel(QWidget):
     def _on_error(self, err: str) -> None:
         self.search_btn.setEnabled(True)
         self._set_status(f"Error: {err}", "fail")
+
+    def replace_all(self) -> None:
+        """Replace every match of the query across the current result files."""
+        import re
+
+        query = self.query_edit.text()
+        replacement = self.replace_edit.text()
+        if not query:
+            self._set_status("Enter a search query first.", "warn")
+            return
+        paths: set[str] = set()
+        for i in range(self.results.topLevelItemCount()):
+            item = self.results.topLevelItem(i)
+            path = item.data(0, 256)
+            if path:
+                paths.add(str(path))
+        if not paths:
+            self._set_status("Run a search first.", "warn")
+            return
+        res = QMessageBox.question(
+            self,
+            "Replace in Files",
+            f"Replace all matches of {query!r} with {replacement!r} in {len(paths)} file(s)?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if res != QMessageBox.StandardButton.Yes:
+            return
+        esc = chr(92)
+        literal = replacement.replace(esc, esc + esc)
+        pattern = re.compile(re.escape(query), re.IGNORECASE)
+        changed_files = 0
+        changed_lines = 0
+        for path in sorted(paths):
+            try:
+                text = Path(path).read_text(encoding="utf-8", errors="surrogateescape")
+                new_text, n = pattern.subn(literal, text)
+            except Exception:
+                continue
+            if not n:
+                continue
+            try:
+                Path(path).write_text(new_text, encoding="utf-8", errors="surrogateescape")
+            except Exception:
+                continue
+            changed_files += 1
+            changed_lines += n
+        self._set_status(
+            f"Replaced {changed_lines} occurrence(s) in {changed_files} file(s)", "done"
+        )
+        self.start_search()
 
     def _open_result(self, item: QTreeWidgetItem) -> None:
         path = item.data(0, 256)
