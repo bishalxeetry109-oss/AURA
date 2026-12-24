@@ -27,7 +27,9 @@ from aura.ui.qt import (
     QLineEdit,
     QPainter,
     QPlainTextEdit,
+    QPixmap,
     QPushButton,
+    QRectF,
     QSize,
     Qt,
     QTextCursor,
@@ -148,6 +150,159 @@ PAIRS = {"(": ")", "[": "]", "{": "}", '"': '"', "'": "'"}
 # File extension -> language id for LSP document sync.
 def _language_id(path: str | Path) -> str | None:
     return language_id_for_path(path)
+
+
+class CodeMinimap(QWidget):
+    """Cursor/VS Code-style minimap: cached document preview + viewport.
+
+    Renders the document as thin density bars on a cached pixmap, draws the
+    visible-viewport rectangle, and supports click-to-jump and drag-to-scroll.
+    """
+
+    CHAR_W = 1
+    LINE_H = 3
+
+    def __init__(self, editor: QPlainTextEdit, tokens: dict, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("codeMinimap")
+        self._editor = editor
+        self._tokens = tokens
+        self._pixmap: QPixmap | None = None
+        self._cache_key: tuple | None = None
+        self._dragging = False
+        self._drag_start_y = 0.0
+        self._drag_start_value = 0.0
+        self.setFixedWidth(84)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        sb = editor.verticalScrollBar()
+        sb.valueChanged.connect(lambda _v: self.update())
+        editor.textChanged.connect(self._invalidate)
+        self._invalidate()
+
+    def set_tokens(self, tokens: dict) -> None:
+        self._tokens = tokens
+        self._invalidate()
+
+    def _invalidate(self) -> None:
+        self._cache_key = None
+        self.update()
+
+    def _layout_metrics(self) -> tuple[int, int, int]:
+        """(line_h, content_h, scroll_offset) for the current state."""
+        lines = max(self._editor.document().blockCount(), 1)
+        h = max(self.height(), 1)
+        line_h = self.LINE_H
+        if lines * line_h > h:
+            line_h = 1
+        content_h = lines * line_h
+        sb = self._editor.verticalScrollBar()
+        mx = sb.maximum()
+        offset = 0
+        if content_h > h and mx > 0:
+            offset = int(sb.value() / mx * (content_h - h))
+        return line_h, content_h, offset
+
+    def _render(self, line_h: int) -> QPixmap:
+        doc = self._editor.document()
+        w = max(self.width() - 8, 10)
+        pm = QPixmap(w, max(doc.blockCount() * line_h, 1))
+        pm.fill(QColor(str(self._tokens.get("editor_bg", "#0f1115"))))
+        painter = QPainter(pm)
+        color = QColor(str(self._tokens.get("text_muted", "#8b8e96")))
+        color.setAlpha(110)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        y = 0
+        block = doc.begin()
+        while block.isValid():
+            text = block.text()
+            if text.strip():
+                width = max(min(len(text.rstrip()), 120) * self.CHAR_W, 2)
+                top = y + (1 if line_h >= 3 else 0)
+                height = max(line_h - 1, 1)
+                painter.drawRect(0, top, width, height)
+            y += line_h
+            if y > pm.height():
+                break
+            block = block.next()
+        painter.end()
+        return pm
+
+    def _viewport_rect(self, content_h: int, offset: int) -> QRectF:
+        sb = self._editor.verticalScrollBar()
+        total = sb.maximum() + sb.pageStep()
+        if total <= 0:
+            return QRectF(2, 0, max(self.width() - 4, 1), content_h)
+        top_frac = sb.value() / total
+        vis_frac = sb.pageStep() / total
+        vp_top = top_frac * content_h - offset
+        vp_h = max(vis_frac * content_h, 2)
+        return QRectF(2, vp_top, max(self.width() - 4, 1), vp_h)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(str(self._tokens.get("editor_bg", "#0f1115"))))
+        line_h, content_h, offset = self._layout_metrics()
+        key = (self._editor.document().revision(), self.width(), line_h)
+        if self._cache_key != key or self._pixmap is None or self._pixmap.isNull():
+            try:
+                self._pixmap = self._render(line_h)
+                self._cache_key = key
+            except Exception:
+                self._pixmap = None
+        if self._pixmap is not None:
+            painter.drawPixmap(4, -offset, self._pixmap)
+        vp = self._viewport_rect(content_h, offset)
+        overlay = QColor(str(self._tokens.get("accent", "#3b82f6")))
+        overlay.setAlpha(30)
+        painter.fillRect(vp, overlay)
+        border = QColor(str(self._tokens.get("border_strong", "#363a41")))
+        painter.setPen(border)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(vp.adjusted(-0.5, -0.5, 0.5, 0.5))
+
+    def _jump_to(self, y: float) -> None:
+        line_h, content_h, offset = self._layout_metrics()
+        if line_h <= 0:
+            return
+        sb = self._editor.verticalScrollBar()
+        doc_lines = max(self._editor.document().blockCount(), 1)
+        target_vp_h = self._viewport_rect(content_h, offset).height()
+        target_line = (y + offset - target_vp_h / 2) / line_h
+        frac = max(min(target_line / doc_lines, 1.0), 0.0)
+        sb.setValue(int(frac * sb.maximum()))
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        y = event.position().y() if hasattr(event, "position") else float(event.pos().y())
+        self._jump_to(y)
+        self._dragging = True
+        self._drag_start_y = y
+        self._drag_start_value = float(self._editor.verticalScrollBar().value())
+        event.accept()
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        if not self._dragging:
+            return
+        y = event.position().y() if hasattr(event, "position") else float(event.pos().y())
+        line_h, _content_h, _offset = self._layout_metrics()
+        if line_h <= 0:
+            return
+        sb = self._editor.verticalScrollBar()
+        doc_lines = max(self._editor.document().blockCount(), 1)
+        delta_lines = (y - self._drag_start_y) / line_h
+        target = self._drag_start_value + delta_lines / doc_lines * sb.maximum()
+        sb.setValue(int(max(min(target, sb.maximum()), 0)))
+        event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        self._dragging = False
+        event.accept()
+
+    def wheelEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        sb = self._editor.verticalScrollBar()
+        steps = event.angleDelta().y() // 120
+        sb.setValue(sb.value() - steps * 40)
+        event.accept()
 
 
 class _CompletionWorker(QThread):
@@ -681,6 +836,9 @@ class CodeEditor(QWidget):
         preview = getattr(self, "_inline_preview", None)
         if preview is not None:
             preview.set_tokens(tokens)
+        minimap = getattr(self, "minimap", None)
+        if minimap is not None:
+            minimap.set_tokens(tokens)
 
     # -- construction --------------------------------------------------
     def _build_ui(self) -> None:
@@ -698,7 +856,14 @@ class CodeEditor(QWidget):
         self.editor = CodeEditorWidget(self)
         self.editor.textChanged.connect(self._on_changed)
         self.editor.cursorPositionChanged.connect(self._emit_cursor)
-        layout.addWidget(self.editor, 1)
+        self.minimap = CodeMinimap(self.editor, self._tokens, self)
+        editor_row = QWidget(self)
+        editor_h = QHBoxLayout(editor_row)
+        editor_h.setContentsMargins(0, 0, 0, 0)
+        editor_h.setSpacing(0)
+        editor_h.addWidget(self.editor, 1)
+        editor_h.addWidget(self.minimap)
+        layout.addWidget(editor_row, 1)
 
         if HAVE_PYGMENTS:
             self._highlighter = PygmentsHighlighter(self.editor.document(), self.path)
