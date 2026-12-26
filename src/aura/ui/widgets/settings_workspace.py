@@ -5,6 +5,7 @@ import json
 
 from aura.core.config import AppConfig
 from aura.core.permissions import MODE_LABELS, MODES, describe
+from aura.ui.motion import fade_in
 from aura.ui.qt import (
     QCheckBox,
     QComboBox,
@@ -106,6 +107,7 @@ class SettingsWorkspace(QWidget):
         self._fallback_mcp_manager = mcp_manager
         self._workspace_root = str(workspace_root) if workspace_root else ""
         self._mcp_manager = self._resolve_mcp_manager()
+        self._motion_enabled = True
         self._build_ui()
         self.load_config(config)
         if self._mcp_manager is not None:
@@ -185,7 +187,7 @@ class SettingsWorkspace(QWidget):
         self.navigation.setSpacing(2)
         self.navigation.addItems(["General", "Editor", "Terminal", "AI & Usage", "Agent Safety"])
         self.navigation.setFixedWidth(200)
-        self.navigation.currentRowChanged.connect(self.pages.setCurrentIndex)
+        self.navigation.currentRowChanged.connect(self._on_nav_changed)
         layout.addWidget(self.navigation)
 
         content = QVBoxLayout()
@@ -263,6 +265,12 @@ class SettingsWorkspace(QWidget):
 
         self.navigation.setCurrentRow(0)
 
+    def _on_nav_changed(self, row: int) -> None:
+        self.pages.setCurrentIndex(row)
+        page = self.pages.currentWidget()
+        if page is not None and getattr(self, "_motion_enabled", True):
+            fade_in(page, 160)
+
     def _add_page(self, title: str, description: str) -> tuple[QWidget, QVBoxLayout]:
         self._current_page_idx = self.pages.count()
         scroll = QScrollArea()
@@ -322,6 +330,8 @@ class SettingsWorkspace(QWidget):
 
     def apply_tokens(self, tokens: dict | None = None, animated: bool | None = None) -> None:
         """Re-tint the page hero and category emblems for the active theme."""
+        if animated is not None:
+            self._motion_enabled = bool(animated)
         header = getattr(self, "page_header", None)
         if header is not None and hasattr(header, "apply_tokens"):
             header.apply_tokens(tokens, animated)

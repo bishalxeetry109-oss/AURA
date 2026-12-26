@@ -81,6 +81,9 @@ Clicking a chip resumes the chat through the existing session-open flow.
 
 ### 2.5 Page-switch rise
 
+Switching Settings categories also cross-fades the incoming page (160 ms) via
+`SettingsWorkspace._on_nav_changed`, gated by the same reduced-motion flag.
+
 `motion.fade_in(widget, duration, rise=14)` now optionally eases the incoming
 page's root layout up from 14 px of extra top margin in step with the opacity
 fade. `MainWindow._fade_workspace_page` uses it for every full-page switch
