@@ -206,6 +206,28 @@ def test_history_card_delegate_paints_selection_state(qapp) -> None:
         widget.close()
 
 
+def test_welcome_hero_emits_recent_session_chip(qapp) -> None:
+    from aura.ui.widgets.welcome_hero import WelcomeHero
+
+    hero = WelcomeHero()
+    hero.resize(900, 700)
+    hero.show()
+    qapp.processEvents()
+    try:
+        assert hero._sessions_wrap.isHidden()
+        hero.set_recent_sessions([("sess-1", "Debug crash"), ("sess-2", "Refactor parser")])
+        assert not hero._sessions_wrap.isHidden()
+        assert len(hero._session_chips) == 2
+        emitted: list[str] = []
+        hero.session_requested.connect(emitted.append)
+        hero._session_chips[0].clicked.emit(hero._session_chips[0]._payload)
+        assert emitted == ["sess-1"]
+        hero.set_recent_sessions([])
+        assert hero._sessions_wrap.isHidden()
+    finally:
+        hero.close()
+
+
 def test_models_page_sections_are_glass_cards(qapp) -> None:
     from aura.ui.widgets.local_models_panel import LocalModelsPanel
     from aura.ui.widgets.premium_pages import GlassSection

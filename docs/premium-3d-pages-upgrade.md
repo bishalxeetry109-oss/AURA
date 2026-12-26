@@ -62,7 +62,15 @@ the theme tokens (`apply_tokens`).
   `emptyStage`, the models scroll area, and the transparent history list
   (the delegate owns the card visuals).
 
-### 2.3 Interactive motion
+### 2.3 Welcome hero recent sessions
+
+The empty-editor hero now shows a **RECENT SESSIONS** strip under the action
+grid: up to four glass chips (clock icon, session title) filled from the
+workspace session store, newest first, skipping archived and empty drafts.
+Clicking a chip resumes the chat through the existing session-open flow.
+`RecentChip` gained `icon_name` / `label` / `payload` options for reuse.
+
+### 2.4 Interactive motion
 
 - `GlassSection` tracks pointer enter/leave across all of its child widgets
   (event filter installed on children), easing a 2 px lift, an accent glow and
@@ -71,14 +79,14 @@ the theme tokens (`apply_tokens`).
 - `ModelDialog` now uses `GlassSection` cards for Provider, Local Ollama /
   Kilo and Model instead of native `QGroupBox` frames.
 
-### 2.4 Page-switch rise
+### 2.5 Page-switch rise
 
 `motion.fade_in(widget, duration, rise=14)` now optionally eases the incoming
 page's root layout up from 14 px of extra top margin in step with the opacity
 fade. `MainWindow._fade_workspace_page` uses it for every full-page switch
 (models, history, intelligence, settings), skipped under reduced motion.
 
-### 2.5 Panel empty states
+### 2.6 Panel empty states
 
 The dock panels that still showed bare empty tables got the shared faceted
 glass emblem: **Checks** (diagnostics tree) and **Ports** (listening ports)
@@ -90,7 +98,7 @@ shows the same compact emblem when the workflow list is empty.
 History dialog) now renders a faceted `DepthEmblem` above its label too, so
 every remaining placeholder carries the same 3D emblem.
 
-### 2.6 Dialog headers
+### 2.7 Dialog headers
 
 `PageHeader(compact=True)` gives the two modal dialogs the same identity at a
 smaller scale: **Model Settings** (extruded chip emblem, gradient title) and
@@ -98,7 +106,7 @@ smaller scale: **Model Settings** (extruded chip emblem, gradient title) and
 `dialogHeader` strips. The Session History table also overlays a compact
 `DepthEmptyState` when there are no sessions to show.
 
-### 2.7 Regression coverage
+### 2.8 Regression coverage
 
 `tests/ui/test_premium_pages.py` locks in:
 

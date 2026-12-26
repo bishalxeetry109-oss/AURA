@@ -799,6 +799,7 @@ class MainWindow(QMainWindow):
         self.editor_tabs.open_file_requested.connect(self.open_file_dialog)
         self.editor_tabs.open_folder_requested.connect(self.open_folder_dialog)
         self.editor_tabs.command_palette_requested.connect(self.show_command_palette)
+        self.editor_tabs.session_requested.connect(self._on_history_session_open)
         self.open_editors = OpenEditorsView(self)
         self.outline_view = OutlineView(self)
         self.timeline_view = TimelineView(self)
@@ -1956,6 +1957,7 @@ class MainWindow(QMainWindow):
         if self.chat_panel.load_session(session_id):
             self.sessions_sidebar.set_active(session_id)
             self._select_workspace("agent")
+            self._refresh_hero_recents()
         else:
             self.statusBar().showMessage("Could not load that session", 4000)
 
@@ -5634,10 +5636,33 @@ class MainWindow(QMainWindow):
         self._refresh_hero_recents()
 
     def _refresh_hero_recents(self) -> None:
-        """Sync the empty-editor hero's recent-file chips with the config list."""
+        """Sync the empty-editor hero's recent-file and recent-session chips."""
         recents = list(getattr(self.state.config_service.config, "recent_files", []) or [])
+        sessions = self._recent_session_chips()
         for group in self._editor_groups():
             group.set_recent_files(recents)
+            group.set_recent_sessions(sessions)
+
+    def _recent_session_chips(self) -> list[tuple[str, str]]:
+        """Return up to four resumable sessions for the hero, newest first."""
+        try:
+            root = str(self.state.workspace.root or "")
+            if not root:
+                return []
+            rows: list[tuple[str, str, float]] = []
+            for record in self.state.storage.list_sessions(root):
+                if getattr(record, "archived", False):
+                    continue
+                if not any(
+                    m.get("role") in ("user", "assistant") for m in (record.messages or [])
+                ):
+                    continue
+                title = (record.title or "").strip() or "Untitled session"
+                rows.append((record.id, title, float(record.updated_at or 0)))
+            rows.sort(key=lambda item: -item[2])
+            return [(sid, title) for sid, title, _ in rows[:4]]
+        except Exception:
+            return []
 
     def _rebuild_recent_menu(self) -> None:
         menu = getattr(self, "_open_recent_menu", None)
