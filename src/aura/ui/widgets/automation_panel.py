@@ -27,6 +27,7 @@ from aura.ui.qt import (
     QWidget,
     Signal,
 )
+from aura.ui.widgets.depth_empty import DepthEmptyState
 from aura.ui.widgets.primitives import SectionHeader
 
 
@@ -83,6 +84,15 @@ class AutomationPanel(QWidget):
         self.workflow_list = QListWidget()
         self.workflow_list.currentItemChanged.connect(self._on_select)
         left_layout.addWidget(self.workflow_list, 1)
+        self.workflow_empty = DepthEmptyState(
+            "activity",
+            "No workflows yet",
+            "",
+            parent=self.workflow_list.viewport(),
+            emblem_size=38,
+        )
+        self.workflow_list.viewport().installEventFilter(self)
+        self._sync_workflow_empty()
 
         buttons = QHBoxLayout()
         buttons.setSpacing(6)
@@ -184,6 +194,7 @@ class AutomationPanel(QWidget):
         if self.workflow_list.currentItem() is None and self.workflow_list.count() > 0:
             self.workflow_list.setCurrentRow(0)
         self._refresh_history()
+        self._sync_workflow_empty()
 
     def _refresh_history(self) -> None:
         runs = self.engine.list_runs(limit=20)
@@ -204,6 +215,26 @@ class AutomationPanel(QWidget):
             if workflow.id == workflow_id:
                 return workflow
         return None
+
+    def _sync_workflow_empty(self) -> None:
+        if self.workflow_list.count() > 0:
+            self.workflow_empty.hide()
+            return
+        viewport = self.workflow_list.viewport()
+        width = max(140, min(260, viewport.width() - 16))
+        height = max(88, min(130, viewport.height() - 12))
+        x = (viewport.width() - width) // 2
+        y = max(2, (viewport.height() - height) // 2 - 4)
+        self.workflow_empty.setGeometry(x, y, width, height)
+        self.workflow_empty.show()
+        self.workflow_empty.raise_()
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 (Qt API)
+        from aura.ui.qt import QEvent
+
+        if obj is self.workflow_list.viewport() and event.type() == QEvent.Type.Resize:
+            self._sync_workflow_empty()
+        return super().eventFilter(obj, event)
 
     def _on_select(self, current: QListWidgetItem | None, _previous: QListWidgetItem | None = None) -> None:
         if current is None:

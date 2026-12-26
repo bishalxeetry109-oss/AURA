@@ -28,7 +28,7 @@ from aura.ui.qt import (
     QDialogButtonBox,
     QFormLayout,
     QFrame,
-    QGroupBox,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -45,6 +45,8 @@ from aura.ui.qt import (
     QWidget,
     Signal,
 )
+from aura.ui.widgets.page_header import PageHeader
+from aura.ui.widgets.premium_pages import GlassListDelegate, GlassSection
 
 _CONNECTION_TEST_TIMEOUT_SECONDS = 15.0
 
@@ -221,6 +223,7 @@ class ModelDialog(QDialog):
         project_root: str | Path | None = None,
     ) -> None:
         super().__init__(parent)
+        self.setObjectName("modelDialog")
         self.setWindowTitle("Model Settings")
         self.setMinimumSize(620, 620)
         self._config = config.model_copy(deep=True)
@@ -232,22 +235,29 @@ class ModelDialog(QDialog):
         self._load()
         self._refresh_model_list()
 
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().showEvent(event)
+        try:
+            from aura.ui.motion import fade_window, motion_allowed
+
+            parent = self.parentWidget()
+            config_service = getattr(getattr(parent, "state", None), "config_service", None)
+            if motion_allowed(config_service):
+                fade_window(self, 150)
+        except Exception:
+            pass
+
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        header = QFrame()
-        header.setObjectName("dialogHeader")
-        header_layout = QVBoxLayout(header)
-        header_layout.setContentsMargins(18, 14, 18, 14)
-        header_layout.setSpacing(2)
-        title = QLabel("Model Settings")
-        title.setObjectName("dialogTitle")
-        subtitle = QLabel("Configure AI providers, local Ollama runtime, and Kilo integration.")
-        subtitle.setObjectName("mutedLabel")
-        header_layout.addWidget(title)
-        header_layout.addWidget(subtitle)
+        header = PageHeader(
+            "Model Settings",
+            "Configure AI providers, local Ollama runtime, and Kilo integration.",
+            icon="models",
+            compact=True,
+        )
         outer.addWidget(header)
 
         scroll = QScrollArea()
@@ -258,9 +268,14 @@ class ModelDialog(QDialog):
         layout.setContentsMargins(18, 14, 18, 14)
         layout.setSpacing(12)
 
-        provider_group = QGroupBox("Provider")
-        provider_form = QFormLayout(provider_group)
+        provider_group = GlassSection(
+            "Provider",
+            "Endpoint, credentials and connection test for the active provider.",
+            icon="models",
+        )
+        provider_form = QFormLayout()
         provider_form.setSpacing(10)
+        provider_group.add_layout(provider_form)
         self.provider = QComboBox()
         self.provider.addItems([provider_label(p) for p in all_providers()])
         self.provider.currentTextChanged.connect(self._on_provider_changed)
@@ -285,15 +300,22 @@ class ModelDialog(QDialog):
 
         layout.addWidget(provider_group)
 
-        runtime_group = QGroupBox("Local Ollama / Kilo")
-        runtime_form = QFormLayout(runtime_group)
+        runtime_group = GlassSection(
+            "Local Ollama / Kilo",
+            "Local runtime health, hardware fit and Kilo integration.",
+            icon="activity",
+        )
+        runtime_form = QFormLayout()
         runtime_form.setSpacing(10)
+        runtime_group.add_layout(runtime_form)
         self.runtime_status = QLabel("Not checked")
         self.runtime_status.setWordWrap(True)
         runtime_form.addRow("Status", self.runtime_status)
 
-        runtime_buttons = QHBoxLayout()
+        runtime_buttons = QGridLayout()
         runtime_buttons.setSpacing(6)
+        runtime_buttons.setColumnStretch(0, 1)
+        runtime_buttons.setColumnStretch(1, 1)
         self.refresh_runtime_btn = QPushButton("Refresh")
         self.refresh_runtime_btn.setObjectName("compactButton")
         self.refresh_runtime_btn.setProperty("secondary", True)
@@ -314,14 +336,16 @@ class ModelDialog(QDialog):
         self.test_kilo_btn.setObjectName("compactButton")
         self.test_kilo_btn.setProperty("secondary", True)
         self.test_kilo_btn.clicked.connect(self._test_kilo_ollama)
-        for b in (
-            self.refresh_runtime_btn,
-            self.start_ollama_btn,
-            self.stop_ollama_btn,
-            self.apply_kilo_btn,
-            self.test_kilo_btn,
+        for index, button in enumerate(
+            (
+                self.refresh_runtime_btn,
+                self.start_ollama_btn,
+                self.stop_ollama_btn,
+                self.apply_kilo_btn,
+                self.test_kilo_btn,
+            )
         ):
-            runtime_buttons.addWidget(b)
+            runtime_buttons.addWidget(button, index // 2, index % 2)
         runtime_form.addRow("", runtime_buttons)
 
         self.kilo_config_label = QLabel("")
@@ -352,14 +376,22 @@ class ModelDialog(QDialog):
         runtime_form.addRow("Hardware", self.hardware_label)
 
         self.recommendations = QListWidget()
+        self.recommendations.setItemDelegate(GlassListDelegate(self.recommendations, row_height=42))
+        self.recommendations.setMouseTracking(True)
+        self.recommendations.setSpacing(2)
         self.recommendations.setMaximumHeight(120)
         self.recommendations.itemClicked.connect(self._on_recommendation_clicked)
         runtime_form.addRow("Recommendations", self.recommendations)
         layout.addWidget(runtime_group)
 
-        model_group = QGroupBox("Model")
-        model_layout = QVBoxLayout(model_group)
+        model_group = GlassSection(
+            "Model",
+            "Choose the model and context window used by the agent.",
+            icon="chat",
+        )
+        model_layout = QVBoxLayout()
         model_layout.setSpacing(8)
+        model_group.add_layout(model_layout)
 
         preset_row = QHBoxLayout()
         preset_row.setSpacing(8)
@@ -375,6 +407,9 @@ class ModelDialog(QDialog):
         model_layout.addWidget(self.model_id)
 
         self.available_list = QListWidget()
+        self.available_list.setItemDelegate(GlassListDelegate(self.available_list, row_height=42))
+        self.available_list.setMouseTracking(True)
+        self.available_list.setSpacing(2)
         self.available_list.setMaximumHeight(140)
         self.available_list.itemClicked.connect(self._on_available_clicked)
         avail_label = QLabel("Available models (click to use):")
@@ -479,6 +514,12 @@ class ModelDialog(QDialog):
         if base.lower().endswith("/v1"):
             base = base[:-3].rstrip("/")
         base_v1 = base + "/v1"
+        try:
+            from aura.integrations.ollama_tool_bridge import ensure_tool_bridge
+
+            base_v1 = ensure_tool_bridge(base_v1)
+        except Exception:
+            pass
         root = str(self._project_root) if self._project_root is not None else str(Path.cwd())
         cfg_path = self._kilo_config_target()
         self.test_kilo_btn.setEnabled(False)
@@ -697,6 +738,12 @@ class ModelDialog(QDialog):
         if base.lower().endswith("/v1"):
             base = base[:-3].rstrip("/")
         base_v1 = base + "/v1"
+        try:
+            from aura.integrations.ollama_tool_bridge import ensure_tool_bridge
+
+            base_v1 = ensure_tool_bridge(base_v1)
+        except Exception:
+            pass
         answer = QMessageBox.question(
             self,
             "Apply to Kilo config",

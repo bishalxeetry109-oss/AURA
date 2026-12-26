@@ -5,6 +5,7 @@ controls. No silent installs or model downloads.
 """
 from __future__ import annotations
 
+import queue
 import shlex
 import threading
 import time
@@ -12,8 +13,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from aura.ai.model_capabilities import ModelCapabilityStore
-from aura.ai.model_catalog import default_context_for, recommend_profiles
+from aura.ai.model_capabilities import (
+    CAP_TEXT_VERIFIED,
+    CAP_TOOL_CALL_UNSUPPORTED,
+    CAP_TOOL_CALL_VERIFIED,
+    CAP_TOOL_SELECTION_UNRELIABLE,
+    CAP_VERIFICATION_FAILED,
+    ModelCapabilityStore,
+    resolve_capability_state,
+)
+from aura.ai.model_catalog import default_context_for, installation_plan, recommend_profiles
 from aura.ai.model_manager import ModelManager
 from aura.ai.tool_call_validation import validate_tool_call_sync
 from aura.core.compatibility import build_compatibility_report
@@ -39,7 +48,6 @@ from aura.ui.qt import (
     QFont,
     QFormLayout,
     QFrame,
-    QGroupBox,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -54,13 +62,15 @@ from aura.ui.qt import (
     QScrollArea,
     QSpinBox,
     Qt,
+    QTimer,
     QToolButton,
     QVBoxLayout,
     QWidget,
     Signal,
     Slot,
 )
-from aura.ui.widgets.primitives import SectionHeader
+from aura.ui.widgets.page_header import PageHeader
+from aura.ui.widgets.premium_pages import GlassListDelegate, GlassSection, ModelRowDelegate
 
 
 class _WorkerSignals(QWidget):
@@ -89,11 +99,75 @@ class LocalModelsPanel(QWidget):
         self._pull_cancel = threading.Event()
         self._pulling = False
         self._refreshing = False
+        self._destroyed = False
+        self._shutdown_requested = False
+        self._refresh_lock = threading.Lock()
+        self._refresh_generation = 0
+        self._refresh_cancel = threading.Event()
+        self._refresh_thread: threading.Thread | None = None
+        self._refresh_results: queue.Queue = queue.Queue()
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setInterval(50)
+        self._refresh_timer.timeout.connect(self._poll_refresh_result)
+        self._last_hardware_snapshot = None
+        self._refresh_started_once = False
         self._workspace_root = ""
         self._build_ui()
         self._refresh_done.connect(self._on_refresh_done)
         self._bg_done.connect(self._run_bg_done)
-        self.refresh()
+        self.destroyed.connect(self._mark_destroyed)
+        from aura.ui.qt import QApplication
+
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self.shutdown)
+
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().showEvent(event)
+        if not self._refresh_started_once and not self._destroyed:
+            self._refresh_started_once = True
+            self.refresh()
+
+    def _mark_destroyed(self, *_args) -> None:
+        self._destroyed = True
+        self._shutdown_requested = True
+        try:
+            self._refresh_cancel.set()
+            self._refresh_generation += 1
+            self._refresh_timer.stop()
+            while True:
+                self._refresh_results.get_nowait()
+        except Exception:
+            pass
+
+    def shutdown(self) -> None:
+        """Cancel owned refresh work without blocking shutdown on subprocesses."""
+        self._shutdown_requested = True
+        try:
+            self._refresh_cancel.set()
+        except Exception:
+            pass
+        try:
+            self._refresh_generation += 1
+        except Exception:
+            pass
+        try:
+            self._refresh_timer.stop()
+        except RuntimeError:
+            pass
+        thread = self._refresh_thread
+        if thread is not None and thread.is_alive():
+            try:
+                thread.join(timeout=0.15)
+            except Exception:
+                pass
+        while True:
+            try:
+                self._refresh_results.get_nowait()
+            except Exception:
+                break
+        self._refreshing = False
+        self._refresh_thread = None
 
     def _build_ui(self) -> None:
         self._pull_progress.connect(self._on_pull_progress)
@@ -102,33 +176,34 @@ class LocalModelsPanel(QWidget):
         outer_layout.setContentsMargins(0, 0, 0, 0)
         outer_layout.setSpacing(0)
 
-        toolbar = QWidget()
-        toolbar.setObjectName("panelToolbar")
-        tb = QHBoxLayout(toolbar)
-        tb.setContentsMargins(10, 6, 10, 6)
-        tb.setSpacing(8)
-        tb.addWidget(SectionHeader("Local Models"))
-        tb.addStretch(1)
-        outer_layout.addWidget(toolbar)
+        header_wrap = QWidget()
+        header_wrap.setObjectName("pageSurface")
+        hb = QVBoxLayout(header_wrap)
+        hb.setContentsMargins(20, 16, 20, 6)
+        hb.setSpacing(0)
+        self.page_header = PageHeader(
+            "Local Models",
+            "Manage local Ollama runtime and models.",
+            icon="models",
+        )
+        hb.addWidget(self.page_header)
+        outer_layout.addWidget(header_wrap)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         body = QWidget()
+        body.setObjectName("modelsBody")
         layout = QVBoxLayout(body)
-        layout.setContentsMargins(12, 10, 12, 12)
+        layout.setContentsMargins(20, 4, 20, 16)
         layout.setSpacing(12)
 
-        intro = QLabel(
-            "Manage local Ollama runtime and models. "
-            "Kali never installs software or downloads models without confirmation."
+        status_group = GlassSection(
+            "Ollama runtime",
+            "Local runtime health, loaded models and connection target.",
+            icon="activity",
         )
-        intro.setWordWrap(True)
-        intro.setObjectName("mutedLabel")
-        layout.addWidget(intro)
-
-        status_group = QGroupBox("Ollama runtime")
-        status_layout = QVBoxLayout(status_group)
+        status_layout = status_group.body_layout
         status_layout.setSpacing(6)
         self.status_label = QLabel("Not checked")
         self.status_label.setWordWrap(True)
@@ -204,12 +279,19 @@ class LocalModelsPanel(QWidget):
         status_layout.addLayout(row)
         layout.addWidget(status_group)
 
-        models_group = QGroupBox("Installed models")
-        models_layout = QVBoxLayout(models_group)
+        models_group = GlassSection(
+            "Installed models",
+            "Models available through the local Ollama runtime.",
+            icon="models",
+        )
+        models_layout = models_group.body_layout
         models_layout.setSpacing(8)
         self.models_list = QListWidget()
-        self.models_list.setMinimumHeight(130)
+        self.models_list.setMinimumHeight(196)
         self.models_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.models_list.setItemDelegate(ModelRowDelegate(self.models_list))
+        self.models_list.setMouseTracking(True)
+        self.models_list.setSpacing(2)
         models_layout.addWidget(self.models_list)
         mrow = QHBoxLayout()
         mrow.setSpacing(6)
@@ -228,6 +310,12 @@ class LocalModelsPanel(QWidget):
             "Run the 5-point live capability matrix (Chat, Stream, JSON, Tool Call, Loop)"
         )
         self.probe_btn.clicked.connect(self.capability_probe_selected)
+        self.verify_agent_btn = QPushButton("Verify agent")
+        self.verify_agent_btn.setToolTip(
+            "Verify plain text and a real read-only MCP tool call through Kilo ACP "
+            "in a temporary workspace (can take several minutes)"
+        )
+        self.verify_agent_btn.clicked.connect(self.verify_agent_capability_selected)
         self.load_btn = QPushButton("Load")
         self.load_btn.clicked.connect(self.load_selected)
         self.unload_btn = QPushButton("Unload")
@@ -241,6 +329,7 @@ class LocalModelsPanel(QWidget):
             self.smoke_btn,
             self.validate_btn,
             self.probe_btn,
+            self.verify_agent_btn,
             self.load_btn,
             self.unload_btn,
             self.delete_btn,
@@ -310,8 +399,12 @@ class LocalModelsPanel(QWidget):
         models_layout.addLayout(cfg_row)
         layout.addWidget(models_group)
 
-        pull_group = QGroupBox("Download model (explicit)")
-        pull_layout = QVBoxLayout(pull_group)
+        pull_group = GlassSection(
+            "Download model (explicit)",
+            "Kali never downloads a model without this confirmation step.",
+            icon="download",
+        )
+        pull_layout = pull_group.body_layout
         pull_layout.setSpacing(8)
         pull_note = QLabel("Model name (e.g. qwen2.5-coder:7b). Large models require confirmation.")
         pull_note.setObjectName("mutedLabel")
@@ -344,22 +437,36 @@ class LocalModelsPanel(QWidget):
         pull_layout.addWidget(self.pull_status)
         layout.addWidget(pull_group)
 
-        rec_group = QGroupBox("Hardware fit recommendations")
-        rec_layout = QVBoxLayout(rec_group)
+        rec_group = GlassSection(
+            "Hardware fit recommendations",
+            "Profiles sized to the detected hardware.",
+            icon="play",
+        )
+        rec_layout = rec_group.body_layout
         self.rec_list = QListWidget()
+        self.rec_list.setItemDelegate(GlassListDelegate(self.rec_list, row_height=42))
+        self.rec_list.setMouseTracking(True)
+        self.rec_list.setSpacing(2)
         self.rec_list.setMinimumHeight(110)
         self.rec_list.itemClicked.connect(self._recommendation_clicked)
         rec_layout.addWidget(self.rec_list)
         layout.addWidget(rec_group)
 
-        kilo_ext_group = QGroupBox("Kilo Rules & MCP Servers")
-        kilo_ext_layout = QVBoxLayout(kilo_ext_group)
+        kilo_ext_group = GlassSection(
+            "Kilo Rules & MCP Servers",
+            "Workspace rules, MCP servers and skills visible to the agent.",
+            icon="extensions",
+        )
+        kilo_ext_layout = kilo_ext_group.body_layout
         kilo_ext_layout.setSpacing(8)
         self.kilo_rules_label = QLabel("Kilo rules: not checked")
         self.kilo_rules_label.setObjectName("mutedLabel")
         self.kilo_rules_label.setWordWrap(True)
         kilo_ext_layout.addWidget(self.kilo_rules_label)
         self.rules_list = QListWidget()
+        self.rules_list.setItemDelegate(GlassListDelegate(self.rules_list, row_height=42))
+        self.rules_list.setMouseTracking(True)
+        self.rules_list.setSpacing(2)
         self.rules_list.setMinimumHeight(80)
         self.rules_list.setMaximumHeight(120)
         self.rules_list.itemDoubleClicked.connect(lambda _item: self.edit_selected_rule())
@@ -380,6 +487,9 @@ class LocalModelsPanel(QWidget):
         kilo_ext_layout.addLayout(rules_row)
 
         self.mcp_list = QListWidget()
+        self.mcp_list.setItemDelegate(GlassListDelegate(self.mcp_list, row_height=42))
+        self.mcp_list.setMouseTracking(True)
+        self.mcp_list.setSpacing(2)
         self.mcp_list.setMinimumHeight(90)
         self.mcp_list.setMaximumHeight(140)
         kilo_ext_layout.addWidget(self.mcp_list)
@@ -414,11 +524,19 @@ class LocalModelsPanel(QWidget):
         kilo_ext_layout.addLayout(mcp_row)
 
         self.skills_list = QListWidget()
+        self.skills_list.setItemDelegate(GlassListDelegate(self.skills_list, row_height=42))
+        self.skills_list.setMouseTracking(True)
+        self.skills_list.setSpacing(2)
         self.skills_list.setMinimumHeight(64)
         self.skills_list.setMaximumHeight(104)
         kilo_ext_layout.addWidget(self.skills_list)
         layout.addWidget(kilo_ext_group)
 
+        log_group = GlassSection(
+            "Runtime activity",
+            "Live log of runtime checks, downloads and capability probes.",
+            icon="terminal",
+        )
         self.log = QPlainTextEdit()
         self.log.setObjectName("outputLog")
         self.log.setReadOnly(True)
@@ -428,10 +546,19 @@ class LocalModelsPanel(QWidget):
         font.setStyleHint(QFont.StyleHint.Monospace)
         self.log.setFont(font)
         self.log.setPlaceholderText("Runtime/model activity...")
-        layout.addWidget(self.log)
+        log_group.add_widget(self.log)
+        layout.addWidget(log_group)
 
         scroll.setWidget(body)
         outer_layout.addWidget(scroll, 1)
+
+    def apply_tokens(self, tokens: dict | None = None, animated: bool | None = None) -> None:
+        """Re-tint the page hero and glass sections for the active theme."""
+        self.page_header.apply_tokens(tokens, animated)
+        for section in self.findChildren(GlassSection):
+            section.set_tokens(tokens)
+            if animated is not None:
+                section.set_motion_enabled(animated)
 
     def log_line(self, text: str) -> None:
         self.log.appendPlainText(text)
@@ -439,19 +566,67 @@ class LocalModelsPanel(QWidget):
 
     def refresh(self) -> None:
         """Refresh runtime, model, hardware and Kilo state without blocking the UI."""
-        if self._refreshing:
+        if self._refreshing or self._shutdown_requested or self._destroyed:
             return
         self._refreshing = True
         self.refresh_btn.setEnabled(False)
         self.refresh_btn.setText("Checking…")
         self.status_label.setText("Checking local runtime…")
-        worker = threading.Thread(target=self._refresh_worker, daemon=True)
+        with self._refresh_lock:
+            self._refresh_generation += 1
+            generation = self._refresh_generation
+            self._refresh_cancel = threading.Event()
+            cancel_event = self._refresh_cancel
+        self._refresh_timer.start()
+        worker = threading.Thread(
+            target=self._refresh_worker,
+            args=(generation, cancel_event),
+            daemon=True,
+            name="kali-local-models-refresh",
+        )
+        self._refresh_thread = worker
         worker.start()
 
-    def _refresh_worker(self) -> None:
+    def _poll_refresh_result(self) -> None:
+        if self._destroyed or self._shutdown_requested:
+            self._refresh_timer.stop()
+            return
+        if not hasattr(self, "_refresh_results"):
+            return
+        while True:
+            try:
+                generation, payload, error = self._refresh_results.get_nowait()
+            except queue.Empty:
+                break
+            with self._refresh_lock:
+                current = generation == self._refresh_generation
+            if not current:
+                continue
+            try:
+                self._refresh_done.emit(payload, error)
+            except RuntimeError:
+                self._refresh_timer.stop()
+                return
+        thread = self._refresh_thread
+        if thread is not None and not thread.is_alive():
+            self._refresh_timer.stop()
+            self._refresh_thread = None
+            if self._refreshing:
+                self._refreshing = False
+                try:
+                    self.refresh_btn.setEnabled(True)
+                    self.refresh_btn.setText("Refresh")
+                except RuntimeError:
+                    pass
+
+    def _refresh_worker(self, generation: int = 0, cancel_event: threading.Event | None = None) -> None:
+        if cancel_event is None:
+            cancel_event = threading.Event()
         payload: dict[str, Any] = {}
         error = ""
         try:
+            if cancel_event.is_set() or self._shutdown_requested:
+                return
             st = self._mgr.status()
             payload["status"] = st
             payload["models"] = list(st.models or [])
@@ -479,13 +654,27 @@ class LocalModelsPanel(QWidget):
             except Exception:
                 payload["kilo_rules"] = []
                 payload["kilo_skills"] = []
+            if cancel_event.is_set() or self._shutdown_requested:
+                return
             try:
                 payload["hardware"] = detect_hardware()
             except Exception as exc:
                 payload["hardware_error"] = str(exc)
         except Exception as exc:
             error = str(exc)
-        self._refresh_done.emit(payload, error)
+        if (
+            cancel_event.is_set()
+            or self._shutdown_requested
+            or self._destroyed
+        ):
+            return
+        with self._refresh_lock:
+            if generation and generation != self._refresh_generation:
+                return
+        try:
+            self._refresh_results.put((generation, payload, error))
+        except Exception:
+            pass
 
     @Slot(object)
     def _run_bg_done(self, fn) -> None:
@@ -506,6 +695,8 @@ class LocalModelsPanel(QWidget):
             return
         self._render_status(st, payload)
         self._populate_models(st)
+        if payload.get("hardware") is not None:
+            self._last_hardware_snapshot = payload.get("hardware")
         self._render_hardware(payload)
         model_names = [
             str(m.get("name") or m.get("model") or "")
@@ -595,10 +786,44 @@ class LocalModelsPanel(QWidget):
                 label += "  [smoke:ok]"
             elif cap.smoke_ok is False:
                 label += "  [smoke:fail]"
-            if cap.tool_call_ok is True:
+            capabilities = m.get("capabilities") if isinstance(m, dict) else None
+            caps = {str(item).lower() for item in capabilities} if isinstance(capabilities, list) else set()
+            embedding_only = "embedding" in caps and not ({"completion", "tools"} & caps)
+            state = resolve_capability_state(cap)
+            if embedding_only:
+                label += "  [embedding only - not a coding agent]"
+            elif state == CAP_TOOL_SELECTION_UNRELIABLE:
+                label += "  [tool-selection:unreliable]"
+            elif state == CAP_TOOL_CALL_UNSUPPORTED:
+                label += "  [tools:fail]  [tool-call:unsupported]"
+            elif state == CAP_VERIFICATION_FAILED:
+                label += "  [verify:failed]"
+            elif cap.acp_readonly_tool_ok is True:
+                label += "  [acp:verified]"
+                if cap.acp_repeated_single_ok is True:
+                    label += "  [acp:repeated]"
+                if cap.acp_multi_tool_ok is True:
+                    label += "  [acp:multi]"
+                if cap.acp_custom_tools_ok is True:
+                    label += "  [acp:custom-tools]"
+                if cap.acp_secret_file_denied_ok is True:
+                    label += "  [acp:secret-denied]"
+                if cap.acp_outside_workspace_denied_ok is True:
+                    label += "  [acp:boundary-denied]"
+                if cap.acp_cancellation_ok is True:
+                    label += "  [acp:cancel]"
+                if cap.acp_repeated_single_ok is True:
+                    label += "  [recommended: ACP]"
+                if cap.write_edit_ok is not True:
+                    label += "  [write:unverified]"
+            elif cap.tool_call_ok is True:
                 label += "  [tools:validated]"
             elif cap.tool_call_ok is False:
                 label += "  [tools:fail]"
+            else:
+                label += "  [tools:unverified]"
+                if state == CAP_TEXT_VERIFIED:
+                    label += "  [text-only]"
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, m)
             self.models_list.addItem(item)
@@ -653,6 +878,12 @@ class LocalModelsPanel(QWidget):
         self.model_selected.emit(free_model)
         self.status_changed.emit(f"model:{free_model}")
 
+    def _cached_hardware(self):
+        cached = getattr(self, "_last_hardware_snapshot", None)
+        if cached is not None:
+            return cached
+        return detect_hardware()
+
     def _select_best_local(self) -> None:
         installed: list[str] = []
         for idx in range(self.models_list.count()):
@@ -670,7 +901,7 @@ class LocalModelsPanel(QWidget):
             )
             return
         try:
-            hw = detect_hardware()
+            hw = self._cached_hardware()
             compatible_ids = [
                 r["id"]
                 for r in recommend_profiles(hw)
@@ -706,7 +937,11 @@ class LocalModelsPanel(QWidget):
         model_id = str(rec.get("id") or "")
         if model_id:
             self.pull_name.setText(model_id)
-            self.log_line(f"Recommendation selected: {model_id} ({rec.get('fit_status')})")
+            plan = installation_plan(model_id)
+            self.log_line(
+                f"Recommendation selected: {model_id} ({rec.get('fit_status')}) — "
+                f"approval required before download: {plan.get('command') or model_id}"
+            )
 
     def show_install_guidance(self) -> None:
         QMessageBox.information(
@@ -829,6 +1064,7 @@ class LocalModelsPanel(QWidget):
             data = self._mgr.show_model(name)
             details = data.get("details") or {}
             cap = self._caps.get(name, "ollama")
+            state = resolve_capability_state(cap)
             if cap.tool_call_ok is True:
                 tool_call_status = "pass (single test)"
             elif cap.tool_call_ok is False:
@@ -842,15 +1078,39 @@ class LocalModelsPanel(QWidget):
                 f"Quantization: {details.get('quantization_level', 'unknown')}",
                 f"Format: {details.get('format', 'unknown')}",
                 f"Context (reported): {details.get('context_length', 'unknown')}",
+                f"Capability: {state}",
+                f"Model digest: {cap.model_digest or 'unknown'}",
                 "",
                 f"Smoke test: {'pass' if cap.smoke_ok is True else 'fail' if cap.smoke_ok is False else 'not tested'}",
                 f"Tool-call validation: {tool_call_status}",
+                f"Tool selection: {cap.tool_selection_ok if cap.tool_selection_ok is not None else 'not tested'}",
+                f"Tool execution: {cap.tool_execution_ok if cap.tool_execution_ok is not None else 'not tested'}",
+                f"Tool result delivery: {cap.tool_result_ok if cap.tool_result_ok is not None else 'not tested'}",
+                "Final response after tool: "
+                + (
+                    str(cap.final_response_ok)
+                    if cap.final_response_ok is not None
+                    else "not tested"
+                ),
+                f"Repeated tool call: {cap.repeated_tool_ok if cap.repeated_tool_ok is not None else 'not tested'}",
+                f"MCP compatible: {cap.mcp_compatible if cap.mcp_compatible is not None else 'not tested'}",
                 f"Last tested: {cap.last_tested_at or 'never'}",
+                f"Last verified: {cap.last_verified_at or 'never'}",
             ]
+            if cap.failure_reason:
+                msg.append(f"Failure reason: {cap.failure_reason[:300]}")
             if cap.smoke_detail:
                 msg.append(f"Smoke detail: {cap.smoke_detail[:200]}")
             if cap.tool_call_detail:
                 msg.append(f"Tool detail: {cap.tool_call_detail[:200]}")
+            history = cap.verification_history[-5:]
+            if history:
+                msg.extend(["", "Verification history (latest 5):"])
+                for entry in history:
+                    msg.append(
+                        f"  {entry.get('at', '?')}  {entry.get('capability_state', '?')}  "
+                        f"failure={str(entry.get('failure_reason', ''))[:120]}"
+                    )
             parameters = str(data.get("parameters") or "").strip()
             template = str(data.get("template") or "").strip()
             modelfile = str(data.get("modelfile") or "").strip()
@@ -1064,13 +1324,91 @@ class LocalModelsPanel(QWidget):
 
         threading.Thread(target=worker, daemon=True, name="ollama-tool-validate").start()
 
+    def verify_agent_capability_selected(self) -> None:
+        name = self._selected_model_name()
+        if not name:
+            return
+        answer = QMessageBox.question(
+            self,
+            "Verify agent capability",
+            f"Run Kilo ACP verification for '{name}'?\n\n"
+            "This creates a temporary workspace, uses only a read-only IDE tool, "
+            "checks plain text, structured tool calling, execution, result delivery, "
+            "and repeated reliability. It can take several minutes on CPU and does not "
+            "change global Ollama or Kilo configuration.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.verify_agent_btn.setEnabled(False)
+        self.log_line(f"Agent capability verification started: {name}")
+        progress: list[str] = []
+
+        def worker() -> None:
+            err = ""
+            result = None
+            try:
+                from aura.ai.agent_capability import verify_model_with_kilo_acp
+
+                result = verify_model_with_kilo_acp(
+                    name,
+                    repeats=2,
+                    base_url=self._mgr.base_url,
+                    progress=progress.append,
+                )
+            except Exception as exc:
+                err = f"{type(exc).__name__}: {exc}"
+
+            def done() -> None:
+                self.verify_agent_btn.setEnabled(True)
+                for line in progress:
+                    self.log_line(f"[{name}] {line}")
+                if err or result is None:
+                    reason = err or "No verification result was returned."
+                    self._caps.record_verification(
+                        name,
+                        "ollama",
+                        state=CAP_VERIFICATION_FAILED,
+                        failure_reason=reason[:300],
+                    )
+                    self.log_line(f"Agent capability verification failed: {reason}")
+                    QMessageBox.warning(
+                        self,
+                        "Agent capability verification",
+                        f"Could not verify '{name}':\n\n{reason}",
+                    )
+                    self.refresh()
+                    return
+                fields = result.record_fields()
+                self._caps.record_verification(
+                    name, "ollama", state=result.capability_state, **fields
+                )
+                summary = str(result.details.get("summary", "") or result.capability_state)
+                self.log_line(
+                    f"Agent capability verification: {name} -> "
+                    f"{result.capability_state} ({summary})"
+                )
+                QMessageBox.information(
+                    self,
+                    "Agent capability verification",
+                    f"{name}\n\nState: {result.capability_state}\n{summary}\n\n"
+                    f"Failure: {result.failure_reason or 'none'}\n"
+                    f"Duration: {result.duration_seconds:.1f}s",
+                )
+                self.refresh()
+
+            self._bg_done.emit(done)
+
+        threading.Thread(target=worker, daemon=True, name="kilo-agent-verify").start()
+
     def load_selected(self) -> None:
         name = self._selected_model_name()
         if not name:
             return
         # Hardware/size warning before loading.
         try:
-            hw = detect_hardware()
+            hw = self._cached_hardware()
             recs = {r["id"]: r for r in recommend_profiles(hw)}
             rec = recs.get(name)
             warning = ""
@@ -1133,28 +1471,36 @@ class LocalModelsPanel(QWidget):
             return
         # Capability warning before making Kilo use the model.
         cap = self._caps.get(name, "ollama")
-        if cap.tool_call_ok is False:
-            ans = QMessageBox.warning(
-                self,
-                "Model tool-calling not validated",
-                f"'{name}' failed the last local tool-calling validation.\n\n"
-                f"{cap.tool_call_detail or ''}\n\n"
-                "Apply to Kilo config anyway?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if ans != QMessageBox.StandardButton.Yes:
-                return
-        elif cap.tool_call_ok is None:
-            ans = QMessageBox.information(
-                self,
-                "Model not tool-validated",
-                f"'{name}' has not passed a local tool-calling validation test.\n\nApply to Kilo config anyway?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.Yes,
-            )
-            if ans != QMessageBox.StandardButton.Yes:
-                return
+        state = resolve_capability_state(cap)
+        if state != CAP_TOOL_CALL_VERIFIED:
+            if state in {
+                CAP_TOOL_CALL_UNSUPPORTED,
+                CAP_TOOL_SELECTION_UNRELIABLE,
+                CAP_VERIFICATION_FAILED,
+            }:
+                reason = cap.failure_reason or cap.tool_call_detail or "unknown"
+                ans = QMessageBox.warning(
+                    self,
+                    "Model tool-calling not validated",
+                    f"'{name}' is not verified for structured tool calling.\n\n"
+                    f"State: {state}\nReason: {reason}\n\n"
+                    "Apply to Kilo config anyway?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if ans != QMessageBox.StandardButton.Yes:
+                    return
+            else:
+                ans = QMessageBox.information(
+                    self,
+                    "Model not tool-validated",
+                    f"'{name}' has not passed agent tool-calling verification "
+                    f"(state: {state}).\n\nApply to Kilo config anyway?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if ans != QMessageBox.StandardButton.Yes:
+                    return
         target_kind = str(self.kilo_target_combo.currentData() or "global")
         if target_kind == "project":
             if not self._workspace_root:
@@ -1179,11 +1525,18 @@ class LocalModelsPanel(QWidget):
                 return
             sidecar = True
         target = cfg_path.with_suffix('.json') if sidecar else cfg_path
+        base_v1 = "http://127.0.0.1:11434/v1"
+        try:
+            from aura.integrations.ollama_tool_bridge import ensure_tool_bridge
+
+            base_v1 = ensure_tool_bridge(self._mgr.base_url)
+        except Exception:
+            pass
         answer = QMessageBox.question(
             self,
             "Apply to Kilo config",
             f"Write local Ollama provider settings to:\n{target}\n\n"
-            f"model = ollama/{name}\nbaseURL = http://127.0.0.1:11434/v1\n\n"
+            f"model = ollama/{name}\nbaseURL = {base_v1}\n\n"
             "A backup will be created if the target file exists. Other config keys are preserved.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
@@ -1197,7 +1550,7 @@ class LocalModelsPanel(QWidget):
             )
             change = mgr.ensure_local_ollama(
                 model=name,
-                base_url="http://127.0.0.1:11434/v1",
+                base_url=base_v1,
                 context=default_context_for(name),
                 output=8192,
                 tool_call=True,
@@ -1223,7 +1576,7 @@ class LocalModelsPanel(QWidget):
             return
         # Fit warning
         try:
-            hw = detect_hardware()
+            hw = self._cached_hardware()
             recs = {r["id"]: r for r in recommend_profiles(hw)}
             rec = recs.get(name)
             if rec and rec.get("fit_status") == "too_heavy":

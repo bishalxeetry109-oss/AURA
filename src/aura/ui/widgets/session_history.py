@@ -14,7 +14,6 @@ from aura.ui.qt import (
     QFileDialog,
     QHBoxLayout,
     QInputDialog,
-    QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
@@ -25,6 +24,15 @@ from aura.ui.qt import (
     QVBoxLayout,
     QWidget,
     Signal,
+)
+from aura.ui.widgets.page_header import PageHeader
+from aura.ui.widgets.premium_pages import (
+    FLAGS_ROLE,
+    META_ROLE,
+    TITLE_ROLE,
+    EmptyStage,
+    SessionCardDelegate,
+    StatPill,
 )
 
 
@@ -67,41 +75,50 @@ class SessionHistoryPage(QWidget):
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 16, 20, 16)
-        layout.setSpacing(10)
+        layout.setSpacing(12)
 
-        header = QHBoxLayout()
-        title_box = QVBoxLayout()
-        title = QLabel("Saved Chat Sessions")
-        title.setObjectName("historyTitle")
-        self.subtitle = QLabel("Local workspace agent history.")
-        self.subtitle.setObjectName("historySubtitle")
-        title_box.addWidget(title)
-        title_box.addWidget(self.subtitle)
-        header.addLayout(title_box)
-        header.addStretch(1)
+        self.page_header = PageHeader(
+            "Saved Chat Sessions",
+            "Local workspace agent history.",
+            icon="history",
+        )
+        layout.addWidget(self.page_header)
 
         self.export_button = QPushButton("Export JSON")
         self.export_button.setObjectName("historyToolButton")
         self.export_button.clicked.connect(self._export_json)
-        header.addWidget(self.export_button)
+        self.page_header.add_action(self.export_button)
 
         self.import_button = QPushButton("Import JSON")
         self.import_button.setObjectName("historyToolButton")
         self.import_button.clicked.connect(self._import_json)
-        header.addWidget(self.import_button)
+        self.page_header.add_action(self.import_button)
 
         self.new_button = QPushButton("New Session")
         self.new_button.setProperty("primary", True)
         self.new_button.clicked.connect(self.new_session_requested.emit)
-        header.addWidget(self.new_button)
-        layout.addLayout(header)
+        self.page_header.add_action(self.new_button)
+
+        self.subtitle = self.page_header.subtitle_label
+
+        self.stats_row = QHBoxLayout()
+        self.stats_row.setSpacing(10)
+        self.active_pill = StatPill("Active", "0")
+        self.pinned_pill = StatPill("Pinned", "0")
+        self.archived_pill = StatPill("Archived", "0")
+        for pill in (self.active_pill, self.pinned_pill, self.archived_pill):
+            self.stats_row.addWidget(pill)
+        self.stats_row.addStretch(1)
+        layout.addLayout(self.stats_row)
 
         filter_row = QHBoxLayout()
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Search sessions by title or message...")
         self.search_edit.setObjectName("historySearch")
+        self.search_edit.setMinimumWidth(240)
         self.search_edit.textChanged.connect(self._apply_filter)
         filter_row.addWidget(self.search_edit, 1)
+        filter_row.addStretch(1)
 
         self._filter_buttons: dict[str, QToolButton] = {}
         for key, label in (("all", "Active"), ("pinned", "Pinned"), ("archived", "Archived")):
@@ -117,15 +134,38 @@ class SessionHistoryPage(QWidget):
 
         self.list = QListWidget()
         self.list.setObjectName("historyList")
+        self.list.setItemDelegate(SessionCardDelegate(self.list))
+        self.list.setMouseTracking(True)
+        self.list.setUniformItemSizes(True)
+        self.list.setSpacing(2)
         self.list.itemActivated.connect(self._on_item_activated)
         self.list.itemClicked.connect(self._on_item_activated)
         self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.list.customContextMenuRequested.connect(self._show_context_menu)
         layout.addWidget(self.list, 1)
 
-        self.empty_label = QLabel("No matching sessions in this view.")
-        self.empty_label.setObjectName("emptyState")
-        layout.addWidget(self.empty_label)
+        self.empty_state = EmptyStage(
+            "history",
+            "No sessions yet",
+            "Start a conversation with the agent and it will be saved here.",
+            parent=self,
+        )
+        self.empty_new_button = QPushButton("Start a new session")
+        self.empty_new_button.setProperty("primary", True)
+        self.empty_new_button.clicked.connect(self.new_session_requested.emit)
+        self.empty_state.add_action(self.empty_new_button)
+        self.empty_label = self.empty_state.title
+        layout.addWidget(self.empty_state, 1)
+        self._apply_filter()
+
+    def apply_tokens(self, tokens: dict | None = None, animated: bool | None = None) -> None:
+        """Re-tint the animated hero, stat pills and empty stage for a theme."""
+        self.page_header.apply_tokens(tokens, animated)
+        for pill in (self.active_pill, self.pinned_pill, self.archived_pill):
+            pill.set_tokens(tokens)
+        self.empty_state.set_tokens(tokens)
+        if animated is not None:
+            self.empty_state.set_animated(animated)
 
     # -- data -------------------------------------------------------------
     def refresh(self, storage, workspace_root: str, active_session_id: str = "") -> None:
@@ -183,11 +223,31 @@ class SessionHistoryPage(QWidget):
                 meta += " · " + " · ".join(flags)
             item = QListWidgetItem(f"{title}\n{meta}")
             item.setData(0x0100, record.id)  # Qt.ItemDataRole.UserRole
+            item.setData(TITLE_ROLE, title)
+            item.setData(META_ROLE, meta)
+            item.setData(FLAGS_ROLE, flags)
             item.setToolTip(record.id)
             self.list.addItem(item)
-        self.empty_label.setVisible(not visible)
         self.list.setVisible(bool(visible))
+        self.empty_state.setVisible(not visible)
+        if not visible:
+            if not self._records:
+                self.empty_state.set_content(
+                    "No sessions yet",
+                    "Start a conversation with the agent and it will be saved here.",
+                )
+            else:
+                self.empty_state.set_content(
+                    "No matching sessions",
+                    "Try a different search or filter to find a saved conversation.",
+                )
         total = len(self._records)
+        active = sum(1 for record in self._records if not record.archived)
+        pinned = sum(1 for record in self._records if record.pinned)
+        archived = sum(1 for record in self._records if record.archived)
+        self.active_pill.set_value(active)
+        self.pinned_pill.set_value(pinned)
+        self.archived_pill.set_value(archived)
         self.subtitle.setText(f"Local workspace agent history ({total} total).")
 
     def _selected_record(self):

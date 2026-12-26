@@ -15,8 +15,8 @@ from aura.ui.qt import (
     QAbstractItemView,
     QCheckBox,
     QDialog,
+    QEvent,
     QFileDialog,
-    QFrame,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -29,6 +29,8 @@ from aura.ui.qt import (
     QVBoxLayout,
     QWidget,
 )
+from aura.ui.widgets.depth_empty import DepthEmptyState
+from aura.ui.widgets.page_header import PageHeader
 
 EXPORT_FORMAT_VERSION = 1
 
@@ -54,6 +56,7 @@ class HistoryDialog(QDialog):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self.setObjectName("historyDialog")
         self._storage = storage
         self._root = workspace_root
         self._records: list[SessionRecord] = []
@@ -63,22 +66,29 @@ class HistoryDialog(QDialog):
         self._build_ui()
         self._reload()
 
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().showEvent(event)
+        try:
+            from aura.ui.motion import fade_window, motion_allowed
+
+            parent = self.parentWidget()
+            config_service = getattr(getattr(parent, "state", None), "config_service", None)
+            if motion_allowed(config_service):
+                fade_window(self, 150)
+        except Exception:
+            pass
+
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        banner = QFrame()
-        banner.setObjectName("dialogHeader")
-        banner_layout = QVBoxLayout(banner)
-        banner_layout.setContentsMargins(18, 14, 18, 14)
-        banner_layout.setSpacing(2)
-        title = QLabel("Session History")
-        title.setObjectName("dialogTitle")
-        subtitle = QLabel("Resume or manage saved conversations for the active workspace.")
-        subtitle.setObjectName("mutedLabel")
-        banner_layout.addWidget(title)
-        banner_layout.addWidget(subtitle)
+        banner = PageHeader(
+            "Session History",
+            "Resume or manage saved conversations for the active workspace.",
+            icon="history",
+            compact=True,
+        )
         layout.addWidget(banner)
 
         body = QWidget()
@@ -115,6 +125,15 @@ class HistoryDialog(QDialog):
         self.table.cellDoubleClicked.connect(lambda _r, _c: self._open())
         self.table.itemSelectionChanged.connect(self._update_button_labels)
         body_layout.addWidget(self.table, 1)
+        self.empty_state = DepthEmptyState(
+            "history",
+            "No saved sessions",
+            "",
+            parent=self.table.viewport(),
+            emblem_size=52,
+        )
+        self.table.viewport().installEventFilter(self)
+        self._sync_empty_state()
 
         self.note = QLabel("")
         self.note.setObjectName("contextNote")
@@ -223,6 +242,28 @@ class HistoryDialog(QDialog):
         self.open_btn.setEnabled(bool(rows))
         self.delete_btn.setEnabled(bool(rows))
         self._sync_manage_buttons()
+        self._sync_empty_state()
+
+    def _sync_empty_state(self) -> None:
+        if self.table.rowCount() > 0:
+            self.empty_state.hide()
+            return
+        self._position_empty_state()
+        self.empty_state.show()
+        self.empty_state.raise_()
+
+    def _position_empty_state(self) -> None:
+        viewport = self.table.viewport()
+        width = max(180, min(320, viewport.width() - 24))
+        height = min(150, max(110, viewport.height() - 16))
+        x = (viewport.width() - width) // 2
+        y = max(4, (viewport.height() - height) // 2 - 6)
+        self.empty_state.setGeometry(x, y, width, height)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 (Qt API)
+        if obj is self.table.viewport() and event.type() == QEvent.Type.Resize:
+            self._position_empty_state()
+        return super().eventFilter(obj, event)
 
     def _update_button_labels(self) -> None:
         record = self._selected()

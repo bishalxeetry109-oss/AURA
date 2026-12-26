@@ -15,6 +15,7 @@ import time
 from aura.core.diagnostics import Diagnostic, format_diagnostics, parse_diagnostics
 from aura.core.targeted_tests import targeted_pytest_command
 from aura.ui.qt import (
+    QEvent,
     QFont,
     QHBoxLayout,
     QLabel,
@@ -29,6 +30,7 @@ from aura.ui.qt import (
     Signal,
 )
 from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
+from aura.ui.widgets.depth_empty import DepthEmptyState
 from aura.ui.widgets.primitives import SectionHeader
 
 # Commands the panel may run without an approval round-trip, mirroring the
@@ -94,6 +96,7 @@ class ChecksPanel(QWidget):
 
     file_open_requested = Signal(str, int)
     fix_requested = Signal(str)  # formatted diagnostics text for the agent
+    check_finished = Signal(str, int, float)  # command, exit code, seconds
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -171,6 +174,14 @@ class ChecksPanel(QWidget):
         self.diagnostics_tree.setColumnCount(1)
         self.diagnostics_tree.itemDoubleClicked.connect(self._open_diagnostic)
         layout.addWidget(self.diagnostics_tree, 2)
+        self.empty_state = DepthEmptyState(
+            "check",
+            "No diagnostics yet",
+            "Run a verification preset or command to see parsed diagnostics here.",
+            parent=self.diagnostics_tree.viewport(),
+        )
+        self.diagnostics_tree.viewport().installEventFilter(self)
+        self._sync_empty_state()
 
         self.result_view = QPlainTextEdit()
         self.result_view.setReadOnly(True)
@@ -272,6 +283,29 @@ class ChecksPanel(QWidget):
                     QTreeWidgetItem(["No diagnostics parsed from output."])
                 )
         self.fix_btn.setEnabled(bool(self._last_diagnostics))
+        self._sync_empty_state()
+        self.check_finished.emit(command, int(code), float(seconds))
+
+    def _sync_empty_state(self) -> None:
+        if self._last_diagnostics:
+            self.empty_state.hide()
+            return
+        self._position_empty_state()
+        self.empty_state.show()
+        self.empty_state.raise_()
+
+    def _position_empty_state(self) -> None:
+        viewport = self.diagnostics_tree.viewport()
+        width = max(200, min(340, viewport.width() - 24))
+        height = min(176, max(136, viewport.height() - 16))
+        x = (viewport.width() - width) // 2
+        y = max(4, (viewport.height() - height) // 2 - 10)
+        self.empty_state.setGeometry(x, y, width, height)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 (Qt API)
+        if obj is self.diagnostics_tree.viewport() and event.type() == QEvent.Type.Resize:
+            self._position_empty_state()
+        return super().eventFilter(obj, event)
 
     def _open_diagnostic(self, item: QTreeWidgetItem, _column: int) -> None:
         path = item.data(0, 256)
