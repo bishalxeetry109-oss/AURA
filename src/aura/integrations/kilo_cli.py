@@ -26,6 +26,8 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 # otherwise pay 2-4 cold starts per refresh. Results are cached per resolved
 # binary until the TTL expires or the binary's mtime changes (Kilo upgrade).
 _DISCOVERY_TTL_SECONDS = 300.0
+_ACP_PROBE_TIMEOUT = 30.0
+_ACP_PROBE_ATTEMPTS = 2
 _status_cache: dict[str, tuple[float, float, KiloStatus]] = {}
 _models_cache: dict[str, tuple[float, float, list[str]]] = {}
 _cache_lock = threading.Lock()
@@ -71,6 +73,7 @@ class KiloStatus:
     version: str = ""
     error: str = ""
     acp_supported: bool = False
+    acp_probe_inconclusive: bool = False
 
 
 class KiloCLI:
@@ -92,14 +95,15 @@ class KiloCLI:
         if cached is not None:
             return cached
         result = self._status_uncached(path, timeout)
-        if result.available:
+        if result.available and not result.acp_probe_inconclusive:
             _cache_put(_status_cache, path, result)
         return result
 
     def _status_uncached(self, path: str, timeout: float) -> KiloStatus:
         try:
+            command = self._command(path)
             proc = subprocess.run(
-                [*self._command(path), "--version"],
+                [*command, "--version"],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -112,26 +116,38 @@ class KiloCLI:
         if proc.returncode != 0 or not version:
             error = strip_ansi(proc.stderr).strip() or "Kilo did not return a version"
             return KiloStatus(False, path=path, error=error)
-        try:
-            acp_help = subprocess.run(
-                [*self._command(path), "acp", "--help"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-            )
-        except (OSError, subprocess.SubprocessError, RuntimeError):
-            return KiloStatus(True, path=path, version=version[-1])
-        help_text = strip_ansi(f"{acp_help.stdout}\n{acp_help.stderr}")
+        acp_supported, inconclusive = self._probe_acp_support(
+            command, max(timeout, _ACP_PROBE_TIMEOUT)
+        )
         return KiloStatus(
             True,
             path=path,
             version=version[-1],
-            acp_supported=(
-                acp_help.returncode == 0 and "Agent Client Protocol" in help_text
-            ),
+            acp_supported=acp_supported,
+            acp_probe_inconclusive=inconclusive,
         )
+
+    def _probe_acp_support(self, command: list[str], timeout: float) -> tuple[bool, bool]:
+        """Return ``(supported, inconclusive)`` for ``kilo acp --help``.
+
+        A non-zero exit means the CLI has no ACP subcommand. A probe that times
+        out or cannot launch is retried once and reported as inconclusive
+        rather than as a confirmed lack of ACP support.
+        """
+        for _ in range(_ACP_PROBE_ATTEMPTS):
+            try:
+                acp_help = subprocess.run(
+                    [*command, "acp", "--help"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout,
+                )
+            except (OSError, subprocess.SubprocessError, RuntimeError):
+                continue
+            return acp_help.returncode == 0, False
+        return False, True
 
     def available_models(self, timeout: float = 30.0) -> list[str]:
         """Return all model IDs reported by ``kilo models``, or an empty list on failure."""
