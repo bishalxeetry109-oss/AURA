@@ -17,14 +17,18 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
 from aura.core.ripgrep_search import format_hits, ripgrep_search
+from aura.integrations.kilo_process import process_group_options, terminate_process_tree
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
+CHECK_RESULTS_FILENAME = "check_results.json"
 _MAX_SEARCH_FILES = 400
 _MAX_SEARCH_HITS = 50
 _MAX_OUTPUT_CHARS = 60_000
@@ -67,12 +71,423 @@ def _is_text_path(path: Path) -> bool:
 class IdeContext:
     """Workspace-scoped context provider shared by all tools."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, overlay_path: str = "", results_path: str = "") -> None:
         self.root = root.resolve()
         self._symbol_index = None
         self._symbols_indexed_at = 0.0
         self._embedding_cache = None
         self._embeddings_indexed_at = 0.0
+        self._overlay_path: Path | None = Path(overlay_path) if overlay_path else None
+        self._overlay_key: tuple[str, int, int] | None = None
+        self._overlay_cache: dict[str, Any] = {"files": {}}
+        self._results_path: Path | None = Path(results_path) if results_path else None
+        self._check_lock = threading.Lock()
+        self._active_check: subprocess.Popen[str] | None = None
+        self._check_cancelled = False
+
+    # -- unsaved editor buffer overlay ---------------------------------
+    def _snapshot(self) -> dict[str, Any]:
+        """Return the validated IDE snapshot: buffers plus optional editor state."""
+        path = self._overlay_path
+        if path is None:
+            env = os.environ.get("AURA_IDE_OVERLAY", "")
+            if not env:
+                return {"files": {}}
+            path = Path(env)
+            self._overlay_path = path
+        try:
+            stat = path.stat()
+        except OSError:
+            return {"files": {}}
+        key = (str(path), stat.st_mtime_ns, stat.st_size)
+        if key == self._overlay_key:
+            return self._overlay_cache
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"files": {}}
+        snapshot: dict[str, Any] = {"files": {}}
+        if isinstance(payload, dict):
+            raw_root = str(payload.get("root") or "")
+            root_ok = True
+            if raw_root:
+                try:
+                    root_ok = Path(raw_root).resolve() == self.root
+                except OSError:
+                    root_ok = False
+            raw_files = payload.get("files")
+            files: dict[str, str] = {}
+            if root_ok and isinstance(raw_files, dict):
+                for rel, text in raw_files.items():
+                    if not isinstance(rel, str) or not isinstance(text, str):
+                        continue
+                    try:
+                        target = (self.root / rel).resolve()
+                        rel_norm = target.relative_to(self.root).as_posix()
+                    except (OSError, ValueError):
+                        continue
+                    files[rel_norm] = text
+            snapshot["files"] = files
+            if root_ok:
+                for key_name in ("open_editors", "diagnostics", "test_results"):
+                    if key_name in payload:
+                        snapshot[key_name] = payload[key_name]
+        self._overlay_key = key
+        self._overlay_cache = snapshot
+        return snapshot
+
+    def _overlay_files(self) -> dict[str, str]:
+        """Return workspace-relative unsaved buffers from the IDE snapshot."""
+        files = self._snapshot().get("files")
+        return files if isinstance(files, dict) else {}
+
+    def _overlay_text(self, target: Path) -> str:
+        try:
+            rel = target.resolve().relative_to(self.root).as_posix()
+        except (OSError, ValueError):
+            return ""
+        return self._overlay_files().get(rel, "")
+
+    def _overlay_search(self, query: str, limit: int) -> list[str]:
+        needle = query.lower()
+        rows: list[str] = []
+        for rel, text in sorted(self._overlay_files().items()):
+            for number, line in enumerate(text.splitlines(), 1):
+                if needle in line.lower():
+                    rows.append(f"{rel}:{number}: {line.strip()[:200]} [unsaved]")
+                    if len(rows) >= limit:
+                        return rows
+        return rows
+
+    # -- IDE state tools (from the workspace snapshot) ------------------
+    def diagnostics(self, path: str = "", limit: int = 60) -> str:
+        entries = self._snapshot().get("diagnostics")
+        if not isinstance(entries, list):
+            return "No IDE diagnostics are available for this workspace."
+        try:
+            cap = max(1, min(int(limit or 60), 200))
+        except (TypeError, ValueError):
+            cap = 60
+        wanted = ""
+        if str(path or "").strip():
+            resolved, error = self._inside(path)
+            if error:
+                return error
+            assert resolved is not None
+            wanted = resolved.relative_to(self.root).as_posix()
+        names = {1: "error", 2: "warning", 3: "info", 4: "hint"}
+        rows: list[str] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            rel = str(entry.get("path") or "")
+            if wanted and rel != wanted:
+                continue
+            severity = entry.get("severity")
+            label = names.get(severity, str(severity or "info"))
+            source = str(entry.get("source") or "")
+            suffix = f" ({source})" if source else ""
+            rows.append(
+                f"{rel}:{entry.get('line', '?')}:{entry.get('column', '?')} "
+                f"{label}: {str(entry.get('message') or '')[:300]}{suffix}"
+            )
+            if len(rows) >= cap:
+                break
+        if not rows:
+            return (
+                f"No IDE diagnostics for {wanted}."
+                if wanted
+                else "No IDE diagnostics for open editors."
+            )
+        return "\n".join(rows)
+
+    def open_editors(self) -> str:
+        entries = self._snapshot().get("open_editors")
+        if not isinstance(entries, list) or not entries:
+            return "No open editor state is available for this workspace."
+        rows: list[str] = []
+        for entry in entries[:50]:
+            if not isinstance(entry, dict):
+                continue
+            rel = str(entry.get("path") or "")
+            if not rel:
+                continue
+            flags = []
+            if entry.get("active"):
+                flags.append("active")
+            if entry.get("dirty"):
+                flags.append("unsaved")
+            suffix = f" [{', '.join(flags)}]" if flags else ""
+            rows.append(
+                f"- {rel} (line {entry.get('line', 1)}, column {entry.get('column', 1)}){suffix}"
+            )
+        return "\n".join(rows) or "No open editor state is available for this workspace."
+
+    def _recorded_test_result(self) -> dict[str, Any] | None:
+        snapshot_result = self._snapshot().get("test_results")
+        file_result: dict[str, Any] | None = None
+        if self._results_path is not None:
+            try:
+                payload = json.loads(self._results_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                payload = None
+            if isinstance(payload, dict):
+                try:
+                    same_root = Path(str(payload.get("workspace") or "")).resolve() == self.root
+                except OSError:
+                    same_root = False
+                if same_root:
+                    file_result = payload
+        snapshot_dict = snapshot_result if isinstance(snapshot_result, dict) and snapshot_result else None
+        if file_result and snapshot_dict:
+            try:
+                newer = float(file_result.get("updated_at") or 0) >= float(
+                    snapshot_dict.get("updated_at") or 0
+                )
+            except (TypeError, ValueError):
+                newer = True
+            return file_result if newer else snapshot_dict
+        return file_result or snapshot_dict
+
+    def _check_command(self, target: str = "") -> tuple[list[str] | None, str]:
+        root = self.root
+        target_rel = ""
+        if str(target or "").strip():
+            raw = Path(str(target).strip())
+            if raw.is_absolute():
+                return None, "target must be workspace-relative"
+            try:
+                resolved = (root / raw).resolve()
+                target_rel = resolved.relative_to(root).as_posix()
+            except (OSError, ValueError):
+                return None, f"target escapes the workspace: {target}"
+            if not resolved.exists():
+                return None, f"target does not exist in the workspace: {target_rel}"
+        pytest_markers = [
+            root / "pytest.ini",
+            root / "conftest.py",
+            root / "tox.ini",
+            root / "tests",
+        ]
+        is_python = any(marker.exists() for marker in pytest_markers)
+        pyproject = root / "pyproject.toml"
+        if pyproject.is_file():
+            try:
+                text = pyproject.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+            if "[tool.pytest" in text or "pytest" in text:
+                is_python = True
+        if is_python:
+            command = [sys.executable, "-m", "pytest", "-q", "-x"]
+            if target_rel:
+                command.append(target_rel)
+            return command, "pytest" + (f" {target_rel}" if target_rel else "")
+        package = root / "package.json"
+        if package.is_file():
+            try:
+                data = json.loads(package.read_text(encoding="utf-8"))
+                script = str(((data or {}).get("scripts") or {}).get("test") or "")
+            except (OSError, ValueError, AttributeError):
+                script = ""
+            if script and "no test specified" not in script.lower():
+                import shutil
+
+                npm = shutil.which("npm")
+                if npm:
+                    return [npm, "test", "--silent"], "npm test"
+        return (
+            None,
+            "No supported test command detected (looked for pytest config/tests and a package.json test script).",
+        )
+
+    def run_checks(self, target: str = "") -> str:
+        """Run the project's detected test command (fixed command, no shell)."""
+        command, label = self._check_command(target)
+        if command is None:
+            return f"Error: {label}"
+        timeout = 180
+        with self._check_lock:
+            if self._active_check is not None and self._active_check.poll() is None:
+                return "Error: a check is already running in this workspace."
+        try:
+            proc = subprocess.Popen(
+                command,
+                cwd=str(self.root),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                **process_group_options(),
+            )
+        except OSError as exc:
+            return f"Error: could not start the check command: {exc}"
+        with self._check_lock:
+            self._active_check = proc
+            self._check_cancelled = False
+        output = ""
+        try:
+            try:
+                output, _ = proc.communicate(timeout=timeout)
+                exit_code = proc.returncode if proc.returncode is not None else 1
+                if self._check_cancelled:
+                    exit_code = 130
+                    output = ((output or "") + "\n[cancelled]").strip()
+            except subprocess.TimeoutExpired:
+                terminate_process_tree(proc)
+                try:
+                    partial, _ = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    partial = ""
+                exit_code = 124
+                output = ((partial or "") + f"\n[timed out after {timeout}s]").strip()
+        finally:
+            with self._check_lock:
+                if self._active_check is proc:
+                    self._active_check = None
+                self._check_cancelled = False
+        output = output.strip()
+        ok = exit_code == 0
+        self._store_check_result(command_label=label, exit_code=exit_code, ok=ok, output=output)
+        tail = output if len(output) <= 6000 else "…\n" + output[-6000:]
+        header = f"Check command: {label} — {'passed' if ok else 'failed'} (exit {exit_code})"
+        return header + ("\n" + tail if tail else "\n(no output)")
+
+    def cancel_checks(self) -> bool:
+        """Terminate the running check process tree, if any. Returns whether one was running."""
+        with self._check_lock:
+            proc = self._active_check
+            if proc is None or proc.poll() is not None:
+                return False
+            self._check_cancelled = True
+        terminate_process_tree(proc)
+        return True
+
+    def _store_check_result(self, *, command_label: str, exit_code: int, ok: bool, output: str) -> None:
+        if self._results_path is None:
+            return
+        payload = {
+            "workspace": str(self.root),
+            "command": command_label,
+            "exit_code": exit_code,
+            "ok": ok,
+            "output": output[-20000:],
+            "updated_at": time.time(),
+        }
+        try:
+            self._results_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._results_path.with_name(f".{self._results_path.name}.tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self._results_path)
+        except OSError:
+            pass
+
+    def test_results(self, limit: int = 40) -> str:
+        result = self._recorded_test_result()
+        if not isinstance(result, dict) or not result:
+            return "No test or verification results have been recorded yet."
+        command = str(result.get("command") or "")
+        status = "passed" if result.get("ok") else "failed"
+        row = f"Last run: {command or '(unknown command)'} — {status}"
+        if result.get("exit_code") is not None:
+            row += f" (exit {result.get('exit_code')})"
+        lines = [row]
+        output = str(result.get("output") or "")
+        if output:
+            try:
+                cap = max(1, min(int(limit or 40), 200))
+            except (TypeError, ValueError):
+                cap = 40
+            out_lines = output.splitlines()
+            if len(out_lines) > cap:
+                out_lines = out_lines[:cap] + [f"... [{len(out_lines) - cap} more lines]"]
+            lines.append("\n".join(out_lines))
+        return "\n".join(lines)
+
+    def dependencies(self) -> str:
+        root = self.root
+        rows: list[str] = []
+        pkg = root / "package.json"
+        if pkg.is_file():
+            try:
+                data = json.loads(pkg.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = {}
+            if isinstance(data, dict):
+                for section in ("dependencies", "devDependencies", "peerDependencies"):
+                    deps = data.get(section)
+                    if isinstance(deps, dict):
+                        for name in sorted(deps)[:200]:
+                            rows.append(f"npm {name} {deps[name]} ({section})")
+        req = root / "requirements.txt"
+        if req.is_file():
+            try:
+                text = req.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+            for raw in text.splitlines()[:300]:
+                line = raw.strip()
+                if not line or line.startswith("#") or line.startswith("-"):
+                    continue
+                rows.append(f"pip {line}")
+        pyproj = root / "pyproject.toml"
+        if pyproj.is_file():
+            try:
+                import tomllib
+
+                data = tomllib.loads(pyproj.read_text(encoding="utf-8"))
+            except Exception:
+                data = {}
+            project = data.get("project") if isinstance(data, dict) else None
+            if isinstance(project, dict):
+                for dep in project.get("dependencies") or []:
+                    if isinstance(dep, str):
+                        rows.append(f"pip {dep}")
+                optional = project.get("optional-dependencies")
+                if isinstance(optional, dict):
+                    for group, deps in sorted(optional.items()):
+                        for dep in deps or []:
+                            if isinstance(dep, str):
+                                rows.append(f"pip {dep} (optional: {group})")
+        cargo = root / "Cargo.toml"
+        if cargo.is_file():
+            try:
+                import tomllib
+
+                data = tomllib.loads(cargo.read_text(encoding="utf-8"))
+            except Exception:
+                data = {}
+            deps = data.get("dependencies") if isinstance(data, dict) else None
+            if isinstance(deps, dict):
+                for name in sorted(deps)[:200]:
+                    rows.append(f"cargo {name}")
+        gomod = root / "go.mod"
+        if gomod.is_file():
+            try:
+                text = gomod.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+            in_require = False
+            for raw in text.splitlines()[:300]:
+                line = raw.strip()
+                if line.startswith("require ("):
+                    in_require = True
+                    continue
+                if in_require and line == ")":
+                    in_require = False
+                    continue
+                if in_require or line.startswith("require "):
+                    dep = line[len("require "):].strip() if line.startswith("require ") else line
+                    if dep:
+                        rows.append(f"go {dep}")
+        if not rows:
+            return (
+                "No dependency manifest found (looked for package.json, requirements.txt, "
+                "pyproject.toml, Cargo.toml, go.mod)."
+            )
+        return "\n".join(rows[:400])
 
     # -- filesystem walk -------------------------------------------------
     def _iter_files(self, max_files: int = _MAX_SEARCH_FILES):
@@ -96,6 +511,9 @@ class IdeContext:
                 yield path, rel
 
     def _read(self, path: Path, limit: int = _MAX_FILE_BYTES) -> str:
+        overlay = self._overlay_text(path)
+        if overlay:
+            return overlay[:limit]
         try:
             data = path.read_bytes()
         except OSError:
@@ -103,6 +521,121 @@ class IdeContext:
         if len(data) > limit or b"\0" in data[:8192]:
             return ""
         return data.decode("utf-8", errors="replace")
+
+    def _inside(self, raw: str) -> tuple[Path | None, str]:
+        """Resolve a workspace path and reject traversal or outside absolute paths."""
+        value = str(raw or "").strip()
+        if not value:
+            return None, "Error: 'path' is required."
+        candidate = Path(value)
+        if not candidate.is_absolute():
+            candidate = self.root / candidate
+        try:
+            resolved = candidate.resolve()
+        except OSError as exc:
+            return None, f"Error: cannot resolve path {value!r}: {exc}"
+        try:
+            resolved.relative_to(self.root)
+        except ValueError:
+            return None, f"Error: path {value!r} is outside the workspace."
+        return resolved, ""
+
+    def read_file(
+        self,
+        path: str,
+        start_line: int = 1,
+        end_line: int = 0,
+        max_lines: int = 400,
+    ) -> str:
+        target, error = self._inside(path)
+        if error:
+            return error
+        assert target is not None
+        overlay = self._overlay_text(target)
+        if not overlay and not target.is_file():
+            return f"Error: file not found: {path}"
+        from aura.core.project_index import _is_secret
+
+        if _is_secret(target.name):
+            return f"Error: refusing to read secret-like file: {path}"
+        text = overlay if overlay else self._read(target)
+        if not text and not overlay and target.is_file() and target.stat().st_size:
+            return f"Error: could not read text file: {path}"
+        lines = text.splitlines()
+        try:
+            first = max(1, int(start_line or 1))
+            cap = max(1, min(int(max_lines or 400), 800))
+            last = int(end_line or 0)
+        except (TypeError, ValueError):
+            first, last, cap = 1, 0, 400
+        if last <= 0:
+            last = min(len(lines), first + cap - 1)
+        else:
+            last = min(last, first + cap - 1, len(lines))
+        if not lines:
+            return f"{target.relative_to(self.root).as_posix()} (empty)"
+        if first > len(lines):
+            return f"Error: start_line {first} is beyond EOF ({len(lines)} lines): {path}"
+        numbered = "\n".join(
+            f"{number:>5}| {lines[number - 1]}" for number in range(first, last + 1)
+        )
+        rel = target.relative_to(self.root).as_posix()
+        suffix = " [unsaved editor buffer]" if overlay else ""
+        return f"{rel} (lines {first}-{last} of {len(lines)}){suffix}\n{numbered}"
+
+    def list_files(self, path: str = "", limit: int = 200) -> str:
+        base = self.root
+        if str(path or "").strip():
+            resolved, error = self._inside(path)
+            if error:
+                return error
+            assert resolved is not None
+            base = resolved
+        if not base.is_dir():
+            return f"Error: not a directory: {path}"
+        from aura.core.project_index import IGNORE_DIRS, _is_secret
+
+        try:
+            cap = max(1, min(int(limit or 200), 500))
+        except (TypeError, ValueError):
+            cap = 200
+        rows: list[str] = []
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = sorted(
+                d for d in dirnames if d not in IGNORE_DIRS and not d.startswith(".")
+            )
+            folder = Path(dirpath)
+            try:
+                rel_dir = folder.relative_to(self.root).as_posix()
+            except ValueError:
+                continue
+            for name in sorted(filenames):
+                if len(rows) >= cap:
+                    break
+                if _is_secret(name):
+                    continue
+                rel = f"{rel_dir}/{name}" if rel_dir else name
+                rows.append(rel)
+            if len(rows) >= cap:
+                break
+        if not rows:
+            return f"No files found under {path or '.'}."
+        suffix = f"\n[stopped at {cap} files]" if len(rows) >= cap else ""
+        return "\n".join(rows) + suffix
+
+    def find_files(self, query: str, limit: int = 100) -> str:
+        needle = str(query or "").strip().lower()
+        if not needle:
+            return "Error: 'query' is required."
+        try:
+            cap = max(1, min(int(limit or 100), 300))
+        except (TypeError, ValueError):
+            cap = 100
+        matches = [rel for _path, rel in self._iter_files(max_files=5000) if needle in rel.lower()]
+        if not matches:
+            return f"No filename matches for {query!r}."
+        suffix = f"\n[stopped at {cap} files]" if len(matches) > cap else ""
+        return "\n".join(matches[:cap]) + suffix
 
     # -- storage ---------------------------------------------------------
     def _storage(self):
@@ -179,6 +712,54 @@ class IdeContext:
         return self._embedding_cache
 
     # -- tools -------------------------------------------------------------
+    def _overlay_symbols(self) -> list[Any]:
+        """Symbols extracted from unsaved editor buffers (override disk symbols)."""
+        try:
+            files = self._snapshot().get("files") or {}
+        except Exception:
+            return []
+        if not isinstance(files, dict) or not files:
+            return []
+        from aura.core.symbol_index import extract_symbols
+
+        symbols: list[Any] = []
+        for rel, text in files.items():
+            if not isinstance(rel, str) or not isinstance(text, str) or not text.strip():
+                continue
+            try:
+                symbols.extend(extract_symbols(text, rel))
+            except Exception:
+                continue
+        return symbols
+
+    @staticmethod
+    def _symbol_matches(symbol: Any, query: str) -> bool:
+        if not query.strip():
+            return True
+        lowered = query.lower()
+        return any(
+            lowered in str(part or "").lower()
+            for part in (
+                getattr(symbol, "name", ""),
+                getattr(symbol, "qualified", ""),
+                getattr(symbol, "signature", ""),
+            )
+        )
+
+    def _combined_symbols(self, index: Any, query: str, cap: int) -> list[Any]:
+        overlay = self._overlay_symbols()
+        overlay_paths = {getattr(symbol, "path", "") for symbol in overlay}
+        disk = [
+            symbol
+            for symbol in index.search(self.root, query, limit=cap)
+            if symbol.path not in overlay_paths
+        ]
+        combined = disk + [
+            symbol for symbol in overlay if self._symbol_matches(symbol, query)
+        ]
+        combined.sort(key=lambda symbol: (symbol.path, symbol.line_start, symbol.qualified))
+        return combined[:cap]
+
     def symbol_search(self, query: str, limit: int = 25) -> str:
         index = self._symbol_store()
         if index is None:
@@ -187,12 +768,12 @@ class IdeContext:
             cap = max(1, min(int(limit), 50))
         except (TypeError, ValueError):
             cap = 25
-        symbols = index.search(self.root, query or "", limit=cap)
+        symbols = self._combined_symbols(index, query or "", cap)
         if not symbols:
             return f"No symbols matching {query!r}."
         lines = [
             f"{s.path}:{s.line_start}-{s.line_end} {s.kind} {s.qualified} — {s.signature}"
-            for s in sorted(symbols, key=lambda s: (s.path, s.line_start))
+            for s in symbols
         ]
         return "\n".join(lines)
 
@@ -204,8 +785,14 @@ class IdeContext:
             cap = max(1, min(int(limit), 50))
         except (TypeError, ValueError):
             cap = 25
-        text = index.repo_map(self.root, query or "", limit=cap)
-        return text or "No symbols indexed for this project yet."
+        symbols = self._combined_symbols(index, query or "", cap)
+        if not symbols:
+            return "No symbols indexed for this project yet."
+        lines = [
+            f"- {s.path}:{s.line_start}-{s.line_end} {s.kind} {s.qualified} — {s.signature}"
+            for s in symbols
+        ]
+        return "\n".join(lines)
 
     def semantic_search(self, query: str, limit: int = 8, min_score: float = 0.0) -> str:
         cache = self._embedding_store()
@@ -216,7 +803,14 @@ class IdeContext:
             threshold = float(min_score or 0.0)
         except (TypeError, ValueError):
             cap, threshold = 8, 0.0
-        hits = cache.search(self.root, query or "", limit=cap, min_score=threshold)
+        hits = list(cache.search(self.root, query or "", limit=cap, min_score=threshold))
+        overlay_hits = self._overlay_semantic_hits(cache, query or "", cap, threshold)
+        if overlay_hits:
+            overlay_keys = {(o.path, o.line_start) for o in overlay_hits}
+            hits = [h for h in hits if (h.path, h.line_start) not in overlay_keys]
+            merged = hits + overlay_hits
+            merged.sort(key=lambda h: h.score, reverse=True)
+            hits = merged[:cap]
         if not hits:
             return f"No semantic matches for {query!r}. Try a different query or run an index build."
         lines = [
@@ -224,6 +818,46 @@ class IdeContext:
             for h in hits
         ]
         return "\n".join(lines)
+
+    def _overlay_semantic_hits(self, cache, query: str, limit: int, min_score: float):
+        """Rank unsaved editor buffers with the same local hash embedder."""
+        files = self._overlay_files()
+        if not files or not query.strip():
+            return []
+        from aura.core.embedding_cache import EmbeddingHit, _cosine, _hash_embed
+
+        dim = int(getattr(cache, "dim", 256) or 256)
+        chunk_lines = max(1, int(getattr(cache, "chunk_lines", 40) or 40))
+        qvec = _hash_embed(query, dim)
+        hits: list[EmbeddingHit] = []
+        for rel, text in sorted(files.items()):
+            lines = text.splitlines()
+            if not lines:
+                continue
+            start = 0
+            step = max(1, chunk_lines - 5)
+            while start < len(lines):
+                end = min(len(lines), start + chunk_lines)
+                body = "\n".join(lines[start:end])
+                if body.strip():
+                    score = max(0.0, _cosine(qvec, _hash_embed(body, dim)))
+                    if score >= min_score:
+                        hits.append(
+                            EmbeddingHit(
+                                path=rel,
+                                line_start=start + 1,
+                                line_end=end,
+                                text=body,
+                                score=min(1.0, score),
+                            )
+                        )
+                start += step
+                if len(hits) >= 200:
+                    break
+            if len(hits) >= 200:
+                break
+        hits.sort(key=lambda h: h.score, reverse=True)
+        return hits[: max(1, limit)]
 
     def preview_search_replace(self, path: str, patch: str) -> str:
         """Dry-run a SEARCH/REPLACE patch against a file; never writes."""
@@ -326,9 +960,17 @@ class IdeContext:
         except (TypeError, ValueError):
             cap = 20
         hits = ripgrep_search(self.root, query, limit=cap, max_files=_MAX_SEARCH_FILES)
-        if not hits:
+        overlay_rows = self._overlay_search(query, cap)
+        if not hits and not overlay_rows:
             return f"No matches for {query!r}."
-        out = format_hits(hits, query)
+        parts: list[str] = []
+        if overlay_rows:
+            parts.append(
+                "Unsaved editor buffer matches:\n" + "\n".join(overlay_rows)
+            )
+        if hits:
+            parts.append(format_hits(hits, query))
+        out = "\n\n".join(parts)
         if len(hits) > cap:
             out += f"\n[stopped at {cap} hits]"
         return out
@@ -399,136 +1041,205 @@ class IdeContext:
 
 _TOOLS: list[dict[str, Any]] = [
     {
+        "name": "ide_read_file",
+        "description": "Read a workspace file with line numbers (read-only).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "filePath": {"type": "string"},
+                "start_line": {"type": "integer"},
+                "end_line": {"type": "integer"},
+                "max_lines": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "ide_list_files",
+        "description": "List workspace files under an optional directory.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "filePath": {"type": "string"},
+                "limit": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "ide_find_files",
+        "description": "Find files whose path contains a query.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
+            "required": ["query"],
+        },
+    },
+    {
         "name": "ide_project_outline",
-        "description": (
-            "Deterministic overview of the IDE workspace: file/language counts, "
-            "top-level directories, manifests and stored-fact count. Read this "
-            "first to orient in the project."
-        ),
+        "description": "Workspace overview: languages, dirs, manifests.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "ide_project_facts",
-        "description": (
-            "Project facts remembered by the IDE (dependencies, commands, "
-            "architecture notes, learned facts). Optional 'query' ranks them."
-        ),
+        "description": "Stored project facts and notes.",
         "inputSchema": {
             "type": "object",
-            "properties": {"query": {"type": "string", "description": "Optional ranking keywords"}},
+            "properties": {"query": {"type": "string"}},
         },
     },
     {
         "name": "ide_search_code",
-        "description": (
-            "Case-insensitive substring search across workspace text files. "
-            "Returns path:line matches, capped for speed."
-        ),
+        "description": "Case-insensitive text search across workspace files.",
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "Text to find"},
-                "limit": {"type": "integer", "description": "Max hits (default 20, cap 50)"},
-            },
+            "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
             "required": ["query"],
         },
     },
     {
         "name": "ide_git_status",
-        "description": "Current branch and porcelain status of the workspace git repo.",
+        "description": "Git branch and status.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "ide_git_diff",
-        "description": "Unified diff for the workspace (optionally one path, staged or unstaged).",
+        "description": "Unified git diff for a path or the whole workspace.",
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Optional repo-relative path"},
-                "staged": {"type": "boolean", "description": "Diff the index instead of worktree"},
-            },
+            "properties": {"path": {"type": "string"}, "staged": {"type": "boolean"}},
         },
     },
     {
         "name": "ide_symbol_search",
-        "description": (
-            "FTS5 symbol search over the local AST index (classes, functions, "
-            "methods with line ranges). Use this to find where something is "
-            "defined instead of grepping the whole tree."
-        ),
+        "description": "Search classes, functions, and methods by name.",
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "Symbol name or keywords"},
-                "limit": {"type": "integer", "description": "Max hits (default 25, cap 50)"},
-            },
+            "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
             "required": ["query"],
         },
     },
     {
         "name": "ide_repo_map",
-        "description": (
-            "Compact signature map of the most relevant symbols for a query "
-            "(path:lines kind name — signature). Cheap orientation in one call."
-        ),
+        "description": "Signatures of the most relevant symbols.",
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "Optional ranking keywords"},
-                "limit": {"type": "integer", "description": "Max symbols (default 25, cap 50)"},
-            },
+            "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
         },
     },
     {
         "name": "ide_preview_search_replace",
-        "description": (
-            "Dry-run a SEARCH/REPLACE patch against a workspace file and return "
-            "a unified-diff preview (exact/normalized/fuzzy match). Never writes "
-            "files; verify a patch here before applying it with your edit tool."
-        ),
+        "description": "Dry-run a SEARCH/REPLACE patch; returns a diff.",
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Workspace-relative file path"},
-                "patch": {"type": "string", "description": "SEARCH/REPLACE block(s) text"},
-            },
+            "properties": {"path": {"type": "string"}, "patch": {"type": "string"}},
             "required": ["path", "patch"],
         },
     },
     {
         "name": "ide_semantic_search",
-        "description": (
-            "Hybrid semantic+keyword search over the local embedding cache (SQLite vectors "
-            "and FTS5 keyword index). Fuses vector similarity with BM25 keyword ranks via "
-            "reciprocal rank fusion, so paraphrases and exact identifiers both hit. "
-            "Finds code by meaning ('where is the retry logic?') or exact token. "
-            "Requires the cache to be indexed (index on first use). "
-            "Returns top chunks with path:line and a normalized score in [0,1]."
-        ),
+        "description": "Semantic plus keyword code search.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Natural-language or keyword query"},
-                "limit": {"type": "integer", "description": "Max results (default 8, cap 25)"},
-                "min_score": {
-                    "type": "number",
-                    "description": "Min fused score in [0,1] (default 0.0)",
-                },
+                "query": {"type": "string"},
+                "limit": {"type": "integer"},
+                "min_score": {"type": "number"},
             },
             "required": ["query"],
         },
     },
     {
         "name": "ide_list_checkpoints",
-        "description": "IDE checkpoints (pre-change snapshots) for this project, newest first.",
+        "description": "List IDE checkpoints, newest first.",
         "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "ide_diagnostics",
+        "description": "LSP diagnostics from the IDE for open editors (optionally one path).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "limit": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "ide_test_results",
+        "description": "Most recent test or verification run recorded by the IDE.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"limit": {"type": "integer"}},
+        },
+    },
+    {
+        "name": "ide_dependencies",
+        "description": "Declared project dependencies from workspace manifests (read-only).",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "ide_open_files",
+        "description": "Editors currently open in the IDE with active/dirty/cursor state.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "ide_run_checks",
+        "description": (
+            "Run the project's detected test command (pytest or npm test) in the workspace "
+            "and return a compact pass/fail result. No free-form command can be supplied."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "Optional workspace-relative test path.",
+                }
+            },
+        },
     },
 ]
 
 _TOOL_NAMES = {t["name"] for t in _TOOLS}
+# Explicit read-only MCP allowlist exposed to the compact Kilo agent.
+READ_ONLY_TOOL_NAMES: tuple[str, ...] = tuple(t["name"] for t in _TOOLS)
+
+
+def read_only_tool_names(
+    *, lean: bool = False, allow_checks: bool = True
+) -> list[str]:
+    """Tool names exposed to the agent, honoring the lean and check-run settings."""
+    names = list(READ_ONLY_TOOL_NAMES)
+    if not allow_checks:
+        names = [name for name in names if name != "ide_run_checks"]
+    if lean:
+        lean_names = {
+            "ide_read_file",
+            "ide_list_files",
+            "ide_search_code",
+            "ide_git_diff",
+            "ide_git_status",
+        }
+        names = [name for name in names if name in lean_names]
+    return names
 
 
 def _call_tool(ctx: IdeContext, name: str, arguments: dict[str, Any]) -> str:
+    if name == "ide_read_file":
+        path = arguments.get("path") or arguments.get("filePath") or arguments.get("file_path")
+        return ctx.read_file(
+            str(path or ""),
+            arguments.get("start_line", 1),
+            arguments.get("end_line", 0),
+            arguments.get("max_lines", 400),
+        )
+    if name == "ide_list_files":
+        path = arguments.get("path") or arguments.get("filePath") or arguments.get("file_path")
+        return ctx.list_files(str(path or ""), arguments.get("limit", 200))
+    if name == "ide_find_files":
+        query = arguments.get("query") or arguments.get("pattern") or arguments.get("name")
+        return ctx.find_files(str(query or ""), arguments.get("limit", 100))
     if name == "ide_project_outline":
         return ctx.outline()
     if name == "ide_project_facts":
@@ -557,6 +1268,18 @@ def _call_tool(ctx: IdeContext, name: str, arguments: dict[str, Any]) -> str:
         )
     if name == "ide_list_checkpoints":
         return ctx.checkpoints()
+    if name == "ide_diagnostics":
+        return ctx.diagnostics(
+            str(arguments.get("path") or ""), arguments.get("limit", 60)
+        )
+    if name == "ide_test_results":
+        return ctx.test_results(arguments.get("limit", 40))
+    if name == "ide_dependencies":
+        return ctx.dependencies()
+    if name == "ide_open_files":
+        return ctx.open_editors()
+    if name == "ide_run_checks":
+        return ctx.run_checks(str(arguments.get("target") or ""))
     return f"Error: unknown tool {name!r}"
 
 
@@ -626,9 +1349,21 @@ def _dispatch(ctx: IdeContext, message: dict[str, Any]) -> dict[str, Any] | None
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="KALI IDE context MCP server")
     parser.add_argument("--root", default="", help="Workspace root (default: cwd)")
+    parser.add_argument(
+        "--overlay",
+        default="",
+        help="Path to the IDE unsaved-buffer snapshot JSON (optional)",
+    )
+    parser.add_argument(
+        "--results",
+        default="",
+        help="Path to the check-results snapshot JSON in the app data dir (optional)",
+    )
     args = parser.parse_args(argv)
     root = Path(args.root or os.environ.get("AURA_IDE_ROOT") or os.getcwd())
-    ctx = IdeContext(root)
+    overlay = args.overlay or os.environ.get("AURA_IDE_OVERLAY", "")
+    results = args.results or os.environ.get("AURA_IDE_RESULTS", "")
+    ctx = IdeContext(root, overlay_path=overlay, results_path=results)
     _log(f"serving context for {ctx.root}")
     for line in sys.stdin:
         line = line.strip()

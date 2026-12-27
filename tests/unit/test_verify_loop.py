@@ -10,6 +10,7 @@ from aura.core.verify_loop import (
     compact_failures,
     failure_signature,
     git_changed_paths,
+    model_check_failure,
     next_verify_action,
 )
 
@@ -96,3 +97,19 @@ def test_git_changed_paths_parses_porcelain(tmp_path: Path, monkeypatch: pytest.
     assert "old_file.py" in paths
     assert "new_name.py" in paths
     assert "old_name.py" not in paths
+
+
+def test_model_check_failure_matches_workspace_and_time(tmp_path: Path) -> None:
+    payload = {
+        "workspace": str(tmp_path),
+        "command": "pytest -q",
+        "exit_code": 1,
+        "ok": False,
+        "output": "1 failed",
+        "updated_at": 100.0,
+    }
+    assert model_check_failure(payload, tmp_path, since=50.0) == (1, "pytest -q", "1 failed")
+    assert model_check_failure(payload, tmp_path, since=200.0) is None
+    assert model_check_failure(payload, tmp_path / "other", since=0.0) is None
+    assert model_check_failure({**payload, "ok": True}, tmp_path, since=0.0) is None
+    assert model_check_failure("nonsense", tmp_path, since=0.0) is None

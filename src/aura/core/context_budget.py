@@ -180,6 +180,36 @@ class WorkspaceIndex:
     truncated: bool = False
 
 
+def session_digest(
+    turns: list[tuple[str, str]],
+    *,
+    min_turns: int = 5,
+    max_turns: int = 12,
+    per_turn_chars: int = 240,
+    total_chars: int = 1800,
+) -> str:
+    """Compact digest of earlier chat turns for long sessions.
+
+    Returns an empty string while the session is still short. Once it reaches
+    ``min_turns``, keeps the newest ``max_turns`` turns and trims each side so
+    the digest never crowds the prompt budget.
+    """
+    if len(turns) < min_turns:
+        return ""
+    lines: list[str] = []
+    for index, (prompt, reply) in enumerate(turns[-max_turns:], start=1):
+        clean_prompt = " ".join(str(prompt or "").split())[:per_turn_chars]
+        clean_reply = " ".join(str(reply or "").split())[:per_turn_chars]
+        row = f"{index}. User: {clean_prompt}"
+        if clean_reply:
+            row += f" | Assistant: {clean_reply}"
+        lines.append(row)
+    text = "\n".join(lines)
+    if len(text) > total_chars:
+        text = text[-total_chars:]
+    return text
+
+
 def format_bytes(num: int) -> str:
     """Human-readable byte size, matching the web ``formatBytes`` helper."""
     size = float(num)

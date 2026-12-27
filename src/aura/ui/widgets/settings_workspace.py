@@ -19,6 +19,7 @@ from aura.ui.qt import (
     QLineEdit,
     QListWidget,
     QPainter,
+    QPainterPath,
     QPlainTextEdit,
     QPushButton,
     QRectF,
@@ -39,54 +40,110 @@ from aura.ui.theme.tokens import active_tokens, muted_color
 from aura.ui.widgets.file_icons import ui_icon
 from aura.ui.widgets.page_header import PageHeader
 from aura.ui.widgets.premium_pages import AuroraEmblem, GlassSection, GradientTextLabel
-from aura.ui.widgets.sidebar_3d import paint_glass_slab, qcolor
+from aura.ui.widgets.sidebar_3d import paint_accent_bar, paint_glass_slab, qcolor, with_alpha
 from aura.ui.widgets.theme_picker import AccentPicker, ThemePicker
 
 
 class _SettingsNavDelegate(QStyledItemDelegate):
-    """Paints the Settings navigation entries as raised 3D glass pills."""
+    """Paints Settings categories as icon-tiled glass navigation cards."""
 
     ICON_PAD = 14
+    ROW_HEIGHT = 50
+    TILE = 28
+
+    _META = {
+        "General": ("settings", "Appearance & layout"),
+        "Editor": ("file", "Typography & edits"),
+        "Terminal": ("terminal", "Shell & profiles"),
+        "AI & Usage": ("models", "Providers & budget"),
+        "Agent Safety": ("shield", "Approval policy"),
+        "MCP Servers": ("extensions", "Tool servers"),
+    }
 
     def sizeHint(self, option: QStyleOptionViewItem, index) -> QSize:  # noqa: N802
         size = super().sizeHint(option, index)
-        return QSize(size.width(), max(34, size.height() + 8))
+        return QSize(size.width(), max(self.ROW_HEIGHT, size.height() + 14))
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
         tokens = active_tokens()
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
         row = QRectF(option.rect)
-        paint_glass_slab(
+        body = paint_glass_slab(
             painter,
             row,
             tokens,
-            radius=10.0,
+            radius=11.0,
             lift=1.0 if hovered and not selected else 0.0,
             active=selected,
             sheen=0.5 if hovered and not selected else None,
         )
+        accent = qcolor(tokens.get("accent"), "#6c94f5")
+        muted = qcolor(tokens.get("text_muted"), "#989aa3")
+        faint = qcolor(tokens.get("text_faint"), "#82848e")
+        text_color = qcolor(tokens.get("text"), "#e8e9ee")
+        title = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        icon_name, subtitle = self._META.get(title, ("settings", ""))
+
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        if selected:
-            color = qcolor(tokens.get("text"), "#e8e9ee")
-        elif hovered:
-            color = qcolor(tokens.get("text"), "#e8e9ee")
-        else:
-            color = qcolor(tokens.get("text_muted"), "#989aa3")
-        painter.setPen(color)
-        font = QFont(option.font)
-        if selected:
-            font.setWeight(QFont.Weight.DemiBold)
-        painter.setFont(font)
-        text_rect = option.rect.adjusted(self.ICON_PAD, 0, -10, 0)
-        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
-        elided = painter.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, text_rect.width())
-        painter.drawText(
-            text_rect,
-            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-            elided,
+        if selected and body.width() > 8:
+            paint_accent_bar(painter, body, accent, height_ratio=0.46)
+
+        tile_size = float(self.TILE)
+        tile_x = body.left() + 12.0
+        tile_y = body.center().y() - tile_size / 2.0
+        tile = QRectF(tile_x, tile_y, tile_size, tile_size)
+        path = QPainterPath()
+        path.addRoundedRect(tile, 8.0, 8.0)
+        painter.fillPath(
+            path,
+            with_alpha(accent if selected else qcolor(tokens.get("surface_alt"), "#1f2026"), 0.22 if selected else 0.9),
         )
+        painter.setPen(accent if selected else with_alpha(faint, 0.35))
+        painter.drawPath(path)
+        icon_tint = (tokens.get("accent_soft") if selected else tokens.get("text_muted")) or "#a0a9bd"
+        icon = ui_icon(icon_name, icon_tint, 15)
+        if not icon.isNull():
+            pixmap = icon.pixmap(15, 15)
+            painter.drawPixmap(
+                int(tile.center().x() - pixmap.width() / 2),
+                int(tile.center().y() - pixmap.height() / 2),
+                pixmap,
+            )
+
+        text_left = tile.right() + 9.0
+        text_width = max(20.0, body.right() - 10.0 - text_left)
+        title_font = QFont(option.font)
+        title_font.setPointSizeF(9.2)
+        title_font.setWeight(QFont.Weight.DemiBold if selected else QFont.Weight.Medium)
+        painter.setFont(title_font)
+        painter.setPen(text_color if (selected or hovered) else muted)
+        title_metrics = painter.fontMetrics()
+        title_text = title_metrics.elidedText(title, Qt.TextElideMode.ElideRight, int(text_width))
+        if subtitle:
+            painter.drawText(
+                QRectF(text_left, tile_y - 1.0, text_width, 16.0),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                title_text,
+            )
+            sub_font = QFont(option.font)
+            sub_font.setPointSizeF(7.4)
+            painter.setFont(sub_font)
+            painter.setPen(accent if selected else faint)
+            sub_metrics = painter.fontMetrics()
+            sub_text = sub_metrics.elidedText(subtitle, Qt.TextElideMode.ElideRight, int(text_width))
+            painter.drawText(
+                QRectF(text_left, tile_y + 13.0, text_width, 14.0),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                sub_text,
+            )
+        else:
+            painter.drawText(
+                QRectF(text_left, body.top(), text_width, body.height()),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                title_text,
+            )
         painter.restore()
 
 
@@ -184,7 +241,7 @@ class SettingsWorkspace(QWidget):
         self.navigation = QListWidget()
         self.navigation.setObjectName("settingsNavigation")
         self.navigation.setItemDelegate(_SettingsNavDelegate(self.navigation))
-        self.navigation.setSpacing(2)
+        self.navigation.setSpacing(3)
         self.navigation.addItems(["General", "Editor", "Terminal", "AI & Usage", "Agent Safety"])
         self.navigation.setFixedWidth(200)
         self.navigation.currentRowChanged.connect(self._on_nav_changed)
@@ -196,6 +253,7 @@ class SettingsWorkspace(QWidget):
 
         self._current_page_idx = 0
         self._rows: list[tuple[int, QFormLayout, QWidget, str]] = []
+        self._groups: list[tuple[QLabel, QFormLayout]] = []
         self._search_active = False
         self._pre_search_row = 0
 
@@ -344,6 +402,18 @@ class SettingsWorkspace(QWidget):
             if animated is not None:
                 section.set_motion_enabled(animated)
 
+    def _group(self, layout: QVBoxLayout, title: str) -> QFormLayout:
+        """Start a titled group of settings rows inside the page card."""
+        heading = QLabel(title)
+        heading.setObjectName("settingsGroupTitle")
+        layout.addWidget(heading)
+        form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setSpacing(8)
+        layout.addLayout(form)
+        self._groups.append((heading, form))
+        return form
+
     def _form_row(self, form: QFormLayout, label_text: str, field: QWidget, keywords: str = "") -> QLabel:
         """Add a searchable settings row (label + control)."""
         label = QLabel(label_text)
@@ -352,6 +422,15 @@ class SettingsWorkspace(QWidget):
         form.addRow(label, field)
         self._rows.append((self._current_page_idx, form, label, f"{label_text} {keywords}".lower()))
         return label
+
+    def _toggle_row(self, form: QFormLayout, label_text: str, toggle: QCheckBox, keywords: str = "") -> QLabel:
+        """Boolean setting: the row label names it, the box stays a bare toggle."""
+        detail = toggle.text().strip()
+        toggle.setText("")
+        toggle.setAccessibleName(label_text)
+        if detail and not toggle.toolTip():
+            toggle.setToolTip(detail)
+        return self._form_row(form, label_text, toggle, keywords)
 
     def _apply_search(self, text: str) -> None:
         """Filter settings rows and categories by a plain substring query."""
@@ -365,14 +444,19 @@ class SettingsWorkspace(QWidget):
         elif self._search_active:
             self._search_active = False
         matched_pages: set[int] = set()
+        shown: dict[int, bool] = {}
         for page_idx, form, label, keywords in self._rows:
             visible = not query or query in keywords
+            shown[id(label)] = visible
             try:
                 form.setRowVisible(label, visible)
             except Exception:
                 pass
             if visible:
                 matched_pages.add(page_idx)
+        for heading, form in self._groups:
+            labels = [label for _page, row_form, label, _kw in self._rows if row_form is form]
+            heading.setVisible(any(shown.get(id(label)) for label in labels))
         for index in range(self.navigation.count()):
             item = self.navigation.item(index)
             title_match = bool(query) and query in item.text().lower()
@@ -440,8 +524,7 @@ class SettingsWorkspace(QWidget):
 
     def _build_general_page(self) -> None:
         _, layout = self._add_page("General", "Appearance and local application preferences.")
-        form = QFormLayout()
-        form.setSpacing(8)
+        look = self._group(layout, "Look")
         self.theme = QComboBox(self)
         self.theme.addItem("Dark", "dark")
         self.theme.addItem("Light", "light")
@@ -450,12 +533,14 @@ class SettingsWorkspace(QWidget):
         self.theme.addItem("Cursor", "cursor")
         self.theme.addItem("Aurora", "aurora")
         self.theme.addItem("KALI Glass", "kali")
+        self.theme.addItem("Nord", "nord")
+        self.theme.addItem("Solar", "solar")
         self.theme.hide()
         self.theme_picker = ThemePicker("dark", self)
         self.theme_picker.currentChanged.connect(self._on_theme_picked)
         self.theme.currentIndexChanged.connect(self._sync_theme_picker)
         self._form_row(
-            form,
+            look,
             "Theme",
             self.theme_picker,
             "appearance color dark light cyber aurora system cursor swatch preview",
@@ -470,37 +555,38 @@ class SettingsWorkspace(QWidget):
         self.accent_picker.currentChanged.connect(self._on_accent_picked)
         self.accent_color.currentIndexChanged.connect(self._sync_accent_picker)
         self._form_row(
-            form,
+            look,
             "Accent color",
             self.accent_picker,
             "appearance accent color tint blue violet cyan emerald rose amber swatch",
         )
         self.ambient_background = QCheckBox("Ambient canvas background")
-        self._form_row(
-            form,
+        self._toggle_row(
+            look,
             "Background",
             self.ambient_background,
             "appearance background ambient gradient canvas glow",
         )
         self.glass_effects = QCheckBox("Glass effects (translucent chrome)")
-        self._form_row(
-            form,
+        self._toggle_row(
+            look,
             "Glass",
             self.glass_effects,
             "appearance glass glassmorphic translucent blur frosted depth",
         )
         self.reduce_motion = QCheckBox("Reduce motion")
-        self._form_row(
-            form,
+        self._toggle_row(
+            look,
             "Motion",
             self.reduce_motion,
             "appearance motion animation transitions",
         )
+        arrange = self._group(layout, "Window layout")
         self.sidebar_position = QComboBox()
         self.sidebar_position.addItem("Left", "left")
         self.sidebar_position.addItem("Right", "right")
         self._form_row(
-            form,
+            arrange,
             "Side bar position",
             self.sidebar_position,
             "appearance layout sidebar explorer left right",
@@ -510,7 +596,7 @@ class SettingsWorkspace(QWidget):
         self.panel_position.addItem("Right", "right")
         self.panel_position.addItem("Top", "top")
         self._form_row(
-            form,
+            arrange,
             "Panel position",
             self.panel_position,
             "appearance layout panel terminal bottom right",
@@ -520,7 +606,7 @@ class SettingsWorkspace(QWidget):
         self.activity_bar_position.addItem("Right", "right")
         self.activity_bar_position.addItem("Hidden", "hidden")
         self._form_row(
-            form,
+            arrange,
             "Activity bar position",
             self.activity_bar_position,
             "appearance layout activity rail left right hidden",
@@ -529,12 +615,11 @@ class SettingsWorkspace(QWidget):
         self.ui_density.addItem("Comfortable", "comfortable")
         self.ui_density.addItem("Compact", "compact")
         self._form_row(
-            form,
+            arrange,
             "Interface density",
             self.ui_density,
             "appearance layout density compact comfortable",
         )
-        layout.addLayout(form)
 
     def _on_theme_picked(self, key: str) -> None:
         """Swatch click: drive the hidden combo so save/load logic is unchanged."""
@@ -566,8 +651,6 @@ class SettingsWorkspace(QWidget):
 
     def _build_editor_page(self) -> None:
         _, layout = self._add_page("Editor", "Text appearance and editing behavior.")
-        form = QFormLayout()
-        form.setSpacing(8)
         self.editor_font = QFontComboBox()
         self.editor_font_size = QSpinBox()
         self.editor_font_size.setRange(8, 32)
@@ -585,47 +668,54 @@ class SettingsWorkspace(QWidget):
         self.minimap = QCheckBox("Show minimap")
         self.diff_overview_rail = QCheckBox("Show diff change rail")
         self.line_numbers = QCheckBox("Show line numbers")
-        self._form_row(form, "Font family", self.editor_font, "editor font typography")
-        self._form_row(form, "Font size", self.editor_font_size, "editor font size zoom")
-        self._form_row(form, "Tab width", self.tab_width, "editor indentation tab spaces")
-        self._form_row(form, "Wrap long lines", self.word_wrap, "editor word wrap line")
-        self._form_row(form, "Format on save", self.format_on_save, "editor format document save")
-        self._form_row(
-            form,
-            "Trim whitespace on save",
-            self.trim_whitespace_on_save,
-            "editor trim trailing whitespace save",
-        )
-        self._form_row(
-            form,
-            "Insert final newline on save",
-            self.insert_final_newline_on_save,
-            "editor final newline save",
-        )
-        self._form_row(form, "Render whitespace", self.render_whitespace, "editor render whitespace spaces tabs")
-        self._form_row(form, "Column rulers", self.rulers, "editor column rulers")
-        self._form_row(form, "Indent guides", self.indent_guides, "editor indent guides")
-        self._form_row(
-            form,
-            "Auto close brackets",
-            self.auto_closing_brackets,
-            "editor auto closing brackets quotes",
-        )
-        self._form_row(
-            form,
-            "Bracket colorization",
-            self.bracket_colorization,
-            "editor bracket pair colorization",
-        )
-        self._form_row(form, "Minimap", self.minimap, "editor minimap")
-        self._form_row(
-            form,
+
+        typography = self._group(layout, "Typography")
+        self._form_row(typography, "Font family", self.editor_font, "editor font typography")
+        self._form_row(typography, "Font size", self.editor_font_size, "editor font size zoom")
+        self._form_row(typography, "Tab width", self.tab_width, "editor indentation tab spaces")
+
+        display = self._group(layout, "Editor display")
+        self._toggle_row(display, "Line numbers", self.line_numbers, "editor line numbers gutter")
+        self._toggle_row(display, "Minimap", self.minimap, "editor minimap")
+        self._toggle_row(
+            display,
             "Diff change rail",
             self.diff_overview_rail,
             "diff overview rail changes gutter",
         )
-        self._form_row(form, "Line numbers", self.line_numbers, "editor line numbers gutter")
-        layout.addLayout(form)
+        self._toggle_row(display, "Indent guides", self.indent_guides, "editor indent guides")
+        self._toggle_row(display, "Column rulers", self.rulers, "editor column rulers")
+        self._toggle_row(display, "Render whitespace", self.render_whitespace, "editor render whitespace spaces tabs")
+
+        editing = self._group(layout, "Editing")
+        self._toggle_row(editing, "Wrap long lines", self.word_wrap, "editor word wrap line")
+        self._toggle_row(
+            editing,
+            "Auto close brackets",
+            self.auto_closing_brackets,
+            "editor auto closing brackets quotes",
+        )
+        self._toggle_row(
+            editing,
+            "Bracket colorization",
+            self.bracket_colorization,
+            "editor bracket pair colorization",
+        )
+
+        saving = self._group(layout, "On save")
+        self._toggle_row(saving, "Format on save", self.format_on_save, "editor format document save")
+        self._toggle_row(
+            saving,
+            "Trim whitespace on save",
+            self.trim_whitespace_on_save,
+            "editor trim trailing whitespace save",
+        )
+        self._toggle_row(
+            saving,
+            "Insert final newline on save",
+            self.insert_final_newline_on_save,
+            "editor final newline save",
+        )
 
     @staticmethod
     def _parse_terminal_profiles(text: str) -> list[dict[str, str]]:
@@ -642,8 +732,7 @@ class SettingsWorkspace(QWidget):
 
     def _build_terminal_page(self) -> None:
         _, layout = self._add_page("Terminal", "Configure the shell and terminal text.")
-        form = QFormLayout()
-        form.setSpacing(8)
+        shell = self._group(layout, "Shell")
         self.terminal_shell = QLineEdit()
         self.terminal_shell.setPlaceholderText("Use the system default shell")
         self.terminal_font = QFontComboBox()
@@ -651,26 +740,31 @@ class SettingsWorkspace(QWidget):
         self.terminal_font_size.setRange(8, 32)
         self.terminal_profiles = QLineEdit()
         self.terminal_profiles.setPlaceholderText("Name=command; Name2=command")
-        self._form_row(form, "Shell executable", self.terminal_shell, "terminal shell bash powershell")
-        self._form_row(form, "Custom profiles", self.terminal_profiles, "terminal profiles dropdown")
-        self._form_row(form, "Font family", self.terminal_font, "terminal font typography")
-        self._form_row(form, "Font size", self.terminal_font_size, "terminal font size")
-        layout.addLayout(form)
+        self._form_row(shell, "Shell executable", self.terminal_shell, "terminal shell bash powershell")
+        self._form_row(shell, "Custom profiles", self.terminal_profiles, "terminal profiles dropdown")
+        text = self._group(layout, "Terminal text")
+        self._form_row(text, "Font family", self.terminal_font, "terminal font typography")
+        self._form_row(text, "Font size", self.terminal_font_size, "terminal font size")
 
     def _build_ai_page(self) -> None:
         _, layout = self._add_page("AI & Usage", "Choose a model and adjust its response behavior.")
-        form = QFormLayout()
-        form.setSpacing(8)
+        model = self._group(layout, "Model")
         self.model_summary = QLabel()
         self.model_summary.setWordWrap(True)
         self.configure_model_button = QPushButton("Configure model...")
         self.configure_model_button.setProperty("secondary", True)
         self.configure_model_button.clicked.connect(self.model_requested.emit)
-        self._form_row(form, "Active model", self.model_summary, "ai model provider active")
-        self._form_row(form, "Configure model", self.configure_model_button, "ai model provider api key")
+        self._form_row(model, "Active model", self.model_summary, "ai model provider active")
+        self._form_row(model, "Configure model", self.configure_model_button, "ai model provider api key")
 
+        local = self._group(layout, "Local models")
         self.local_only = QCheckBox("Local-only mode (block remote providers/endpoints)")
-        form.addRow("", self.local_only)
+        self._toggle_row(
+            local,
+            "Local-only mode",
+            self.local_only,
+            "ai local only block remote providers endpoints",
+        )
 
         self.lean_local_tools = QCheckBox(
             "Lean tool profile for local models (fewer tool schemas, faster cold starts)"
@@ -679,7 +773,25 @@ class SettingsWorkspace(QWidget):
             "Limits the compact local agent to read, list, search, and git diff tools "
             "so the first prompt prefills faster on slow machines."
         )
-        form.addRow("", self.lean_local_tools)
+        self._toggle_row(
+            local,
+            "Lean tool profile",
+            self.lean_local_tools,
+            "local models tool schemas cold starts lean",
+        )
+
+        self.allow_model_checks = QCheckBox(
+            "Allow the agent to run detected project checks (pytest / npm test)"
+        )
+        self.allow_model_checks.setToolTip(
+            "When off, ide_run_checks is removed from the agent's tool allowlist."
+        )
+        self._toggle_row(
+            local,
+            "Agent check runner",
+            self.allow_model_checks,
+            "agent run checks tests pytest npm model tool",
+        )
 
         self.warn_unverified_local_model = QCheckBox(
             "Warn when the selected local model is not verified for tool calling"
@@ -687,7 +799,12 @@ class SettingsWorkspace(QWidget):
         self.warn_unverified_local_model.setToolTip(
             "Shows the model capability warning before starting local agent tasks."
         )
-        form.addRow("", self.warn_unverified_local_model)
+        self._toggle_row(
+            local,
+            "Warn on unverified model",
+            self.warn_unverified_local_model,
+            "warn unverified local model tool calling capability",
+        )
 
         self.allow_unverified_tool_models = QCheckBox(
             "Allow unverified local models for tool-dependent tasks"
@@ -696,29 +813,44 @@ class SettingsWorkspace(QWidget):
             "Skip the per-task acknowledgement prompt. Models marked unsupported or unreliable "
             "may still fail to execute tools."
         )
-        form.addRow("", self.allow_unverified_tool_models)
+        self._toggle_row(
+            local,
+            "Allow unverified tool models",
+            self.allow_unverified_tool_models,
+            "allow unverified local models tool dependent tasks",
+        )
 
+        sampling = self._group(layout, "Sampling")
         self.temperature = QDoubleSpinBox()
         self.temperature.setRange(0.0, 2.0)
         self.temperature.setSingleStep(0.1)
-        self._form_row(form, "Temperature", self.temperature, "ai sampling temperature creativity")
+        self._form_row(sampling, "Temperature", self.temperature, "ai sampling temperature creativity")
 
+        budget = self._group(layout, "Session budget")
         self.budget_enabled = QCheckBox("Warn when session cost reaches")
         self.session_budget = QDoubleSpinBox()
         self.session_budget.setRange(0.01, 1000.0)
         self.session_budget.setSingleStep(0.5)
         self.budget_enabled.toggled.connect(self.session_budget.setEnabled)
-        budget_row = QHBoxLayout()
-        budget_row.setSpacing(8)
-        budget_row.addWidget(self.budget_enabled)
-        budget_row.addWidget(self.session_budget)
-        budget_row.addWidget(QLabel("USD"))
-        budget_row.addStretch()
-        layout.addLayout(form)
-        layout.addLayout(budget_row)
+        budget_row = QWidget()
+        budget_row.setObjectName("settingsBudgetRow")
+        budget_layout = QHBoxLayout(budget_row)
+        budget_layout.setContentsMargins(0, 0, 0, 0)
+        budget_layout.setSpacing(8)
+        budget_layout.addWidget(self.budget_enabled)
+        budget_layout.addWidget(self.session_budget)
+        budget_unit = QLabel("USD")
+        budget_unit.setObjectName("settingsUnit")
+        budget_layout.addWidget(budget_unit)
+        budget_layout.addStretch(1)
+        self._form_row(
+            budget,
+            "Session cost cap",
+            budget_row,
+            "ai budget cost warn session spend usd limit",
+        )
 
-        roles = QFormLayout()
-        roles.setSpacing(8)
+        roles = self._group(layout, "Role overrides")
         self.role_coding = QLineEdit()
         self.role_coding.setPlaceholderText("Optional model for coding agent")
         self.role_fast = QLineEdit()
@@ -734,15 +866,13 @@ class SettingsWorkspace(QWidget):
         self._form_row(roles, "Code review model", self.role_review, "ai role model review")
         self._form_row(roles, "Prompt enhancement model", self.role_prompt, "ai role model prompt enhancement")
         self._form_row(roles, "Documentation model", self.role_docs, "ai role model documentation docs")
-        layout.addLayout(roles)
 
     def _build_agent_page(self) -> None:
         _, layout = self._add_page(
             "Agent Safety",
             "Control how the local agent handles edits, commands, and other tool actions.",
         )
-        form = QFormLayout()
-        form.setSpacing(8)
+        approval = self._group(layout, "Approval policy")
         self.permission_mode = QComboBox()
         for mode in MODES:
             self.permission_mode.addItem(MODE_LABELS[mode], mode)
@@ -750,9 +880,8 @@ class SettingsWorkspace(QWidget):
         self.permission_description.setObjectName("mutedLabel")
         self.permission_description.setWordWrap(True)
         self.permission_mode.currentIndexChanged.connect(self._update_permission_description)
-        self._form_row(form, "Execution mode", self.permission_mode, "agent safety approval permission mode")
-        form.addRow("", self.permission_description)
-        layout.addLayout(form)
+        self._form_row(approval, "Execution mode", self.permission_mode, "agent safety approval permission mode")
+        approval.addRow("", self.permission_description)
 
     def _build_mcp_page(self) -> None:
         _, layout = self._add_page(
@@ -761,10 +890,13 @@ class SettingsWorkspace(QWidget):
             "as <server>_<tool>; list only explicitly allowed read-only tool names below. "
             "Wildcards are rejected and write/edit permissions are never added.",
         )
+        servers = self._group(layout, "Servers")
         self.mcp_server_list = QListWidget()
         self.mcp_server_list.setObjectName("mcpServerList")
+        self.mcp_server_list.setMinimumHeight(132)
+        self.mcp_server_list.setMaximumHeight(208)
         self.mcp_server_list.currentRowChanged.connect(self._load_mcp_form)
-        layout.addWidget(self.mcp_server_list, 1)
+        servers.addRow(self.mcp_server_list)
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
@@ -786,10 +918,9 @@ class SettingsWorkspace(QWidget):
         self.mcp_refresh_btn.clicked.connect(self.refresh_mcp_servers)
         btn_row.addWidget(self.mcp_refresh_btn)
         btn_row.addStretch()
-        layout.addLayout(btn_row)
+        servers.addRow(btn_row)
 
-        form = QFormLayout()
-        form.setSpacing(8)
+        details = self._group(layout, "Server details")
         self.mcp_name = QLineEdit()
         self.mcp_name.setPlaceholderText("my-server (used in tool names)")
         self.mcp_command = QLineEdit()
@@ -805,14 +936,23 @@ class SettingsWorkspace(QWidget):
         self.mcp_enabled = QCheckBox("Enabled")
         self.mcp_enabled.setChecked(True)
         self.mcp_trusted = QCheckBox("Trusted (run its tools without per-call approval)")
-        form.addRow("Name", self.mcp_name)
-        form.addRow("Command", self.mcp_command)
-        form.addRow("Arguments", self.mcp_args)
-        form.addRow("Environment", self.mcp_env)
-        form.addRow("Read-only tools", self.mcp_read_only_tools)
-        form.addRow("", self.mcp_enabled)
-        form.addRow("", self.mcp_trusted)
-        layout.addLayout(form)
+        self._form_row(details, "Name", self.mcp_name, "mcp server name tool prefix")
+        self._form_row(details, "Command", self.mcp_command, "mcp server command executable")
+        self._form_row(details, "Arguments", self.mcp_args, "mcp server arguments args")
+        self._form_row(details, "Environment", self.mcp_env, "mcp server environment env variables")
+        self._form_row(
+            details,
+            "Read-only tools",
+            self.mcp_read_only_tools,
+            "mcp server read only tools allowlist",
+        )
+        self._toggle_row(details, "Enabled", self.mcp_enabled, "mcp server enabled active")
+        self._toggle_row(
+            details,
+            "Trusted",
+            self.mcp_trusted,
+            "mcp server trusted approval per call",
+        )
 
         self.mcp_status = QLabel()
         self.mcp_status.setObjectName("mutedLabel")
@@ -1012,6 +1152,9 @@ class SettingsWorkspace(QWidget):
         self.lean_local_tools.setChecked(
             bool(getattr(config.ai, "lean_local_tools", False))
         )
+        self.allow_model_checks.setChecked(
+            bool(getattr(config.ai, "allow_model_checks", True))
+        )
         self.warn_unverified_local_model.setChecked(
             bool(getattr(config.ai, "warn_unverified_local_model", True))
         )
@@ -1064,6 +1207,7 @@ class SettingsWorkspace(QWidget):
         config.terminal.font_size = self.terminal_font_size.value()
         config.ai.local_only = self.local_only.isChecked()
         config.ai.lean_local_tools = self.lean_local_tools.isChecked()
+        config.ai.allow_model_checks = self.allow_model_checks.isChecked()
         config.ai.warn_unverified_local_model = self.warn_unverified_local_model.isChecked()
         config.ai.allow_unverified_tool_models = self.allow_unverified_tool_models.isChecked()
         config.ai.temperature = self.temperature.value()

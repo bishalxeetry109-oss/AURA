@@ -80,6 +80,27 @@ def compact_failures(output: str, *, limit: int = _MAX_COMPACT_CHARS) -> str:
     return excerpt
 
 
+def model_check_failure(
+    payload: object, workspace_root: str | Path, *, since: float = 0.0
+) -> tuple[int, str, str] | None:
+    """Return (exit_code, label, output) for a failing model-run check since `since`."""
+    if not isinstance(payload, dict) or payload.get("ok") is not False:
+        return None
+    try:
+        if Path(str(payload.get("workspace") or "")).resolve() != Path(workspace_root).resolve():
+            return None
+        updated = float(payload.get("updated_at") or 0.0)
+    except (OSError, TypeError, ValueError):
+        return None
+    if updated < float(since or 0.0):
+        return None
+    try:
+        code = int(payload.get("exit_code") if payload.get("exit_code") is not None else 1)
+    except (TypeError, ValueError):
+        code = 1
+    return code, str(payload.get("command") or "checks"), str(payload.get("output") or "")
+
+
 def next_verify_action(
     *,
     exit_code: int,

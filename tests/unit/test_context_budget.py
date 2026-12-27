@@ -116,3 +116,21 @@ class TestWorkspaceIndex:
         stats = workspace_index_stats(tmp_path)
         assert stats.file_count == MAX_INDEX_FILES
         assert stats.truncated
+
+
+def test_session_digest_is_empty_for_short_sessions() -> None:
+    from aura.core.context_budget import session_digest
+
+    assert session_digest([]) == ""
+    assert session_digest([("hi", "hello")] * 4) == ""
+
+
+def test_session_digest_keeps_recent_turns_within_budget() -> None:
+    from aura.core.context_budget import session_digest
+
+    turns = [(f"prompt {i} " + "x" * 600, f"reply {i} " + "y" * 600) for i in range(20)]
+    digest = session_digest(turns)
+    assert digest
+    assert len(digest) <= 1800
+    assert "prompt 19" in digest
+    assert "prompt 0 " not in digest

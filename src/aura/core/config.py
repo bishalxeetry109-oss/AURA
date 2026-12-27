@@ -36,11 +36,55 @@ class WindowState(BaseModel):
     maximized: bool = False
 
 
+class SidebarState(BaseModel):
+    explorer_visible: bool = True
+    # Primary side bar placement, matching VS Code's left/right option.
+    position: str = "left"
+    # Bottom panel placement: docked at the bottom or moved to the right.
+    panel_position: str = "bottom"
+    # Activity bar placement: left/right edge or hidden (VS Code parity).
+    activity_bar_position: str = "left"
+    # Explorer tree sort order: name / type / modified.
+    sort_order: str = "name"
+    # Status bar visibility (View → Appearance → Status Bar).
+    status_bar_visible: bool = True
+    explorer_width: int = 280
+    explorer_view: str = "files"
+    agent_visible: bool = True
+    agent_width: int = 560
+    agent_inner_visible: bool = False
+    agent_inner_view: str = "chats"
+    panel_visible: bool = False
+    panel_height: int = 200
+    panel_view: str = "Problems"
+    open_editors_collapsed: bool = False
+    layout_preset: str = "default"
+    sessions_collapsed_groups: list[str] = Field(default_factory=list)
+    sessions_minimap_visible: bool = True
+
+
 class EditorSettings(BaseModel):
     font_family: str = "Consolas"
     font_size: int = 11
     tab_width: int = 4
     word_wrap: bool = False
+    sticky_scroll: bool = True
+    auto_save: bool = False
+    format_on_save: bool = False
+    trim_whitespace_on_save: bool = False
+    insert_final_newline_on_save: bool = False
+    render_whitespace: bool = False
+    rulers: bool = False
+    indent_guides: bool = True
+    auto_closing_brackets: bool = True
+    bracket_colorization: bool = True
+    minimap: bool = True
+    diff_overview_rail: bool = True
+    line_numbers: bool = True
+    # Rendering engine: auto prefers the bundled Monaco/Qt WebEngine editor and
+    # falls back to the native QPlainTextEdit editor when WebEngine is absent.
+    engine: str = "auto"
+    restore_session: bool = True
     # Inline ghost-text completion (Ollama FIM). Disabled automatically while
     # an agent task runs so completion never competes with the coding model.
     completion_enabled: bool = True
@@ -52,6 +96,7 @@ class TerminalSettings(BaseModel):
     shell: str = ""
     font_family: str = "Consolas"
     font_size: int = 10
+    profiles: list[dict[str, str]] = Field(default_factory=list)
 
 
 class AISettings(BaseModel):
@@ -62,6 +107,7 @@ class AISettings(BaseModel):
     model_path: str = ""
     model_name: str = ""
     temperature: float = 0.2
+    top_p: float = 1.0
     # Soft ceiling for a single agent session, in USD. None disables the warning.
     session_budget_usd: float | None = 2.0
     # When true, block non-local model endpoints (best-effort).
@@ -75,6 +121,15 @@ class AISettings(BaseModel):
     # Reloading a model costs tens of seconds; "1h" keeps it warm across
     # agent steps, verification gates and subagent bursts. "0" unloads fast.
     ollama_keep_alive: str = "1h"
+    # Fewer IDE tool schemas for the compact local agent; cuts local-model
+    # prefill on slower machines at the cost of some read-only tools.
+    lean_local_tools: bool = False
+    # Capability intelligence: warn when the selected local model has not
+    # been verified for structured tool calls.
+    warn_unverified_local_model: bool = True
+    # Optional bypass for tool-dependent tasks after the user's explicit
+    # acknowledgement; never changed automatically.
+    allow_unverified_tool_models: bool = False
     chat_think: bool = False
     prewarm_on_startup: bool = True
     test_daemon: bool = True
@@ -94,6 +149,8 @@ class AISettings(BaseModel):
     # and tests and feed failures back to the model so it fixes them.
     auto_verify: bool = True
     auto_verify_max_retries: int = 3
+    # Expose the model-initiated check runner (ide_run_checks) to the agent.
+    allow_model_checks: bool = True
     # On workspace open, generate AGENTS.md + .kilocode/rules/*.md when the
     # project has no agent rules yet (never overwrites existing files).
     repo_rules_autogen: bool = True
@@ -106,6 +163,13 @@ class AISettings(BaseModel):
     retry_max_attempts: int = 3
     retry_base_delay: float = 1.0
     fallback_model: str = "ollama/qwen2.5-coder:1.5b"
+    # Hardware-aware model recommendations. "auto" prefers a tier that fits
+    # available RAM; lightweight/balanced/quality override the tier bias.
+    model_preference: str = "auto"
+    max_recommended_model_gb: float | None = None
+    os_ram_reserve_gb: float | None = None
+    # Never pull large models automatically; recommendations only.
+    auto_download_models: bool = False
 
 
 class ApprovalSettings(BaseModel):
@@ -148,19 +212,33 @@ class KiloSettings(BaseModel):
 
 class AppConfig(BaseModel):
     recent_workspaces: list[str] = Field(default_factory=list)
+    recent_files: list[str] = Field(default_factory=list)
     last_workspace: str = ""
+    workspace_roots: list[str] = Field(default_factory=list)
     window: WindowState = Field(default_factory=WindowState)
+    sidebar: SidebarState = Field(default_factory=SidebarState)
     editor: EditorSettings = Field(default_factory=EditorSettings)
     terminal: TerminalSettings = Field(default_factory=TerminalSettings)
     ai: AISettings = Field(default_factory=AISettings)
     kilo: KiloSettings = Field(default_factory=KiloSettings)
     approval: ApprovalSettings = Field(default_factory=ApprovalSettings)
-    theme: str = "cursor"
+    theme: str = "kali"
+    # Optional accent override (hex) for the Aurora Glass chrome; empty = theme default.
+    accent_color: str = ""
+    ambient_background: bool = True
+    # Aurora Glass chrome. Off falls back to the flat lightweight surfaces.
+    glass_effects: bool = True
+    # Interface density: "comfortable" (default) or "compact" (tighter chrome).
+    ui_density: str = "comfortable"
+    reduce_motion: bool = False
     # Dotted names of settings the user explicitly chose in the UI
     # (e.g. "ai.provider"). Those values always beat .env, even when they
     # happen to equal the built-in default; keys not listed here still let
     # .env act as a default.
     explicit_keys: list[str] = Field(default_factory=list)
+    keybindings: dict[str, str] = Field(default_factory=dict)
+    # Most-recently used command palette labels, persisted across launches.
+    palette_recents: list[str] = Field(default_factory=list)
 
 
 _ENV_AI_MAPPING = {
@@ -253,6 +331,15 @@ class ConfigService:
         for key in keys:
             if key not in self.config.explicit_keys:
                 self.config.explicit_keys.append(key)
+
+    def add_recent_file(self, path: str) -> None:
+        target = str(Path(path))
+        if self.config.recent_files and self.config.recent_files[0] == target:
+            return
+        recents = [p for p in self.config.recent_files if p != target]
+        recents.insert(0, target)
+        self.config.recent_files = recents[:10]
+        self.save()
 
     def add_recent_workspace(self, workspace: str) -> None:
         ws = str(Path(workspace))

@@ -3,21 +3,27 @@ from __future__ import annotations
 
 import html as html_lib
 import json
-import os
 import re
 import sqlite3
 import sys
-import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
+from aura.ai.agent_response import (
+    ISSUE_TRUNCATED_TOOL_CALL,
+    ResponseIssue,
+    inspect_assistant_response,
+)
+from aura.core.agent_diagnostics import build_agent_diagnostics
 from aura.core.change_tracker import AgentChangeTracker
-from aura.core.context_budget import budget_summary
+from aura.core.kilo_change_proposals import (
+    ProposalResponseProvenance,
+    response_digest,
+)
 from aura.core.permissions import MODE_LABELS
 from aura.core.state import AppState
 from aura.core.stream_batcher import FLUSH_INTERVAL_MS, StreamBatcher
-from aura.integrations.git import GitAdapter
 from aura.integrations.kilo_acp import (
     ACPEvent,
     AgentMessageDelta,
@@ -33,16 +39,23 @@ from aura.integrations.kilo_acp import (
     ToolCallStart,
     ToolCallUpdate,
     ToolFailure,
+    UsageUpdate,
 )
 from aura.integrations.kilo_cli import KiloCLI, KiloStatus
 from aura.integrations.kilo_config import default_project_config_path
 from aura.storage.db import KiloSessionRecord
+from aura.ui.motion import single_shot
 from aura.ui.qt import (
     QApplication,
     QDesktopServices,
+    QEvent,
     QLabel,
+    QLineEdit,
+    QPlainTextEdit,
     QPushButton,
     QSize,
+    Qt,
+    QTextEdit,
     QTimer,
     QUrl,
     QWidget,
@@ -77,7 +90,21 @@ from aura.ui.widgets.chat_composer import (  # Composer widget, split out of thi
     _agent_file_description,  # noqa: F401 - re-exported for callers
     _TaskInput,  # noqa: F401 - re-exported for callers
 )
+from aura.ui.widgets.chat_panel_changesets import ChatPanelChangeSetMixin
+from aura.ui.widgets.chat_panel_context import ChatPanelContextMixin
+from aura.ui.widgets.chat_panel_coordination import ChatPanelCoordinationMixin
+from aura.ui.widgets.chat_panel_git import ChatPanelGitMixin
 from aura.ui.widgets.chat_panel_kilo import ChatPanelKiloMixin
+from aura.ui.widgets.chat_panel_kilo_background import ChatPanelKiloBackgroundMixin
+from aura.ui.widgets.chat_panel_kilo_completion import ChatPanelKiloCompletionMixin
+from aura.ui.widgets.chat_panel_kilo_task import ChatPanelKiloTaskMixin
+from aura.ui.widgets.chat_panel_mention import ChatPanelMentionMixin
+from aura.ui.widgets.chat_panel_model import ChatPanelModelMixin
+from aura.ui.widgets.chat_panel_ollama import ChatPanelOllamaMixin
+from aura.ui.widgets.chat_panel_plans import ChatPanelPlanMixin
+from aura.ui.widgets.chat_panel_proposals import ChatPanelProposalMixin
+from aura.ui.widgets.chat_panel_recovery import ChatPanelRecoveryMixin
+from aura.ui.widgets.chat_panel_sessions import ChatPanelSessionRegistryMixin
 from aura.ui.widgets.chat_panel_ui import (
     SLASH_COMMANDS,  # noqa: F401 - re-exported for callers
     ChatPanelUIMixin,
@@ -104,16 +131,29 @@ from aura.ui.widgets.file_icons import ui_icon
 # Kilo custom-agent locations scanned for @-mentions (relative to workspace
 # root, plus the global config dir appended at scan time).
 
-def _format_token_count(count: int) -> str:
-    if count >= 1000:
-        return f"{count / 1000:.1f}k".replace(".0k", "k")
-    return str(count)
-
 # Mixins come BEFORE QWidget: Python resolves attribute names left to right,
 # and Qt dispatches virtuals (closeEvent, resizeEvent, eventFilter, sizeHint,
 # ...) through that same lookup. With QWidget first, any Qt-named handler a
 # mixin defines would be silently dead code.
-class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
+class ChatPanel(
+    ChatPanelKiloMixin,
+    ChatPanelUIMixin,
+    ChatPanelContextMixin,
+    ChatPanelCoordinationMixin,
+    ChatPanelRecoveryMixin,
+    ChatPanelSessionRegistryMixin,
+    ChatPanelPlanMixin,
+    ChatPanelProposalMixin,
+    ChatPanelChangeSetMixin,
+    ChatPanelGitMixin,
+    ChatPanelModelMixin,
+    ChatPanelMentionMixin,
+    ChatPanelOllamaMixin,
+    ChatPanelKiloTaskMixin,
+    ChatPanelKiloCompletionMixin,
+    ChatPanelKiloBackgroundMixin,
+    QWidget,
+):
     # Emitted after a run completes so the shell can refresh token/cost totals.
     run_finished = Signal()
     # Emitted when the chat footer's Git pill is clicked so the shell can
@@ -121,6 +161,8 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
     open_git_requested = Signal()
     agent_changes_updated = Signal()
     agent_files_changed = Signal(object)
+    change_set_proposal_ready = Signal(object)
+    change_set_review_requested = Signal(object)
     # Real agent events for the execution timeline: (phase, title, detail).
     activity = Signal(str, str, str)
     # Short status text for the header.
@@ -139,10 +181,17 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
     acp_event = Signal(object)
     # Focus mode: chat asked the shell to hide its chrome (rail, status bar).
     fullscreen_toggled = Signal(bool)
-    # Left-rail view changed: "files" | "search" | "git" | "plan".
+    # Left-rail view changed: "chats" | "plan".
     sidebar_view_changed = Signal(str)
+    # Agent rail opened (True) or collapsed (False); the shell can make room.
+    sidebar_visibility_changed = Signal(bool)
+    session_updated = Signal(str)
+    hide_dock_requested = Signal()
+    # Plan steps streamed by the agent; mirrored into the sidebar Plan page.
+    plan_updated = Signal(list)
     # Ask the shell to open a path as the active workspace (worktree sessions).
     open_workspace_requested = Signal(str)
+    file_open_requested = Signal(str)
     # Result of the off-thread Ollama /api/tags probe: (model, names | Exception).
     _ollama_probe_done = Signal(str, object)
 
@@ -166,12 +215,14 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
         self._kilo_ollama_model_names: set[str] = set()
         self._kilo_ollama_probe_pending = False
         self._kilo_ollama_probe_payload: tuple | None = None
+        self._kilo_ollama_probe_at = 0.0
         self._fullscreen = False
         self._pre_fullscreen_sidebar_visible = True
         self._kilo_pending_prompt = ""
         self._kilo_connect_worker: object | None = None
         self._kilo_connect_pending: tuple | None = None
         self._kilo_worker: KiloWorker | None = None
+        self._kilo_retired_worker: KiloWorker | None = None
         self._kilo_queue: list[dict] = []
         self._kilo_acp_client: KiloACPClient | None = None
         self._kilo_session_id = ""
@@ -180,7 +231,32 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
         self._kilo_session_cwd = ""
         self._kilo_task_cwd = ""
         self._kilo_task_title = ""
+        self._kilo_task_phase = "idle"
+        self._kilo_prompt_budget: dict = {}
+        self._kilo_resource_plan: dict = {}
+        self._kilo_tool_schema_count = 0
+        self._kilo_tool_schema_tokens = 0
+        self._kilo_assistant_json_warnings = 0
+        self._kilo_tool_execution_result = ""
+        self._kilo_files_inspected: list[str] = []
+        self._kilo_structured_tool_support = ""
+        self._kilo_final_outcome = ""
+        self._kilo_last_permission = ""
+        self._kilo_shutting_down = False
         self._kilo_project_id = ""
+        self._last_change_set_id = ""
+        self._last_change_set_error = ""
+        self._proposal_lifecycle_state = "idle"
+        self._proposal_retry_attempted = False
+        self._proposal_retry_available = False
+        self._proposal_retry_prompt = ""
+        self._last_invalid_proposal_digest = ""
+        self._proposal_failure_cards: list[object] = []
+        self._session_digest_turns: list[tuple[str, str]] = []
+        self._plan_retry_available = False
+        self._plan_retry_attempted = False
+        self._plan_retry_prompt = ""
+        self._plan_failure_cards: list[object] = []
         self._kilo_session_root = ""
         self._kilo_runtime_version = ""
         self._kilo_resume_selected = False
@@ -191,6 +267,9 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
         self._kilo_models_loaded = False
         self._kilo_saved_actions: list[object] = []
         self._attached_contexts: list[tuple[str, str]] = []
+        self._attachment_sources: dict[str, str] = {}
+        self._attachment_digests: dict[str, str] = {}
+        self._attachment_freshness_provider = None
         self._mention_files_cache: list[str] | None = None
         self._mention_files_ts = 0.0
         self._mention_files_root: Path | None = None
@@ -210,9 +289,21 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
         self._verify_max_turns_without_change = 5
         self._role_models: dict[str, str] = {}
         self._active_role: str = ""
+        self._git_strip_closed = False
+        self._git_strip_generation = 0
+        self._git_strip_root = ""
+        self._git_strip_pending = False
+        self._git_strip_pending_generation = 0
+        self._git_strip_pending_root = ""
+        self._git_strip_worker: object | None = None
+        self._git_strip_inflight_root = ""
+        self._git_strip_inflight_generation = 0
         self._build_ui()
         self.state.events.workspace_opened.connect(
-            lambda _root: QTimer.singleShot(0, self._refresh_git_strip)
+            lambda _root: single_shot(self, 0, self._refresh_git_strip)
+        )
+        self.state.events.workspace_opened.connect(
+            self._on_workspace_changed_coding_tasks
         )
         self.run_finished.connect(self._refresh_git_strip)
         self._timer = QTimer(self)
@@ -230,12 +321,218 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
         self._embeddings_indexed_at = 0.0
         self._embedding_worker: _EmbeddingIndexWorker | None = None
         self._lsp_diagnostics_provider = None
+        self._editor_context_provider = None
+        self._unsaved_buffers_provider = None
+        self._ide_state_provider = None
+        self._last_verify_result = None
         app = QApplication.instance()
         if app is not None:
             app.aboutToQuit.connect(self._shutdown_kilo_client)
+            app.installEventFilter(self)
         self._populate_role_models()
+        single_shot(self, 0, self.show_coding_recovery)
 
     # -- construction --------------------------------------------------
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().resizeEvent(event)
+        self._apply_responsive_layout()
+
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().showEvent(event)
+        self._apply_responsive_layout()
+
+    def eventFilter(self, obj, event) -> bool:
+        if (
+            event.type() == QEvent.Type.KeyPress
+            and event.key() == Qt.Key.Key_A
+            and event.modifiers() == Qt.KeyboardModifier.ControlModifier
+            and isinstance(obj, QWidget)
+            and not isinstance(obj, (QTextEdit, QPlainTextEdit, QLineEdit))
+            and (obj is self.chat_scroll or self.chat_scroll.isAncestorOf(obj))
+        ):
+            if self.is_selecting_messages():
+                self.select_all_messages()
+            else:
+                self.select_all_chat()
+            return True
+        if event.type() == QEvent.Type.KeyPress and isinstance(obj, QWidget):
+            mods = event.modifiers()
+            ctrl_only = mods == Qt.KeyboardModifier.ControlModifier
+            inside_panel = obj is self or self.isAncestorOf(obj)
+            if (
+                inside_panel
+                and self.is_selecting_messages()
+                and event.key() == Qt.Key.Key_Escape
+                and not isinstance(obj, (QTextEdit, QPlainTextEdit, QLineEdit))
+            ):
+                self.exit_message_selection()
+                return True
+            if inside_panel and ctrl_only and event.key() == Qt.Key.Key_F:
+                self.show_chat_find()
+                return True
+            if (
+                obj is getattr(self, "_chat_find_input", None)
+                and event.key() == Qt.Key.Key_Escape
+            ):
+                self.hide_chat_find()
+                return True
+            if (
+                obj is getattr(self, "_chat_find_input", None)
+                and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+                and mods == Qt.KeyboardModifier.ShiftModifier
+            ):
+                self._chat_find_prev()
+                return True
+        return super().eventFilter(obj, event)
+
+    def select_all_chat(self) -> str:
+        """Select the whole conversation, matching browser Ctrl+A behavior."""
+        text = self.transcript.toPlainText().strip()
+        if not text:
+            return ""
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(text)
+        for bubble in self.chat_body.findChildren(_MessageBubble):
+            bubble.select_all_text()
+        self._set_status("Selected all chat · copied to clipboard")
+        return text
+
+    # -- message selection -----------------------------------------------
+
+    def _message_bubbles(self) -> list[_MessageBubble]:
+        return list(self.chat_body.findChildren(_MessageBubble))
+
+    def is_selecting_messages(self) -> bool:
+        return bool(getattr(self, "_message_selecting", False))
+
+    def toggle_message_selection(self) -> None:
+        if self.is_selecting_messages():
+            self.exit_message_selection()
+        else:
+            self.enter_message_selection()
+
+    def enter_message_selection(self) -> None:
+        self._message_selecting = True
+        self._message_selection_anchor = None
+        for bubble in self._message_bubbles():
+            bubble.set_selectable(True)
+        self._refresh_message_select_bar()
+
+    def exit_message_selection(self) -> None:
+        self._message_selecting = False
+        self._message_selection_anchor = None
+        for bubble in self._message_bubbles():
+            bubble.set_selectable(False)
+            bubble.set_selected(False)
+        self._refresh_message_select_bar()
+
+    def _on_message_clicked(self, bubble: _MessageBubble, shift: bool = False) -> None:
+        if not self.is_selecting_messages():
+            return
+        bubbles = self._message_bubbles()
+        anchor = getattr(self, "_message_selection_anchor", None)
+        if shift and anchor in bubbles and bubble in bubbles:
+            start = bubbles.index(anchor)
+            end = bubbles.index(bubble)
+            low, high = sorted((start, end))
+            for item in bubbles[low : high + 1]:
+                item.set_selected(True)
+            self._refresh_message_select_bar()
+            return
+        bubble.set_selected(not bubble.is_selected())
+        self._message_selection_anchor = bubble
+        self._refresh_message_select_bar()
+
+    def selected_messages(self) -> list[_MessageBubble]:
+        if not self.is_selecting_messages():
+            return []
+        return [bubble for bubble in self._message_bubbles() if bubble.is_selected()]
+
+    def select_all_messages(self) -> int:
+        if not self.is_selecting_messages():
+            self.enter_message_selection()
+        bubbles = self._message_bubbles()
+        for bubble in bubbles:
+            bubble.set_selected(True)
+        self._refresh_message_select_bar()
+        return len(bubbles)
+
+    def select_messages_by_kind(self, kind: str) -> int:
+        if not self.is_selecting_messages():
+            self.enter_message_selection()
+        bubbles = [bubble for bubble in self._message_bubbles() if bubble.kind == kind]
+        for bubble in bubbles:
+            bubble.set_selected(True)
+        self._refresh_message_select_bar()
+        return len(bubbles)
+
+    def select_found_messages(self) -> int:
+        matches = list(getattr(self, "_chat_find_matches", []))
+        if not matches:
+            return 0
+        self.enter_message_selection()
+        for bubble in matches:
+            bubble.set_selected(True)
+        self._refresh_message_select_bar()
+        return len(matches)
+
+    def clear_message_selection(self) -> None:
+        for bubble in self._message_bubbles():
+            bubble.set_selected(False)
+        self._refresh_message_select_bar()
+
+    def toggle_select_all_messages(self) -> None:
+        if not self.is_selecting_messages():
+            self.select_all_messages()
+            return
+        bubbles = self._message_bubbles()
+        if bubbles and all(bubble.is_selected() for bubble in bubbles):
+            self.clear_message_selection()
+        else:
+            self.select_all_messages()
+
+    def _on_message_selection_toggled(self, bubble: _MessageBubble, checked: bool) -> None:
+        if checked and not self.is_selecting_messages():
+            self.enter_message_selection()
+            self._message_selection_anchor = bubble
+            return
+        if self.is_selecting_messages():
+            if checked:
+                self._message_selection_anchor = bubble
+            self._refresh_message_select_bar()
+
+    def _refresh_message_select_bar(self) -> None:
+        bar = getattr(self, "message_select_bar", None)
+        if bar is None:
+            return
+        selecting = self.is_selecting_messages()
+        bar.setVisible(selecting)
+        if not selecting:
+            return
+        bubbles = self._message_bubbles()
+        selected = [bubble for bubble in bubbles if bubble.is_selected()]
+        all_selected = bool(bubbles) and len(selected) == len(bubbles)
+        self._msg_select_count.setText(
+            f"{len(selected)} message{'s' if len(selected) != 1 else ''} selected"
+        )
+        self._msg_select_all_btn.setText("Deselect all" if all_selected else "Select all")
+        self._msg_select_all_btn.setEnabled(bool(bubbles))
+        self._msg_copy_selected_btn.setEnabled(bool(selected))
+        self._msg_export_selected_btn.setEnabled(bool(selected))
+
+    def copy_selected_messages(self) -> str:
+        selected = self.selected_messages()
+        text = "\n\n".join(bubble.raw_text for bubble in selected if bubble.raw_text).strip()
+        clipboard = QApplication.clipboard()
+        if clipboard is not None and text:
+            clipboard.setText(text)
+        if selected:
+            self._set_status(
+                f"Copied {len(selected)} message{'s' if len(selected) != 1 else ''}"
+            )
+        return text
 
     @Slot(int)
     def _on_permission_mode_changed(self, index: int) -> None:
@@ -252,234 +549,10 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
             self.permission_combo.setCurrentIndex(idx)
             self.permission_combo.blockSignals(False)
 
-    def _mention_file_candidates(self) -> list[str]:
-        """Workspace-relative file paths for the @-mention popup (cached).
-
-        The directory walk runs on a background thread; callers always get
-        the last completed scan (or an empty list on first use) so the GUI
-        thread never blocks on large workspaces.
-        """
-        root = self.state.workspace.root
-        if root is None:
-            return []
-        root = Path(root)
-        if self._mention_files_root != root:
-            self._mention_files_root = root
-            self._mention_files_cache = None
-            self._mention_files_ts = 0.0
-        now = time.monotonic()
-        if self._mention_files_cache is not None and now - self._mention_files_ts < (
-            _MENTION_CACHE_SECONDS
-        ):
-            return self._mention_files_cache
-        if not self._mention_scan_pending:
-            self._mention_scan_pending = True
-            threading.Thread(
-                target=self._scan_mention_files,
-                args=(root,),
-                daemon=True,
-                name="mention-file-scan",
-            ).start()
-        return self._mention_files_cache or []
-
-    def _scan_mention_files(self, root: Path) -> None:
-        try:
-            files: list[str] = []
-            for dirpath, dirnames, filenames in os.walk(root):
-                dirnames[:] = [d for d in dirnames if d not in _MENTION_SKIP_DIRS]
-                for name in filenames:
-                    rel = (Path(dirpath) / name).relative_to(root).as_posix()
-                    files.append(rel)
-                    if len(files) >= _MENTION_MAX_FILES:
-                        break
-                if len(files) >= _MENTION_MAX_FILES:
-                    break
-            files.sort()
-            # Atomic attribute swaps; the GUI thread only reads these.
-            self._mention_files_cache = files
-            self._mention_files_ts = time.monotonic()
-        finally:
-            self._mention_scan_pending = False
-
-    def _mention_agent_candidates(self) -> list[tuple[str, str]]:
-        """Kilo subagent (name, description) pairs for the @-mention popup.
-
-        Scans ``.kilo``/``.kilocode`` agent dirs under the workspace root plus
-        the global Kilo config dir. Agent dirs are tiny, so this scans
-        synchronously with the same short TTL cache as file mentions.
-        """
-        root = self.state.workspace.root
-        if root is None:
-            return []
-        root = Path(root)
-        if self._mention_agents_root != root:
-            self._mention_agents_root = root
-            self._mention_agents_cache = None
-            self._mention_agents_ts = 0.0
-        now = time.monotonic()
-        if self._mention_agents_cache is not None and now - self._mention_agents_ts < (
-            _MENTION_CACHE_SECONDS
-        ):
-            return self._mention_agents_cache
-        agents = self._scan_mention_agents(root)
-        self._mention_agents_cache = agents
-        self._mention_agents_ts = now
-        return agents
-
-    def _scan_mention_agents(self, root: Path) -> list[tuple[str, str]]:
-        agents: list[tuple[str, str]] = []
-        seen: set[str] = set()
-        dirs = [root / rel for rel in _MENTION_AGENT_DIRS]
-        dirs.append(Path.home() / ".config" / "kilo" / "agents")
-        for agent_dir in dirs:
-            if not agent_dir.is_dir():
-                continue
-            try:
-                paths = sorted(agent_dir.rglob("*.md"))
-            except OSError:
-                continue
-            for md in paths:
-                try:
-                    name = md.relative_to(agent_dir).with_suffix("").as_posix()
-                except (OSError, ValueError):
-                    name = md.stem
-                if not name or name in seen:
-                    continue
-                seen.add(name)
-                agents.append((name, _agent_file_description(md)))
-                if len(agents) >= _MENTION_MAX_AGENTS:
-                    return agents
-        return agents
-
-    def _attach_mentioned_file(self, rel_path: str) -> None:
-        """Attach the content of an @-mentioned workspace file to the prompt."""
-        root = self.state.workspace.root
-        if root is None:
-            self._set_status("Open a workspace first")
-            return
-        path = Path(root) / rel_path
-        try:
-            raw = path.read_bytes()
-        except OSError as exc:
-            self._set_status(f"Cannot read {rel_path}: {exc}")
-            return
-        if b"\0" in raw[:8192]:
-            self._set_status(f"Skipped binary file: {rel_path}")
-            return
-        text = raw.decode("utf-8", errors="replace")
-        if not text.strip():
-            self._set_status(f"Skipped empty file: {rel_path}")
-            return
-        self.attach_context(f"File: {rel_path}", text[:24000])
-
-    def attach_context(self, label: str, content: str) -> None:
-        clean_label = label.strip() or "Context"
-        clean_body = content.strip()
-        if not clean_body:
-            self._set_status(f"Nothing to attach for {clean_label}")
-            return
-        # Deduplicate by label so clicking twice refreshes the attachment.
-        self._attached_contexts = [
-            (lbl, body) for (lbl, body) in self._attached_contexts if lbl != clean_label
-        ]
-        self._attached_contexts.append((clean_label, clean_body[:16000]))
-        self._rebuild_context_bar()
-        self._set_status(f"Attached: {clean_label}")
-
-    def remove_context(self, label: str) -> None:
-        self._attached_contexts = [
-            (lbl, body) for (lbl, body) in self._attached_contexts if lbl != label
-        ]
-        self._rebuild_context_bar()
-
-    def set_prefilled_prompt(self, text: str, *, auto_send: bool = False) -> None:
-        self.input.setPlainText(text)
-        self.input.setFocus()
-        if auto_send and text.strip() and not self.is_running():
-            self.send_message()
-
-    def clear_contexts(self) -> None:
-        if not self._attached_contexts:
-            return
-        self._attached_contexts.clear()
-        self._rebuild_context_bar()
-
-    def _rebuild_context_bar(self) -> None:
-        while self._context_layout.count() > 1:
-            item = self._context_layout.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.deleteLater()
-        total_chars = 0
-        for label, body in self._attached_contexts:
-            total_chars += len(body)
-            chip = QPushButton(f"{label}  ×")
-            chip.setObjectName("kali-chip-3d")
-            chip.setToolTip(f"{len(body)} chars attached — click to remove")
-            chip.clicked.connect(lambda _=False, lbl=label: self.remove_context(lbl))
-            self._context_layout.insertWidget(self._context_layout.count() - 1, chip)
-        count = len(self._attached_contexts)
-        if count > 1:
-            clear_btn = QPushButton("Clear")
-            clear_btn.setObjectName("kali-chip-3d")
-            clear_btn.setToolTip("Clear all attached prompt context")
-            clear_btn.clicked.connect(self.clear_contexts)
-            self._context_layout.insertWidget(self._context_layout.count() - 1, clear_btn)
-        if count > 0:
-            est_tok = max(1, (total_chars + 3) // 4)
-            self.context_btn.setText(f"@ Context ({count})")
-            self.context_btn.setToolTip(
-                f"{count} context item(s) attached (~{est_tok} tokens). Click to add more."
-            )
-        else:
-            self.context_btn.setText("@ Context")
-            self.context_btn.setToolTip(
-                "Attach active file, selection, Git diff, or workspace context"
-            )
-        strip_ctx = getattr(self, "strip_context_btn", None)
-        if strip_ctx is not None:
-            strip_ctx.setText(f"Context ({count})" if count else "Context")
-        self._context_bar.setVisible(bool(self._attached_contexts))
-        self._update_budget_chip()
-
-    def _update_budget_chip(self) -> None:
-        """Refresh the context-window budget chip from live session state."""
-        if not hasattr(self, "budget_chip"):
-            return
-        num_ctx = self.ctx_combo.currentData()
-        if not isinstance(num_ctx, int) or num_ctx <= 0:
-            num_ctx = 32768
-        budget = budget_summary(
-            attachments=[body for _, body in self._attached_contexts],
-            history=[
-                line
-                for line in self.transcript.toPlainText().splitlines()
-                if line.strip()
-            ],
-            draft=self.input.toPlainText(),
-            num_ctx=num_ctx,
-        )
-        self.budget_chip.setText(
-            f"~{_format_token_count(budget.total_tokens)} tok ({budget.pct}%)"
-        )
-        self.budget_chip.setProperty(
-            "state", {"ok": "", "warn": "warn", "crit": "fail"}[budget.level]
-        )
-        self.budget_chip.setToolTip(
-            f"Context window budget\n"
-            f"Attachments: ~{budget.attachment_tokens:,} tok\n"
-            f"History: ~{budget.history_tokens:,} tok\n"
-            f"Draft: ~{budget.draft_tokens:,} tok\n"
-            f"Window: {budget.num_ctx:,} tokens — amber at 65%, red at 85%"
-        )
-        self.budget_chip.style().unpolish(self.budget_chip)
-        self.budget_chip.style().polish(self.budget_chip)
-
-    # -- theme ---------------------------------------------------------
     def _apply_ui_icon(self, btn: QWidget, name: str, size: int = 16) -> None:
         """Set a themed SVG icon on a header/composer button."""
         tokens = getattr(self, "_tokens", DEFAULT_TOKENS) or DEFAULT_TOKENS
-        color = str(tokens.get("text_muted") or "#8b8e96")
+        color = str(tokens.get("text_muted") or "#989aa3")
         icon = ui_icon(name, color, size=size)
         if icon.isNull():
             return
@@ -495,100 +568,6 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
     # -- task lifecycle ------------------------------------------------
     @Slot(int)
 
-    def _populate_role_models(self) -> None:
-        """Populate the per-role model selector from config role_* settings."""
-        if not hasattr(self, "role_combo"):
-            return
-        cfg = getattr(self.state.model_manager, "config", None)
-        ai = getattr(cfg, "ai", None)
-        if ai is None:
-            return
-        self.role_combo.blockSignals(True)
-        self.role_combo.clear()
-        self._role_models = {}
-        # Default: use the active model (no role override)
-        active = str(getattr(ai, "model_name", "") or getattr(ai, "model_path", "") or "").strip()
-        self.role_combo.addItem("Default model", "")
-        self._role_models["Default model"] = ""
-        role_map = [
-            ("Coding agent", "role_coding_agent"),
-            ("Fast assistant", "role_fast_assistant"),
-            ("Code review", "role_code_review"),
-            ("Prompt enhancement", "role_prompt_enhancement"),
-            ("Documentation", "role_documentation"),
-        ]
-        for label, attr in role_map:
-            model = str(getattr(ai, attr, "") or "").strip()
-            if not model:
-                continue
-            self.role_combo.addItem(label, model)
-            self._role_models[label] = model
-        if active:
-            # If active model matches a role, preselect it
-            for label, m in self._role_models.items():
-                if m and m == active:
-                    idx = self.role_combo.findData(m)
-                    if idx >= 0:
-                        self.role_combo.setCurrentIndex(idx)
-                    self._active_role = label
-                    break
-        self.role_combo.blockSignals(False)
-        self.role_combo.setVisible(self.role_combo.count() > 1)
-
-    def _on_role_changed(self, index: int) -> None:
-        """Switch the Kilo model to the selected role's model."""
-        if index < 0:
-            return
-        model_id = str(self.role_combo.itemData(index) or "").strip()
-        self._active_role = str(self.role_combo.itemText(index) or "").strip()
-        if not model_id:
-            # Reset to default: restore the previously selected Kilo model
-            return
-        # Update the Kilo model selector to match the role
-        if hasattr(self, "kilo_model"):
-            idx = self.kilo_model.findData(model_id)
-            if idx >= 0:
-                self.kilo_model.blockSignals(True)
-                self.kilo_model.setCurrentIndex(idx)
-                self.kilo_model.blockSignals(False)
-            self._update_placeholder()
-
-    def _refresh_git_strip(self) -> None:
-        """Update the workspace footer with project name and Git state."""
-        if not hasattr(self, "git_pill"):
-            return
-        root = self.state.workspace.root
-        if root is None:
-            self.project_pill.setText("Local project  —")
-            self.project_pill.setToolTip("Open a workspace to see its folder.")
-            self.git_pill.setText("Git  —")
-            self.git_pill.setToolTip("Open a Git repository to see its branch.")
-            return
-        name = Path(root).name or str(root)
-        self.project_pill.setText(f"Local project  {name}")
-        self.project_pill.setToolTip(str(root))
-        try:
-            git = GitAdapter(str(root))
-            if not git.is_repo():
-                self.git_pill.setText("Git  no repo")
-                self.git_pill.setToolTip(f"{root}\nNot a Git repository")
-                return
-            status = git.status()
-            branch = status.branch or "HEAD"
-            if branch.lower().startswith("no commits yet"):
-                branch = branch.rsplit(" on ", 1)[-1] or "HEAD"
-            dirty = len(status.entries)
-            text = f"Git  {branch}"
-            if dirty:
-                text += f" · {dirty}"
-            self.git_pill.setText(text)
-            self.git_pill.setToolTip(
-                f"Branch: {branch}\nDirty files: {dirty}\nClick to open the Git panel"
-            )
-        except Exception:
-            self.git_pill.setText("Git  unavailable")
-            self.git_pill.setToolTip(f"Could not read Git status for {root}")
-
     def _open_project_folder(self) -> None:
         root = self.state.workspace.root
         if root is None:
@@ -602,11 +581,20 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
         if ai is not None:
             if hasattr(self, "temp_spin"):
                 self.temp_spin.setValue(float(getattr(ai, "temperature", 0.2) or 0.2))
+            if hasattr(self, "top_p_spin"):
+                self.top_p_spin.setValue(float(getattr(ai, "top_p", 1.0) or 1.0))
             if hasattr(self, "ctx_combo"):
                 ctx_val = int(getattr(ai, "ollama_context_tokens", 32768) or 32768)
                 idx = self.ctx_combo.findData(ctx_val)
                 if idx >= 0:
                     self.ctx_combo.setCurrentIndex(idx)
+            if hasattr(self, "keep_alive_combo"):
+                keep_val = str(getattr(ai, "ollama_keep_alive", "1h") or "1h")
+                idx = self.keep_alive_combo.findData(keep_val)
+                if idx >= 0:
+                    self.keep_alive_combo.setCurrentIndex(idx)
+            if hasattr(self, "lean_tools_chk"):
+                self.lean_tools_chk.setChecked(bool(getattr(ai, "lean_local_tools", False)))
             if hasattr(self, "runtime_model_combo"):
                 existing = [
                     str(self.runtime_model_combo.itemData(i) or "")
@@ -616,6 +604,15 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
                 self.set_runtime_models(existing)
         self.status_label.setToolTip(self._active_model_tooltip())
         self._set_status("Ready")
+
+    @staticmethod
+    def _preferred_default_ollama_model(models: list[str]) -> str:
+        for model in models:
+            name = str(model).removeprefix("ollama/").strip().lower()
+            if name.startswith("qwen3:") or name.startswith("qwen3-"):
+                continue
+            return str(model)
+        return str(models[0]) if models else ""
 
     @Slot(object, object, object, str)
     def _on_kilo_discovery_complete(
@@ -630,6 +627,8 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
         self._kilo_ollama_model_names = {
             m.removeprefix("ollama/").strip().lower() for m in ollama_models if isinstance(m, str)
         }
+        if self._kilo_ollama_model_names:
+            self._kilo_ollama_probe_at = time.monotonic()
         if self.kilo_model.count() == 0:
             self.kilo_model.addItem("Kilo auto free", "kilo/kilo-auto/free")
         present = {self.kilo_model.itemData(i) for i in range(self.kilo_model.count())}
@@ -666,7 +665,8 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
             if idx >= 0:
                 self.kilo_model.setCurrentIndex(idx)
         elif ollama_models and self.kilo_model.currentData() == "kilo/kilo-auto/free":
-            local_index = self.kilo_model.findData(ollama_models[0])
+            fallback = self._preferred_default_ollama_model(ollama_models)
+            local_index = self.kilo_model.findData(fallback)
             if local_index >= 0:
                 self.kilo_model.setCurrentIndex(local_index)
         prompt = self._kilo_pending_prompt
@@ -697,27 +697,137 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
         data = self.kilo_model.currentData()
         return str(data) if data else "kilo/kilo-auto/free"
 
+    def _kilo_mode_id(self) -> str:
+        """Mode id to apply when the Kilo session is created or restored."""
+        combo = getattr(self, "kilo_mode_combo", None)
+        if combo is not None and combo.count() > 0:
+            data = combo.currentData()
+            if data:
+                return str(data)
+        label = str(getattr(self, "_mode_label", "") or "").strip().lower()
+        if label == "review":
+            return "ask"
+        return label if label in {"code", "plan", "ask", "debug", "orchestrator"} else ""
+
+    def _mode_contract_key(self) -> str:
+        """Contract mode for the current selection (ASK/PLAN/DEBUG/REVIEW)."""
+        label = str(getattr(self, "_mode_label", "") or "").strip().lower()
+        if label == "review":
+            return "review"
+        combo = getattr(self, "kilo_mode_combo", None)
+        if combo is not None and combo.count() > 0:
+            data = str(combo.currentData() or "").strip().lower()
+            text = str(combo.currentText() or "").strip().lower()
+            for candidate in (data, text):
+                if candidate in {"ask", "debug", "plan"}:
+                    return candidate
+        return label if label in {"ask", "debug", "plan"} else ""
+
+    def _apply_mode_contract(self, text: str) -> str:
+        """Prefix the prompt with the active mode's contract, if it has one."""
+        key = self._mode_contract_key()
+        if not key:
+            return text
+        from aura.core.agent_instructions import mode_request_instruction
+
+        instruction = mode_request_instruction(key)
+        return f"{instruction}\n\n{text}" if instruction else text
+
     @Slot(str, object)
+
+    def _workspace_mcp_manager(self, root: Path | None = None):
+        from aura.integrations.mcp_client import mcp_manager_for_workspace
+
+        return mcp_manager_for_workspace(
+            root or self.state.workspace.root,
+            getattr(self.state, "mcp_manager", None),
+        )
+
+    def set_unsaved_buffers_provider(self, provider) -> None:
+        """Install a callable returning {workspace-relative path: buffer text}."""
+        self._unsaved_buffers_provider = provider
+
+    def set_ide_state_provider(self, provider) -> None:
+        """Install a callable returning IDE state (open editors, diagnostics, test results)."""
+        self._ide_state_provider = provider
+
+    def _write_unsaved_overlay_snapshot(self, workspace) -> str:
+        """Write the unsaved-buffer snapshot the MCP server overlays on reads."""
+        provider = getattr(self, "_unsaved_buffers_provider", None)
+        if not callable(provider) or workspace is None:
+            return ""
+        try:
+            files = provider() or {}
+        except Exception:
+            files = {}
+        state_provider = getattr(self, "_ide_state_provider", None)
+        state: dict = {}
+        if callable(state_provider):
+            try:
+                extra = state_provider() or {}
+                if isinstance(extra, dict):
+                    state = extra
+            except Exception:
+                state = {}
+        try:
+            from aura.core.config import data_dir
+            from aura.core.unsaved_overlay import write_unsaved_overlay
+
+            return str(
+                write_unsaved_overlay(data_dir(), Path(workspace), files, state=state)
+            )
+        except Exception:
+            return ""
 
     def _kilo_mcp_specs(self, root: Path | None = None) -> list[dict]:
         """MCP servers for ``session/new``: the IDE context server first, then user servers."""
         specs: list[dict] = []
         workspace = root or self.state.workspace.root
         if workspace is not None:
+            server_args = [
+                "-m",
+                "aura.integrations.ide_context_server",
+                "--root",
+                str(workspace),
+            ]
+            from aura.core.config import data_dir
+            from aura.core.proposal_drafts import DRAFTS_FILENAME
+            from aura.integrations.ide_context_server import CHECK_RESULTS_FILENAME
+
+            overlay_path = self._write_unsaved_overlay_snapshot(workspace)
+            if overlay_path:
+                server_args.extend(["--overlay", overlay_path])
+            server_args.extend(
+                ["--results", str(Path(data_dir()) / CHECK_RESULTS_FILENAME)]
+            )
             specs.append(
                 {
                     "name": "kali-ide-context",
                     "command": sys.executable,
-                    "args": [
-                        "-m",
-                        "aura.integrations.ide_context_server",
-                        "--root",
-                        str(workspace),
-                    ],
+                    "args": server_args,
                     "env": [],
                 }
             )
-        manager = getattr(self.state, "mcp_manager", None)
+
+            proposal_args = [
+                "-m",
+                "aura.integrations.proposal_tool_server",
+                "--root",
+                str(workspace),
+                "--drafts",
+                str(Path(data_dir()) / DRAFTS_FILENAME),
+                "--session",
+                str(getattr(self, "_kilo_session_id", "") or getattr(self, "_kilo_task_id", "") or ""),
+            ]
+            specs.append(
+                {
+                    "name": "kali-ide-proposals",
+                    "command": sys.executable,
+                    "args": proposal_args,
+                    "env": [],
+                }
+            )
+        manager = self._workspace_mcp_manager(workspace)
         if manager is None:
             return specs
         seen = {"kali-ide-context"}
@@ -727,6 +837,8 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
             return specs
         for cfg in configs:
             if not getattr(cfg, "enabled", True):
+                continue
+            if manager.is_known_unavailable(cfg.name):
                 continue
             try:
                 spec = cfg.to_acp_spec()
@@ -1022,8 +1134,56 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
     def _on_kilo_status(self, status: str) -> None:
         self._append_html(f"<pre>[Kilo] {_esc(status)}</pre>")
 
+    @Slot(str)
+    def _set_agent_phase(self, phase: str) -> None:
+        labels = {
+            "connecting": "Connecting to Kilo…",
+            "initializing": "Initializing Kilo…",
+            "preparing_session": "Preparing Kilo session…",
+            "selecting_model": "Selecting model…",
+            "selecting_mode": "Selecting mode…",
+            "loading_model": "Loading model…",
+            "preparing_context": "Preparing context…",
+            "waiting_for_first_response": "Waiting for first response…",
+            "generating": "Generating…",
+            "executing_tool": "Executing tool…",
+            "waiting_for_permission": "Waiting for permission…",
+            "recovering_session": "Recovering session…",
+            "cancelling": "Cancelling…",
+            "completed": "Completed",
+            "failed": "Failed",
+            "timed_out": "Timed out",
+            "cancelled": "Cancelled",
+            "idle": "Idle",
+        }
+        self._kilo_task_phase = phase or "idle"
+        label = labels.get(self._kilo_task_phase, self._kilo_task_phase)
+        if self._kilo_task_phase not in {"idle"}:
+            self._set_status(label)
+        streaming = getattr(self, "_streaming_label", None)
+        if streaming is not None and self._kilo_task_phase not in {
+            "completed",
+            "failed",
+            "timed_out",
+            "cancelled",
+            "idle",
+        }:
+            streaming.setText(label)
+            streaming.setVisible(True)
+
     @Slot()
     def _on_kilo_prompt_started(self) -> None:
+        if self._kilo_task_belongs_to_other_workspace():
+            return
+        registration_id = str(getattr(self, "_kilo_registration_id", "") or "")
+        if registration_id:
+            try:
+                self._acp_session_registry().mark_prompt_running(registration_id)
+            except Exception:
+                pass
+        self._record_kilo_registry_event("PromptStarted")
+        if getattr(self, "_proposal_lifecycle_state", "") == "generating":
+            self._set_proposal_lifecycle("waiting_for_response")
         self._render_kilo_prompt()
 
     def _render_kilo_prompt(self) -> None:
@@ -1033,9 +1193,10 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
             self._append_html("<br><hr>")
         self._kilo_replay_agent_open = False
         self._kilo_replay_user_open = False
-        self._append_html(
-            f"<b>You</b><br><pre style='white-space:pre-wrap'>{_esc(self._kilo_task_title)}</pre>"
-        )
+        prompt_text = str(self._kilo_task_title or "").strip()
+        if prompt_text:
+            self._append_session_message("user", prompt_text)
+            self._add_bubble("You", prompt_text, kind="user")
         self._append_html("<b>Kilo</b><br>")
         self._kilo_replay_agent_open = True
         self._kilo_prompt_rendered = True
@@ -1049,9 +1210,11 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
             self._append_html("<br><hr>")
         self._kilo_replay_agent_open = False
         self._kilo_replay_user_open = False
-        self._append_html(
-            f"<b>You</b><br><pre style='white-space:pre-wrap'>{_esc(self._kilo_task_title)}</pre>"
-        )
+        prompt_text = str(self._kilo_task_title or "").strip()
+        if prompt_text:
+            self._append_session_message("user", prompt_text)
+            self._add_bubble("You", prompt_text, kind="user")
+        self._append_html("<b>Kilo</b><br>")
         self._kilo_prompt_rendered = True
 
     @Slot(object)
@@ -1061,6 +1224,7 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
     def _compose_prompt_with_attachments(self, raw_text: str) -> str:
         from aura.core.prompt_layout import assemble_prompt
 
+        self._refresh_stale_attachments()
         static: list[tuple[str, str]] = []
         dynamic: list[tuple[str, str]] = []
         root = self._project_memory_root()
@@ -1084,6 +1248,18 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
             (label, f"```\n{body}\n```")
             for label, body in sorted(self._attached_contexts, key=lambda kv: kv[0])
         )
+        editor_context = self._editor_context_for_prompt()
+        if editor_context:
+            static.append(("editor-context", f"```\n{editor_context}\n```"))
+        diagnostics = self._auto_diagnostics_context(raw_text)
+        if diagnostics:
+            static.append(("diagnostics", f"```\n{diagnostics}\n```"))
+        git_context = self._git_context_for_prompt()
+        if git_context:
+            static.append(("git-context", f"```\n{git_context}\n```"))
+        digest = self._session_digest_block()
+        if digest:
+            static.append(("session-digest", f"```\n{digest}\n```"))
         return assemble_prompt(static, dynamic, user_text=raw_text)
 
     def _send_kilo(
@@ -1120,7 +1296,20 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
             f"<pre style='white-space:pre-wrap;color:{self._tokens['text']}'>{_esc(line)}</pre>"
         )
 
-    @Slot(object)
+    @staticmethod
+    def _content_text(content: object) -> str:
+        if isinstance(content, str):
+            return content
+        if isinstance(content, dict):
+            text = content.get("text")
+            return text if isinstance(text, str) else ""
+        if isinstance(content, list):
+            return "".join(
+                item.get("text", "")
+                for item in content
+                if isinstance(item, dict) and isinstance(item.get("text"), str)
+            )
+        return ""
 
     @Slot()
     def _flush_stream_buffer(self, *, final: bool = False) -> None:
@@ -1142,11 +1331,48 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
             if self._active_assistant is not None and getattr(self._active_assistant, "kind", "") == "assistant":
                 self._active_assistant.set_text(self._active_assistant.raw_text, final=True)
 
+    def _record_kilo_inspected_paths(self, event: ACPEvent) -> None:
+        if not isinstance(event, (ToolCallStart, ToolCallUpdate, ToolCallComplete)):
+            return
+        try:
+            from aura.services.agent_coordinator import extract_event_paths
+        except Exception:
+            return
+        raw_paths = extract_event_paths(event)
+        if not raw_paths:
+            return
+        root = self.state.workspace.root
+        root_path = Path(root).resolve() if root is not None else None
+        for raw in raw_paths:
+            try:
+                candidate = Path(raw)
+                if candidate.is_absolute() and root_path is not None:
+                    rel = candidate.resolve().relative_to(root_path).as_posix()
+                else:
+                    rel = candidate.as_posix().lstrip("./")
+            except Exception:
+                continue
+            if rel and rel not in self._kilo_files_inspected:
+                self._kilo_files_inspected.append(rel)
+
     def _on_kilo_event(self, event: ACPEvent) -> None:
+        if self._kilo_task_belongs_to_other_workspace():
+            return
+        if isinstance(event, UsageUpdate):
+            self._kilo_context_usage = (int(event.used or 0), int(event.size or 0))
+            self._update_strip()
+            return
+        self._record_kilo_inspected_paths(event)
+        self._advance_coding_task_from_event(event)
+        if isinstance(event, (AgentMessageDelta, AgentThoughtDelta)):
+            if getattr(self, "_kilo_task_phase", "") not in {"generating", "executing_tool"}:
+                self._set_agent_phase("generating")
+        elif isinstance(event, (ToolCallStart, ToolCallUpdate, ToolCallComplete, ToolFailure)):
+            self._set_agent_phase("executing_tool")
         if not isinstance(event, (AgentMessageDelta, AgentThoughtDelta)):
             self._flush_stream_buffer()
         if isinstance(event, AgentThoughtDelta):
-            self.empty_card.setVisible(False)
+            self._dismiss_empty_state()
             if self._active_thought is None:
                 card = _ThoughtCard(parent=self.chat_body)
                 self.chat_layout.insertWidget(self.chat_layout.count() - 1, card)
@@ -1182,6 +1408,13 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
         if isinstance(event, (ToolCallStart, ToolCallUpdate, ToolCallComplete, ToolFailure)):
             tool_id = event.tool_call_id
             title = event.title or self._kilo_tool_titles.get(tool_id) or "Kilo tool"
+            if isinstance(event, ToolFailure):
+                self._kilo_tool_execution_result = f"failed: {title}"
+            elif isinstance(event, ToolCallComplete):
+                self._kilo_tool_execution_result = f"completed: {title}"
+            elif isinstance(event, ToolCallStart):
+                self._kilo_tool_execution_result = f"started: {title}"
+                self._kilo_structured_tool_support = "verified (ACP tool event)"
             if tool_id:
                 self._kilo_tool_titles[tool_id] = title
             if isinstance(event, ToolCallStart):
@@ -1253,14 +1486,14 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
                         key,
                         title,
                         summary,
-                        state=("failed" if status in {"failed", "error"} else "running"),
+                        state=("failed" if status in {"failed", "error", "cancelled"} else "running"),
                     )
                     if tool_id:
                         self._tool_cards.setdefault(tool_id, card)
                 else:
                     if status == "completed":
                         card.set_done(summary)
-                    elif status in {"failed", "error"}:
+                    elif status in {"failed", "error", "cancelled"}:
                         card.set_failed(summary)
                     else:
                         card.set_running(summary)
@@ -1273,9 +1506,16 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
                         self.transcript.moveCursor(self.transcript.textCursor().MoveOperation.End)
                         self.transcript.insertPlainText(f"{summary}\n")
                         self._tool_terminal.add(key)
+                if status in {"completed", "failed", "error", "cancelled"}:
+                    self._record_tool_card(
+                        tool_id or title,
+                        title,
+                        summary,
+                        ok=status == "completed",
+                    )
             else:
                 self.transcript.append(f"{title} · {status}\n{summary}")
-            phase = "done" if status == "completed" else "fail" if status in {"failed", "error"} else "run"
+            phase = "done" if status == "completed" else "fail" if status in {"failed", "error", "cancelled"} else "run"
             self.activity.emit(phase, title, summary[:160])
             self._set_status(f"Kilo: {title}")
             return
@@ -1319,15 +1559,33 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
         if isinstance(event, TaskCancelled):
             self._set_status("Kilo cancellation received")
 
-    @staticmethod
-
     @Slot(str, str, object)
     def _on_kilo_session_ready(
         self, session_id: str, runtime_version: str, session_data: dict
     ) -> None:
+        if self._kilo_task_belongs_to_other_workspace():
+            return
+        registration_id = str(getattr(self, "_kilo_registration_id", "") or "")
+        if registration_id:
+            try:
+                registry = self._acp_session_registry()
+                registry.attach_acp_session(registration_id, session_id)
+                registry.mark_ready(registration_id, runtime_confirmed=True)
+            except Exception:
+                pass
         self._kilo_session_id = session_id
         self._kilo_session_cwd = self._kilo_task_cwd
         self._kilo_resume_selected = False
+        task_id = str(getattr(self, "_kilo_task_id", "") or "")
+        if task_id:
+            try:
+                self._coding_task_service().link_session(
+                    task_id,
+                    session_id,
+                    workspace_root=self._kilo_task_cwd or None,
+                )
+            except Exception:
+                pass
 
         # Populate dynamic ACP mode & model options advertised by Kilo.
         modes, current_mode, acp_models, _current_model = KiloACPClient.extract_session_options(
@@ -1396,6 +1654,22 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
 
     def _on_kilo_permission(self, request: PermissionRequest) -> None:
         """Render Kilo ACP permission options inline without blocking the UI thread."""
+        if self._kilo_task_belongs_to_other_workspace():
+            worker = getattr(self, "_kilo_worker", None)
+            if worker is not None:
+                try:
+                    worker.resolve_permission(request.request_id, None)
+                except Exception:
+                    pass
+            return
+        registration_id = str(getattr(self, "_kilo_registration_id", "") or "")
+        if registration_id:
+            try:
+                self._acp_session_registry().mark_waiting_for_permission(registration_id)
+            except Exception:
+                pass
+        self._record_kilo_registry_event("PermissionRequested")
+        self._set_agent_phase("waiting_for_permission")
         self.activity.emit("wait", "Kilo requests permission", request.title)
         self._pending_kilo_permission = request
         call = request.tool_call
@@ -1458,6 +1732,9 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
             (option for option in request.options if option.option_id == option_id),
             None,
         )
+        self._kilo_last_permission = (
+            f"{option_id} ({selected.kind})" if selected is not None else (option_id or "cancelled")
+        )
         self._audit_kilo_permission(request, selected)
 
     def _autonomous_enabled(self) -> bool:
@@ -1472,16 +1749,42 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
         except Exception:
             pass
 
+    def _persist_ai_setting(self, key: str, value) -> None:
+        """Best-effort: remember a runtime parameter so the next Kilo task writes it."""
+        try:
+            setattr(self.state.config_service.config.ai, key, value)
+            self.state.config_service.save()
+        except Exception:
+            pass
+
     @Slot(int, str, str)
-
-    @Slot(str, str)
-
-    @Slot(str)
-
     def _on_kilo_done(self, code: int, session_id: str, stop_reason: str) -> None:
+        if self._kilo_task_belongs_to_other_workspace():
+            self._discard_retired_kilo_turn(session_id)
+            return
         self._flush_stream_buffer(final=True)
         self._render_kilo_prompt_without_agent()
-        if session_id:
+        if self._kilo_files_inspected:
+            refs = ", ".join(self._kilo_files_inspected[:20])
+            if len(self._kilo_files_inspected) > 20:
+                refs += f" (+{len(self._kilo_files_inspected) - 20} more)"
+            self._append_html(
+                f"<i style='color:{self._tokens['text_muted']}'>"
+                f"Files inspected: {_esc(refs)}</i><br>"
+            )
+            try:
+                from aura.ui.widgets.chat_cards import _FilesInspectedCard
+
+                bubble = self._add_bubble("Activity", "", kind="tool")
+                card = _FilesInspectedCard(
+                    list(self._kilo_files_inspected), parent=self.chat_body
+                )
+                card.open_requested.connect(self.file_open_requested.emit)
+                bubble.add_widget(card)
+            except Exception:
+                pass
+        known_session_id = self._kilo_session_id
+        if session_id and (not known_session_id or session_id == known_session_id):
             self._kilo_session_id = session_id
             self._kilo_session_cwd = self._kilo_task_cwd
         self._kilo_resume_selected = False
@@ -1491,7 +1794,20 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
         self.cancel_btn.setVisible(False)
         self.cancel_btn.setEnabled(False)
         stopped = self._cancel_requested or stop_reason == "cancelled"
+        registration_id = str(getattr(self, "_kilo_registration_id", "") or "")
+        if registration_id:
+            try:
+                self._acp_session_registry().mark_prompt_completed(
+                    registration_id, cancelled=stopped
+                )
+            except Exception:
+                pass
+        self._record_kilo_registry_event(
+            "PromptCompleted", type("Event", (), {"session_id": session_id})()
+        )
+        self._set_agent_phase("cancelled" if stopped else "completed" if code == 0 else "failed")
         state = "cancelled" if stopped else "completed" if code == 0 else "failed"
+        self._kilo_final_outcome = state
         failure_reason = (
             "Kilo ACP turn cancelled"
             if stopped
@@ -1499,6 +1815,72 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
             if state == "completed"
             else f"Kilo did not complete the turn (stop reason: {stop_reason or 'unknown'})."
         )
+        response_text = ""
+        if state == "completed":
+            active = self._active_assistant
+            response_text = (
+                str(getattr(active, "raw_text", "") or "")
+                if active is not None and getattr(active, "kind", "") == "assistant"
+                else ""
+            )
+            self._record_turn_digest(response_text)
+            issues = inspect_assistant_response(response_text)
+            blocking = [issue for issue in issues if issue.kind != ISSUE_TRUNCATED_TOOL_CALL]
+            if issues:
+                self._report_response_issues(issues)
+            if blocking:
+                state = "failed"
+                failure_reason = blocking[0].message
+                code = code or 1
+            if state == "completed" and response_text:
+                if (
+                    known_session_id
+                    and session_id
+                    and session_id != known_session_id
+                ):
+                    self._report_proposal_failure(
+                        "Response rejected",
+                        "Proposal response belongs to a different ACP session; "
+                        "no proposal was created.",
+                        retry=False,
+                    )
+                else:
+                    provenance = ProposalResponseProvenance(
+                        session_id=session_id or self._kilo_session_id,
+                        task_id=self._kilo_task_id,
+                        workspace_root=self._kilo_task_cwd
+                        or str(self.state.workspace.root or ""),
+                        conversation_id=self._ide_session_id or self._kilo_project_id,
+                        response_sha256=response_digest(response_text),
+                    )
+                    if "kali_implementation_plan" in response_text:
+                        self._handle_kilo_plan(
+                            response_text,
+                            session_id,
+                            provenance=provenance,
+                        )
+                    else:
+                        self._handle_kilo_change_proposal(
+                            response_text,
+                            session_id,
+                            provenance=provenance,
+                        )
+            elif stopped:
+                self._set_proposal_lifecycle("cancelled")
+            elif state == "failed":
+                self._set_proposal_lifecycle("failed")
+            else:
+                self._set_proposal_lifecycle("idle")
+        else:
+            self._set_proposal_lifecycle("cancelled" if stopped else "failed")
+        if stopped:
+            self._cancel_coding_task("cancelled by user")
+        elif code != 0 or state == "failed":
+            self._fail_coding_task(failure_reason or "Kilo turn failed")
+        if state == "completed" and response_text:
+            self._append_session_message("assistant", response_text)
+        if state == "completed" and "kali_change_proposal" not in response_text:
+            self._consume_proposal_drafts(session_id)
         self._finalize_kilo_changes(state, failure_reason)
         # Create a checkpoint for this turn's changes (for rollback)
         self._create_turn_checkpoint(state)
@@ -1517,7 +1899,10 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
             )
         self._sync_kilo_session_actions()
         self._maybe_auto_verify(code, stopped)
-        self._maybe_title_session(session_id, shown_title=self._kilo_task_title or self._last_prompt)
+        self._maybe_title_session(
+            session_id,
+            shown_title=self._kilo_task_title or getattr(self, "_last_prompt", ""),
+        )
         self.run_finished.emit()
 
     def _apply_session_title(self, session_id: str, title: str) -> None:
@@ -1533,20 +1918,148 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
 
     @Slot(str)
     def _on_kilo_failed(self, err: str) -> None:
+        if self._kilo_task_belongs_to_other_workspace():
+            self._discard_retired_kilo_turn(
+                str(getattr(self, "_kilo_session_id", "") or "")
+            )
+            return
+        registration_id = str(getattr(self, "_kilo_registration_id", "") or "")
+        if registration_id:
+            try:
+                registry = self._acp_session_registry()
+                self._record_kilo_registry_event("PromptFailed")
+                client = getattr(self, "_kilo_acp_client", None)
+                if client is None or not getattr(client, "connected", False):
+                    registry.mark_process_exit(registration_id, reason=err[:200])
+                else:
+                    registry.invalidate(registration_id, err[:200])
+            except Exception:
+                pass
         self._flush_stream_buffer(final=True)
         self._render_kilo_prompt_without_agent()
         self._set_saved_kilo_session_status(self._kilo_session_id, "failed")
         self._finalize_kilo_changes("failed", err[:200])
         self._pending_kilo_permission = None
         self.approval_card.setVisible(False)
+        self._fail_coding_task(err[:500])
         self.send_btn.setEnabled(True)
         self.cancel_btn.setVisible(False)
         self.cancel_btn.setEnabled(False)
-        self._set_status("Kilo error")
+        self._kilo_last_error = err
+        self._kilo_final_outcome = "failed"
+        timeout_match = re.search(r"timed out \(([a-z_]+)\)", err)
+        self._kilo_timeout_stage = timeout_match.group(1) if timeout_match else ""
+        self._proposal_retry_available = False
+        self._proposal_retry_prompt = ""
+        self._set_proposal_lifecycle(
+            "timeout" if self._kilo_timeout_stage else "failed"
+        )
+        self._set_agent_phase("timed_out" if self._kilo_timeout_stage else "failed")
+        self._set_status("Kilo timeout" if self._kilo_timeout_stage else "Kilo error")
         self._append_html(f"<pre>[error] {_esc(err)}</pre>")
         self._finish_task("Failed", err[:200])
         self._sync_kilo_session_actions()
         self.run_finished.emit()
+
+    def _report_response_issues(self, issues: list[ResponseIssue]) -> None:
+        for issue in issues:
+            self._append_html(
+                f"<pre>[agent response] {_esc(issue.message)}</pre>"
+            )
+            if issue.kind in {"malformed_tool_call", "invalid_tool_arguments", "truncated_tool_call"}:
+                self._kilo_assistant_json_warnings += 1
+                self._kilo_structured_tool_support = "failed (assistant JSON, not executed)"
+        self.activity.emit("warn", "Agent response issue", issues[0].message[:160])
+
+    def _mcp_diagnostics(self) -> dict:
+        root = self.state.workspace.root
+        manager = self._workspace_mcp_manager(root)
+        if manager is None:
+            return {
+                "settings_configured": False,
+                "server_connected": False,
+                "custom_tools_exposed": [],
+                "tool_permission_configured": False,
+                "live_acp_tool_events_verified": False,
+            }
+        try:
+            configs = manager.servers()
+            status = manager.status()
+        except Exception:
+            configs, status = [], {}
+        exposed = self._kilo_mcp_read_only_tools(root)
+        connected = any(value == "connected" for value in status.values())
+        permission_configured = False
+        if root is not None and exposed:
+            try:
+                from aura.integrations.kilo_config import (
+                    KiloConfigManager,
+                    default_project_config_path,
+                )
+
+                agent_cfg = KiloConfigManager(
+                    default_project_config_path(root)
+                ).inspect_local_agent()
+                permission_configured = all(
+                    agent_cfg["tools"].get(name) is True
+                    and agent_cfg["permission"].get(name) == "allow"
+                    for name in exposed
+                )
+            except Exception:
+                permission_configured = False
+        live_verified = str(getattr(self, "_kilo_structured_tool_support", "")).startswith(
+            "verified"
+        )
+        return {
+            "settings_configured": bool(configs),
+            "server_connected": connected,
+            "custom_tools_exposed": exposed,
+            "tool_permission_configured": permission_configured,
+            "live_acp_tool_events_verified": live_verified,
+        }
+
+    def agent_diagnostics(self):
+        active = self._active_assistant
+        response_text = (
+            str(getattr(active, "raw_text", "") or "")
+            if active is not None and getattr(active, "kind", "") == "assistant"
+            else ""
+        )
+        running = self._kilo_worker is not None
+        return build_agent_diagnostics(
+            client=getattr(self, "_kilo_acp_client", None),
+            coordinator=getattr(self.state, "agent_coordinator", None),
+            session_id=self._kilo_session_id,
+            task_title=self._kilo_task_title if running else "",
+            selected_model=self._kilo_model_id(),
+            task_phase=(
+                getattr(self, "_kilo_task_phase", "idle")
+                if running
+                else ("idle" if not getattr(self, "_kilo_task_phase", "") else self._kilo_task_phase)
+            ),
+            prompt_budget=getattr(self, "_kilo_prompt_budget", {}),
+            resource_plan=getattr(self, "_kilo_resource_plan", {}),
+            mcp=self._mcp_diagnostics(),
+            tool_schema_count=getattr(self, "_kilo_tool_schema_count", 0),
+            tool_schema_tokens_estimated=getattr(self, "_kilo_tool_schema_tokens", 0),
+            structured_tool_call_support=getattr(self, "_kilo_structured_tool_support", ""),
+            assistant_json_warning_count=getattr(self, "_kilo_assistant_json_warnings", 0),
+            tool_execution_result=getattr(self, "_kilo_tool_execution_result", ""),
+            permission_decision=getattr(self, "_kilo_last_permission", ""),
+            final_task_outcome=getattr(self, "_kilo_final_outcome", ""),
+            task_started_at=self._task_started if running else None,
+            last_response_text=response_text,
+            pending_permissions=1 if getattr(self, "_pending_kilo_permission", None) is not None else 0,
+            timeout_stage=getattr(self, "_kilo_timeout_stage", ""),
+            last_error=getattr(self, "_kilo_last_error", ""),
+            cancelling=bool(getattr(self, "_cancel_requested", False)),
+        )
+
+    def copy_agent_diagnostics(self) -> str:
+        report = self.agent_diagnostics().report()
+        QApplication.clipboard().setText(report)
+        self._set_status("Agent diagnostics copied")
+        return report
 
     @Slot()
 
@@ -1571,16 +2084,29 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
             )
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        self._kilo_shutting_down = True
+        self._shutdown_git_refresh()
         self._shutdown_kilo_client()
+        self.shutdown_coding_workflow()
+        for worker in (self._symbol_index_worker, self._embedding_worker):
+            cancel = getattr(worker, "cancel", None)
+            if callable(cancel):
+                try:
+                    cancel()
+                except Exception:
+                    pass
         super().closeEvent(event)
 
     def _set_mode_label(self, label: str) -> None:
         """Set the active agent mode, pushing it to Kilo when the mode is known."""
         self._mode_label = label
         combo = getattr(self, "kilo_mode_combo", None)
+        wanted = label.strip().lower()
+        if wanted == "review":
+            wanted = "ask"
         if combo is not None and combo.count() > 0:
             for i in range(combo.count()):
-                if str(combo.itemText(i) or "").strip().lower() == label.strip().lower():
+                if str(combo.itemText(i) or "").strip().lower() == wanted:
                     combo.setCurrentIndex(i)
                     break
         self._update_placeholder()
@@ -1603,7 +2129,7 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
             self._set_status(f"Mode: {label}")
             return True
         if cmd == "/review":
-            self._set_mode_label("Ask")
+            self._set_mode_label("Review")
             self.context_requested.emit("git_diff")
             self.input.setPlainText(arg or "Review the current uncommitted Git diff by severity.")
             return False
@@ -1627,6 +2153,13 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
             self.input.clear()
             self._show_project_memory()
             return True
+        if cmd == "/diagnostics":
+            self.input.clear()
+            report = self.copy_agent_diagnostics()
+            self._append_html(
+                f"<pre style='white-space:pre-wrap'>{_esc(report)}</pre>"
+            )
+            return True
         if cmd == "/forget":
             self.input.clear()
             self._forget_project_memory(arg)
@@ -1648,7 +2181,7 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
         return False
 
     def _show_mcp_status(self, arg: str) -> None:
-        manager = getattr(self.state, "mcp_manager", None)
+        manager = self._workspace_mcp_manager()
         if manager is None:
             self._add_bubble("System", "No MCP manager configured.", kind="tool")
             return
@@ -1723,6 +2256,8 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
         if self._autonomous_enabled():
             full_prompt = _AUTONOMOUS_PREAMBLE + full_prompt
         self._attached_contexts.clear()
+        self._attachment_sources.clear()
+        self._attachment_digests.clear()
         self._rebuild_context_bar()
         if self._kilo_worker is not None or self._kilo_pending_prompt:
             # Queue the message; it will run after the current task finishes.
@@ -1756,7 +2291,11 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
         mode = combo.currentData() if combo is not None else ""
         label = str(MODE_LABELS.get(mode, mode or ""))
         return SimpleNamespace(
-            id=str(getattr(self, "_kilo_session_id", "") or ""),
+            id=str(
+                getattr(self, "_ide_session_id", "")
+                or getattr(self, "_kilo_session_id", "")
+                or ""
+            ),
             mode=SimpleNamespace(label=label),
         )
 
@@ -1765,17 +2304,116 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
 
     def cancel(self) -> None:
         self._cancel_requested = True
+        self._set_agent_phase("cancelling")
+        task_id = str(getattr(self, "_kilo_task_id", "") or "")
+        if task_id:
+            try:
+                service = self._coding_task_service()
+                task = service.get(task_id)
+                if task is not None:
+                    task = service.cancel(task.task_id, "cancelled by user")
+                    self._update_coding_task_label(task.state.value)
+            except Exception:
+                pass
         if self._kilo_worker is not None:
             self._kilo_worker.cancel()
         self._set_status("Cancelling...")
         self.activity.emit("wait", "Cancel requested", "Waiting for Kilo to stop")
 
-    def load_session(self, session_id: str) -> bool:
-        """Stored agent sessions were removed with the in-house runtime.
+    def _append_session_message(self, role: str, content: str, *, meta: dict | None = None) -> None:
+        """Persist one conversation turn to the active agent SessionRecord."""
+        text = str(content or "").strip()
+        if not text:
+            return
+        storage = getattr(self.state, "storage", None)
+        root = getattr(getattr(self.state, "workspace", None), "root", None)
+        if storage is None or root is None:
+            return
+        session_id = self._ensure_ide_session(root, title=text if role == "user" else "")
+        if not session_id:
+            return
+        try:
+            record = storage.load_session(session_id)
+        except Exception:
+            return
+        if record is None:
+            return
+        messages = list(record.messages or [])
+        entry = {"role": role, "content": text}
+        if meta:
+            entry.update(meta)
+        messages.append(entry)
+        record.messages = messages
+        record.mode = "kilo"
+        if role == "user" and (not record.title or record.title == "Kilo chat"):
+            record.title = " ".join(text.split())[:80]
+        try:
+            storage.save_session(record)
+        except Exception:
+            pass
+        self.session_updated.emit(session_id)
 
-        Kilo sessions are resumed through the Kilo session selector instead.
-        """
-        return False
+    def load_session(self, session_id: str) -> bool:
+        """Restore a saved agent session back into the chat feed."""
+        if not session_id or self._kilo_worker is not None:
+            return False
+        storage = getattr(self.state, "storage", None)
+        if storage is None:
+            return False
+        try:
+            record = storage.load_session(session_id)
+        except Exception:
+            return False
+        if record is None:
+            return False
+        messages = [m for m in (record.messages or []) if isinstance(m, dict)]
+        if not messages:
+            return False
+        renderable = any(
+            str(message.get("role", "")).lower() in {"user", "human", "assistant", "ai", "tool"}
+            and bool(self._content_text(message.get("content")).strip())
+            for message in messages
+        )
+        if not renderable:
+            return False
+        self.clear_chat()
+        self._ide_session_id = session_id
+        self._ide_session_root = str(record.workspace_root or "")
+        self._kilo_task_title = str(record.title or "Saved chat")
+        self._kilo_prompt_rendered = True
+        self._dismiss_empty_state()
+        rendered = 0
+        for message in messages:
+            role = str(message.get("role", "")).lower()
+            content = self._content_text(message.get("content"))
+            if not content.strip():
+                continue
+            if role in {"user", "human"}:
+                self._add_bubble("You", content, kind="user")
+            elif role in {"assistant", "ai"}:
+                self._add_bubble("Kilo", content, kind="assistant")
+            elif role == "tool":
+                title = str(message.get("title") or "").strip()
+                detail = str(message.get("detail") or "").strip()
+                if title:
+                    self._add_tool_row(
+                        title,
+                        detail,
+                        ok=bool(message.get("ok", True)),
+                        persist=False,
+                    )
+                else:
+                    self._add_bubble("Tool", content, kind="tool")
+            else:
+                continue
+            rendered += 1
+        if rendered == 0:
+            return False
+        self._update_strip()
+        self._set_status("Session loaded")
+        self.session_updated.emit(session_id)
+        single_shot(self, 0, self._scroll_chat_to_bottom)
+        return True
 
     def _set_status(self, text: str) -> None:
         tip = self._active_model_tooltip()
@@ -1828,11 +2466,15 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
             if on:
                 self._pre_fullscreen_sidebar_visible = stack.isVisible()
                 stack.setVisible(False)
+                if self._pre_fullscreen_sidebar_visible:
+                    self.sidebar_visibility_changed.emit(False)
             else:
                 stack.setVisible(
                     getattr(self, "_pre_fullscreen_sidebar_visible", True)
                     and self.sidebar_toggle.isChecked()
                 )
+                if stack.isVisible():
+                    self.sidebar_visibility_changed.emit(True)
         self.fullscreen_toggled.emit(self._fullscreen)
 
     def _update_strip(self) -> None:
@@ -1858,6 +2500,10 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
         status = self._kilo_discovery_status
         if status is not None and not status.available:
             parts.append("Kilo CLI missing")
+        usage = getattr(self, "_kilo_context_usage", None)
+        if usage and usage[1] > 0:
+            used, size = usage
+            parts.append(f"ctx {used / 1000:.1f}k/{size / 1000:.0f}k")
         text = str(getattr(self, "_status_text", "") or "")
         low = text.lower()
         if text and low != "ready" and not low.startswith("kilo ") and not low.startswith("checking kilo"):
@@ -1882,9 +2528,40 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
         # This would need integration with the checkpoint manager
 
     # -- streaming indicator (D5/G9) --------------------------------------
+    def _streaming_status_text(self) -> str:
+        labels = {
+            "connecting": "Connecting to Kilo",
+            "initializing": "Initializing Kilo",
+            "preparing_session": "Preparing Kilo session",
+            "selecting_model": "Selecting model",
+            "selecting_mode": "Selecting mode",
+            "loading_model": "Loading model",
+            "preparing_context": "Preparing context",
+            "waiting_for_first_response": "Waiting for first response",
+            "generating": "Generating",
+            "executing_tool": "Executing tool",
+            "waiting_for_permission": "Waiting for permission",
+            "recovering_session": "Recovering session",
+            "cancelling": "Cancelling",
+        }
+        phase = str(getattr(self, "_kilo_task_phase", "") or "")
+        if phase in {"", "idle"}:
+            if self._task_started is None:
+                return "Kilo is working…"
+            base = "Kilo is working"
+        else:
+            base = labels.get(phase, "Kilo is working")
+        dots = "." * ((int(getattr(self, "_streaming_dots", 0)) % 3) + 1)
+        if self._task_started is None:
+            return base + dots
+        elapsed = max(0, int(time.monotonic() - self._task_started))
+        duration = f"{elapsed // 60}m {elapsed % 60:02d}s" if elapsed >= 60 else f"{elapsed}s"
+        return f"{base}{dots}  {duration}"
+
     def _show_streaming_indicator(self) -> None:
         self._hide_streaming_indicator()
-        label = QLabel("Kilo is working…")
+        self._streaming_dots = 0
+        label = QLabel(self._streaming_status_text())
         label.setObjectName("kali-streaming-label")
         idx = -1
         if self._active_assistant is not None:
@@ -1892,13 +2569,26 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
         pos = idx + 1 if idx >= 0 else max(0, self.chat_layout.count() - 1)
         self.chat_layout.insertWidget(pos, label)
         self._streaming_label = label
-        QTimer.singleShot(0, self._scroll_chat_to_bottom)
+
+        def _pulse() -> None:
+            current = getattr(self, "_streaming_label", None)
+            if current is None:
+                return
+            self._streaming_dots = (self._streaming_dots + 1) % 3
+            current.setText(self._streaming_status_text())
+
+        timer = QTimer(self)
+        timer.setInterval(420)
+        timer.timeout.connect(_pulse)
+        timer.start()
+        self._streaming_pulse_timer = timer
+        single_shot(self, 0, self._scroll_chat_to_bottom)
 
     def _update_route_chip(self) -> None:
         """Agent pill: active backend, locality dot, and the hidden chip."""
         chip = getattr(self, "route_chip", None)
         agent_btn = getattr(self, "agent_btn", None)
-        text, state, pill = "KILO · agent", "warn", "Kilo CLI  ▾"
+        text, state, pill = "KILO · agent", "warn", "Kilo CLI"
         if chip is not None:
             chip.setText(text)
             chip.setProperty("state", state)
@@ -1914,17 +2604,16 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
         self._update_strip()
 
     def _update_placeholder(self) -> None:
-        """Dynamic composer placeholder: model, agent and mode (Kilo parity)."""
+        """Dynamic composer placeholder: short, model-aware call to action."""
         if not hasattr(self, "input"):
             return
         model = str(self.kilo_model.currentText() or "").strip()
         if not model or model == "default model":
             model = "KALI"
-        agent = "Kilo CLI"
-        mode = self._mode_label
-        self.input.setPlaceholderText(
-            f"Ask {model} ({agent} · {mode}) — @ files, / commands, Enter to send"
-        )
+        model = model.split("·")[-1].strip() or model
+        if len(model) > 24:
+            model = model[:21].rstrip() + "…"
+        self.input.setPlaceholderText(f"Ask {model} to build, fix, or explain…")
 
     def _attach_dropped_files(self, paths: list) -> None:
         """Attach files dropped onto the composer (D4 drag-and-drop)."""
@@ -1933,6 +2622,379 @@ class ChatPanel(ChatPanelKiloMixin, ChatPanelUIMixin, QWidget):
         self._update_strip()
 
     # -- transcript ----------------------------------------------------
+
+    def _change_set_service(self):
+        service = getattr(self.state, "change_set_service", None)
+        if service is None:
+            proposal_service = getattr(self.state, "change_proposal_service", None)
+            if proposal_service is not None:
+                service = getattr(
+                    getattr(proposal_service, "application_boundary", None),
+                    "change_set_service",
+                    None,
+                )
+        return service
+
+    def _set_proposal_lifecycle(self, state: str, *, status_text: str = "") -> None:
+        self._proposal_lifecycle_state = state
+        if status_text:
+            self._set_status(status_text)
+
+    def _coding_task_service(self):
+        service = getattr(self.state, "coding_task_service", None)
+        if service is None:
+            from aura.core.coding_tasks import CodingTaskService
+
+            service = CodingTaskService()
+            self.state.coding_task_service = service
+        return service
+
+    def _coding_plan_service(self):
+        service = getattr(self.state, "coding_plan_service", None)
+        if service is None:
+            from aura.core.coding_plans import CodingPlanService
+
+            service = CodingPlanService()
+            self.state.coding_plan_service = service
+        return service
+
+    def _coding_task_label(self, state: str) -> str:
+        return {
+            "created": "Preparing coding task…",
+            "queued": "Queued",
+            "inspecting": "Inspecting workspace",
+            "planning": "Analyzing request",
+            "plan_generating": "Preparing implementation plan",
+            "plan_validating": "Validating plan",
+            "waiting_for_plan_review": "Waiting for your plan review",
+            "plan_accepted": "Plan accepted",
+            "plan_rejected": "Plan rejected",
+            "plan_revision_requested": "Plan revision requested",
+            "generating_changes": "Generating code proposal",
+            "validating_proposal": "Validating proposal",
+            "waiting_for_review": "Waiting for your review",
+            "waiting_for_approval": "Waiting for your review",
+            "applying": "Applying approved changes",
+            "verifying": "Verifying changes",
+            "completed": "Completed",
+            "rejected": "Rejected",
+            "cancelled": "Cancelled",
+            "failed": "Failed",
+            "recovery_required": "Recovery required",
+        }.get(str(state or ""), "")
+
+    def _update_coding_task_label(self, state: str) -> None:
+        label = getattr(self, "coding_task_label", None)
+        if label is None:
+            return
+        text = self._coding_task_label(state)
+        label.setText(text)
+        label.setVisible(bool(text) and self.task_card.isVisible())
+
+    def _advance_coding_task(
+        self,
+        state: str,
+        *,
+        workspace_root: str | None = None,
+        reason: str = "",
+        allow_create: bool = False,
+    ):
+        from aura.core.coding_tasks import (
+            CodingTaskState,
+            CodingTaskWorkspaceMismatch,
+        )
+
+        task_id = str(getattr(self, "_kilo_task_id", "") or "")
+        if not task_id:
+            return None
+        service = self._coding_task_service()
+        task = service.get(task_id)
+        if task is None:
+            if not allow_create:
+                return None
+            root = workspace_root or str(self.state.workspace.root or "")
+            if not root:
+                return None
+            task = service.create_task(
+                task_id=task_id,
+                workspace_root=root,
+                conversation_id=str(
+                    getattr(self, "_ide_session_id", "")
+                    or getattr(self, "_kilo_project_id", "")
+                    or ""
+                ),
+                session_id=str(getattr(self, "_kilo_session_id", "") or ""),
+                title=str(getattr(self, "_kilo_task_title", "") or ""),
+                request_summary=str(getattr(self, "_last_prompt", "") or ""),
+            )
+        try:
+            task = service.transition(
+                task.task_id,
+                CodingTaskState(state),
+                workspace_root=workspace_root,
+                reason=reason,
+            )
+        except (CodingTaskWorkspaceMismatch, Exception):
+            return task
+        self._update_coding_task_label(task.state.value)
+        return task
+
+    def _ensure_coding_task_validating(self, workspace_root: str):
+        from aura.core.coding_tasks import CodingTaskState
+
+        task_id = str(getattr(self, "_kilo_task_id", "") or "")
+        service = self._coding_task_service()
+        task = service.get(task_id) if task_id else None
+        if task is None:
+            if not task_id or not workspace_root:
+                return None
+            task = service.create_task(
+                task_id=task_id,
+                workspace_root=workspace_root,
+                conversation_id=str(
+                    getattr(self, "_ide_session_id", "")
+                    or getattr(self, "_kilo_project_id", "")
+                    or ""
+                ),
+                session_id=str(getattr(self, "_kilo_session_id", "") or ""),
+                title=str(getattr(self, "_kilo_task_title", "") or ""),
+                request_summary=str(getattr(self, "_last_prompt", "") or ""),
+            )
+        chain = (
+            CodingTaskState.CREATED,
+            CodingTaskState.QUEUED,
+            CodingTaskState.INSPECTING,
+            CodingTaskState.PLANNING,
+            CodingTaskState.GENERATING_CHANGES,
+            CodingTaskState.VALIDATING_PROPOSAL,
+        )
+        try:
+            while task.state in chain:
+                index = chain.index(task.state)
+                if index >= len(chain) - 1:
+                    break
+                task = service.transition(
+                    task.task_id,
+                    chain[index + 1],
+                    workspace_root=workspace_root,
+                )
+            if task.state is CodingTaskState.PLAN_ACCEPTED:
+                task = service.transition(
+                    task.task_id,
+                    CodingTaskState.GENERATING_CHANGES,
+                    workspace_root=workspace_root,
+                )
+                task = service.transition(
+                    task.task_id,
+                    CodingTaskState.VALIDATING_PROPOSAL,
+                    workspace_root=workspace_root,
+                )
+            self._update_coding_task_label(task.state.value)
+        except Exception:
+            pass
+        return task
+
+    def _cancel_coding_task(self, reason: str) -> None:
+        task_id = str(getattr(self, "_kilo_task_id", "") or "")
+        if not task_id:
+            return
+        try:
+            service = self._coding_task_service()
+            task = service.get(task_id)
+            if task is not None:
+                task = service.cancel(task.task_id, reason)
+                self._update_coding_task_label(task.state.value)
+        except Exception:
+            pass
+
+    def _fail_coding_task(self, reason: str) -> None:
+        task_id = str(getattr(self, "_kilo_task_id", "") or "")
+        if not task_id:
+            return
+        try:
+            service = self._coding_task_service()
+            task = service.get(task_id)
+            if task is not None:
+                task = service.fail(task.task_id, reason)
+                self._update_coding_task_label(task.state.value)
+        except Exception:
+            pass
+
+    def _workspace_root_text(self) -> str:
+        workspace = getattr(self.state, "workspace", None)
+        root = getattr(workspace, "root", None)
+        return str(root) if root is not None else ""
+
+    def _kilo_task_belongs_to_other_workspace(self) -> bool:
+        """True when the tracked Kilo turn or worker belongs to another workspace."""
+        worker = getattr(self, "_kilo_worker", None)
+        retired = getattr(self, "_kilo_retired_worker", None)
+        if worker is not None and retired is worker:
+            return True
+        if retired is None:
+            return False
+        # The retired worker has been cleaned up; a late callback can still be
+        # matched to it by comparing the task workspace with the current root.
+        task_cwd = str(getattr(self, "_kilo_task_cwd", "") or "").strip()
+        root = self._workspace_root_text().strip()
+        if not task_cwd or not root:
+            return False
+        try:
+            return Path(task_cwd).resolve() != Path(root).resolve()
+        except OSError:
+            return task_cwd != root
+
+    def _discard_retired_kilo_turn(self, session_id: str = "") -> None:
+        """Finish UI bookkeeping for a Kilo turn retired by a workspace switch."""
+        try:
+            self._flush_stream_buffer(final=True)
+        except Exception:
+            pass
+        try:
+            self._timer.stop()
+        except Exception:
+            pass
+        try:
+            self._hide_streaming_indicator()
+        except Exception:
+            pass
+        self._pending_kilo_permission = None
+        try:
+            self.approval_card.setVisible(False)
+            self._kilo_approval_bar.setVisible(False)
+            self.cancel_btn.setVisible(False)
+            self.cancel_btn.setEnabled(False)
+            self.send_btn.setEnabled(True)
+        except Exception:
+            pass
+        if session_id:
+            self._set_saved_kilo_session_status(session_id, "cancelled")
+        registration_id = str(getattr(self, "_kilo_registration_id", "") or "")
+        if registration_id:
+            try:
+                self._acp_session_registry().mark_prompt_completed(
+                    registration_id, cancelled=True
+                )
+            except Exception:
+                pass
+        self._set_agent_phase("cancelled")
+        self._set_status("Workspace changed — previous task cancelled")
+        self.run_finished.emit()
+
+    def _on_workspace_changed_coding_tasks(self, root: object) -> None:
+        new_root = str(root or "").strip()
+        worker = getattr(self, "_kilo_worker", None)
+        if worker is not None:
+            # Retire the in-flight turn from the previous workspace: cancel it
+            # and make sure no late event can touch the new workspace's chat.
+            self._kilo_retired_worker = worker
+            try:
+                worker.cancel()
+            except Exception:
+                pass
+            try:
+                task_id = str(getattr(self, "_kilo_task_id", "") or "")
+                if task_id:
+                    service = self._coding_task_service()
+                    task = service.get(task_id)
+                    if task is not None and task.state.value not in {
+                        "cancelled",
+                        "failed",
+                        "completed",
+                    }:
+                        service.cancel(task.task_id, "workspace changed")
+            except Exception:
+                pass
+        else:
+            self._kilo_retired_worker = None
+
+        # Prompts and attached context composed for the old workspace must not leak.
+        try:
+            self._session_digest_turns = []
+            self._kilo_queue.clear()
+            self._update_queue_label()
+        except Exception:
+            pass
+        try:
+            self.clear_contexts()
+        except Exception:
+            pass
+        self._kilo_pending_prompt = ""
+        self._kilo_connect_pending = None
+        self._pending_kilo_permission = None
+        try:
+            self.approval_card.setVisible(False)
+            self._kilo_approval_bar.setVisible(False)
+        except Exception:
+            pass
+        if worker is None:
+            self.task_card.setVisible(False)
+            self._kilo_task_id = ""
+            self._kilo_task_cwd = ""
+            self._kilo_task_title = ""
+            self._kilo_registration_id = ""
+            self._kilo_files_inspected = []
+            try:
+                self._set_agent_phase("idle")
+                self._set_status("Ready")
+            except Exception:
+                pass
+
+        # Invalidate the previous workspace's chat-to-ACP session association.
+        self._kilo_session_id = ""
+        self._kilo_session_cwd = ""
+        self._kilo_resume_selected = False
+        try:
+            self._refresh_kilo_session_choices("")
+        except Exception:
+            pass
+        try:
+            self._sync_kilo_session_actions()
+        except Exception:
+            pass
+
+        try:
+            self._acp_session_registry().invalidate_for_workspace_change(new_root)
+        except Exception:
+            pass
+        try:
+            coordinator = getattr(self.state, "agent_coordinator", None)
+            if coordinator is not None:
+                coordinator.invalidate_workspace_switch(new_root)
+        except Exception:
+            pass
+        try:
+            self._coding_task_service().invalidate_workspace_change(new_root)
+            self._coding_plan_service().invalidate_workspace_change(new_root)
+            change_sets = getattr(self.state, "change_set_service", None)
+            invalidate_change_sets = getattr(
+                change_sets, "invalidate_workspace_change", None
+            )
+            if callable(invalidate_change_sets):
+                invalidate_change_sets(new_root)
+            task_id = str(getattr(self, "_kilo_task_id", "") or "")
+            task = self._coding_task_service().get(task_id) if task_id else None
+            if task is not None:
+                self._update_coding_task_label(task.state.value)
+                plan = self._coding_plan_service().current_for_task(task.task_id)
+                if plan is not None:
+                    self._refresh_plan_card(plan)
+        except Exception:
+            pass
+
+    def _sync_coding_task_from_change_set(self, change_set) -> None:
+        service = self._coding_task_service()
+        change_set_id = str(getattr(change_set, "change_set_id", "") or "")
+        try:
+            self._coding_plan_service().sync_steps_from_change_set(change_set)
+        except Exception:
+            pass
+        try:
+            task = service.sync_from_change_set(change_set)
+        except Exception:
+            task = service.get_by_change_set(change_set_id)
+        if task is not None and task.task_id == str(getattr(self, "_kilo_task_id", "") or ""):
+            self._update_coding_task_label(task.state.value)
 
     def _append_html(self, html: str) -> None:
         # Compatibility path for Kilo/legacy rich fragments: render as plain text bubble.

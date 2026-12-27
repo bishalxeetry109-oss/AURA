@@ -1,41 +1,70 @@
 """ChatPanel agent/session mixin: Kilo task runs, background agents, verify loops."""
 from __future__ import annotations
 
-import re
 import sqlite3
-import threading
 import time
 import uuid
 from pathlib import Path
 
 from aura.core.targeted_tests import derive_targeted_tests, targeted_pytest_command
-from aura.core.verify_loop import compact_failures, failure_signature, git_changed_paths, next_verify_action
+from aura.core.verify_loop import (
+    compact_failures,
+    failure_signature,
+    git_changed_paths,
+    model_check_failure,
+    next_verify_action,
+)
 from aura.integrations.git import GitAdapter
-from aura.integrations.kilo_acp import ACPEvent, ACPOption, KiloACPClient, PermissionRequest
-from aura.integrations.kilo_cli import KiloStatus
-from aura.integrations.kilo_config import KiloConfigManager, default_project_config_path
-from aura.storage.checkpoints import CheckpointManager
-from aura.storage.db import SessionRecord, TaskRecord
+from aura.integrations.kilo_acp import ACPEvent, ACPOption, PermissionRequest
+from aura.storage.db import SessionRecord
 from aura.ui.qt import (
-    QInputDialog,
     QMessageBox,
     QThreadPool,
     Slot,
 )
-from aura.ui.widgets.chat_cards import _BackgroundAgentCard
-from aura.ui.widgets.chat_composer import _AUTONOMOUS_PREAMBLE
 from aura.ui.widgets.chat_panel_ui import (  # shared helpers
     _esc,
 )
 from aura.ui.widgets.chat_workers import (
     KiloDiscoveryWorker,
-    KiloWorker,
-    _BackgroundAgentWorker,
     _EmbeddingIndexWorker,
     _KiloControlWorker,
     _SymbolIndexWorker,
     _VerifyWorker,
 )
+
+_DETACHED_WORKERS: set[object] = set()
+
+# How long a cached /api/tags model list is trusted before re-checking Ollama.
+
+# Minimal IDE toolset for the compact local agent when the lean profile is on.
+_LEAN_LOCAL_TOOL_NAMES = frozenset(
+    {
+        "ide_read_file",
+        "ide_list_files",
+        "ide_search_code",
+        "ide_git_diff",
+        "ide_git_status",
+    }
+)
+
+
+def _detach_running_worker(worker: object) -> None:
+    try:
+        worker.setParent(None)
+    except RuntimeError:
+        return
+    _DETACHED_WORKERS.add(worker)
+
+    def _release(w=worker) -> None:
+        _DETACHED_WORKERS.discard(w)
+
+    try:
+        worker.finished.connect(_release)
+        if worker.isFinished():
+            _release()
+    except (AttributeError, RuntimeError):
+        _DETACHED_WORKERS.discard(worker)
 
 
 class ChatPanelKiloMixin:
@@ -51,6 +80,47 @@ class ChatPanelKiloMixin:
                 "workspace", "Inspect the project structure, run the relevant test suite, and diagnose any failures."
             ),
             "refactor_docs": ("active_file", "Suggest clean refactors and add clear docstrings for the attached file."),
+            "explain_selection": (
+                "editor_context",
+                "Explain the selected code in detail. Cover its purpose, control flow, "
+                "inputs, outputs, side effects, and assumptions.",
+            ),
+            "refactor_selection": (
+                "editor_context",
+                "Refactor the selected code for clarity, safety, and maintainability without "
+                "changing its public behavior. Show the replacement.",
+            ),
+            "fix_error": (
+                "diagnostics",
+                "Diagnose the current editor diagnostics using the attached surrounding "
+                "code, then propose a minimal fix.",
+            ),
+            "generate_tests": (
+                "editor_context",
+                "Generate focused unit tests for the attached editor context using the "
+                "project's test framework.",
+            ),
+            "review_current_file": (
+                "editor_context",
+                "Review the current file for correctness bugs, edge cases, security issues, "
+                "and maintainability problems. Reference concrete lines.",
+            ),
+            "add_documentation": (
+                "editor_context",
+                "Add clear docstrings and documentation for the attached editor context "
+                "without changing runtime behavior.",
+            ),
+            "optimize_function": (
+                "editor_context",
+                "Optimize the current function for performance and allocation pressure "
+                "while preserving behavior.",
+            ),
+            "propose_fix": (
+                "editor_context",
+                "Investigate the attached editor context and propose a corrected version "
+                "with file/line references and suggested tests. Do not modify files; "
+                "return the proposal for review only.",
+            ),
         }
         ctx_kind, text = prompts.get(kind, ("", ""))
         if ctx_kind:
@@ -73,6 +143,7 @@ class ChatPanelKiloMixin:
             self.model_selected.emit(model_id)
         self.status_label.setToolTip(self._active_model_tooltip())
         self._update_placeholder()
+        self._refresh_model_compat_chip()
     def set_runtime_models(self, models: list[str]) -> None:
         """Populate the quick runtime model switcher without dropping active config."""
         if not hasattr(self, "runtime_model_combo"):
@@ -98,6 +169,7 @@ class ChatPanelKiloMixin:
             if idx >= 0:
                 self.runtime_model_combo.setCurrentIndex(idx)
         self.runtime_model_combo.blockSignals(False)
+        self._refresh_model_compat_chip()
     def _commit_agent_changes(self) -> None:
         """Stage and commit all agent change-tracker records."""
         root = self.state.workspace.root
@@ -164,8 +236,14 @@ class ChatPanelKiloMixin:
         if hasattr(self, "runtime_model_combo"):
             self.runtime_model_combo.setVisible(False)
         if hasattr(self, "params_btn"):
-            self.params_btn.setVisible(False)
-            self._params_bar.setVisible(False)
+            # Temperature/context/keep-alive write into the project Kilo config
+            # for the next local task, so the parameter bar stays available.
+            self.params_btn.setVisible(True)
+            self._params_bar.setVisible(self.params_btn.isChecked())
+        if hasattr(self, "tools_enabled_chk"):
+            self.tools_enabled_chk.setVisible(False)
+        if hasattr(self, "lean_tools_chk"):
+            self.lean_tools_chk.setVisible(True)
         self._update_route_chip()
         self._update_placeholder()
         self._refresh_kilo_session_choices()
@@ -193,7 +271,14 @@ class ChatPanelKiloMixin:
         if pending is None:
             return
         text, status, display_title, deferred = pending
-        self._start_kilo_task(text, status, display_title=display_title, deferred=deferred)
+        # Config and client were already prepared for this send; re-writing
+        # them now trips Kilo's own config normalisation and needlessly
+        # discards the freshly connected client.
+        self._kilo_skip_config_sync = True
+        try:
+            self._start_kilo_task(text, status, display_title=display_title, deferred=deferred)
+        finally:
+            self._kilo_skip_config_sync = False
 
     @Slot(str)
     def _on_kilo_connect_failed(self, err: str) -> None:
@@ -201,6 +286,8 @@ class ChatPanelKiloMixin:
         pending = self._kilo_connect_pending
         self._kilo_connect_pending = None
         self._kilo_acp_client = None
+        self._release_coordinator_task(state="failed")
+        self._kilo_task_id = ""
         self.send_btn.setEnabled(True)
         self.cancel_btn.setVisible(False)
         self.cancel_btn.setEnabled(False)
@@ -216,132 +303,6 @@ class ChatPanelKiloMixin:
     @Slot()
     def _cleanup_kilo_discovery(self) -> None:
         self._kilo_discovery_worker = None
-    def _ollama_base_url(self) -> str:
-        config = getattr(self.state.model_manager, "config", None)
-        ai = getattr(config, "ai", None)
-        base = str(getattr(ai, "base_url", "") or "").strip() or "http://127.0.0.1:11434"
-        base = base.rstrip("/")
-        if base.lower().endswith("/v1"):
-            base = base[:-3].rstrip("/")
-        return base or "http://127.0.0.1:11434"
-    def _ollama_v1_base_url(self) -> str:
-        return self._ollama_base_url().rstrip("/") + "/v1"
-    def _ollama_keep_alive(self, model: str) -> None:
-        """Ask Ollama to keep ``model`` resident for an hour. Best-effort."""
-        try:
-            import httpx
-
-            with httpx.Client(base_url=self._ollama_base_url(), timeout=5.0) as client:
-                client.post(
-                    "/api/generate",
-                    json={"model": model, "prompt": "", "keep_alive": "1h"},
-                )
-        except Exception:
-            pass
-    def _probe_ollama_models(self, wanted: str) -> None:
-        """Fetch /api/tags off the GUI thread and report via _ollama_probe_done."""
-        try:
-            import httpx
-
-            with httpx.Client(base_url=self._ollama_base_url(), timeout=3.0) as client:
-                resp = client.get("/api/tags")
-                resp.raise_for_status()
-                names = {
-                    str(m.get("name"))
-                    for m in (resp.json() or {}).get("models", [])
-                    if isinstance(m, dict) and m.get("name")
-                }
-            self._ollama_probe_done.emit(wanted, names)
-        except Exception as exc:
-            self._ollama_probe_done.emit(wanted, exc)
-    @Slot(str, object)
-    def _on_ollama_probe_done(self, wanted: str, result: object) -> None:
-        self._kilo_ollama_probe_pending = False
-        payload = self._kilo_ollama_probe_payload
-        self._kilo_ollama_probe_payload = None
-        if payload is None:
-            return
-        text, status, display_title, deferred = payload
-        shown_title = (display_title or text).strip()
-        if isinstance(result, Exception):
-            self._append_html(
-                f"<pre style='color:{self._tokens['error']}'>"
-                f"Cannot reach local Ollama at {_esc(self._ollama_base_url())}. "
-                f"Start Ollama (`ollama serve`) before using a local Kilo model. {_esc(str(result))}</pre>"
-            )
-            self._record_kilo_error(f"Ollama unreachable: {result}")
-            self._set_status("Ollama unavailable")
-            self.input.setPlainText(shown_title)
-            self.send_btn.setEnabled(True)
-            return
-        names = {str(n).strip().lower() for n in result}
-        self._kilo_ollama_model_names = names
-        if wanted.strip().lower() not in names:
-            self._append_html(
-                f"<pre style='color:{self._tokens['error']}'>"
-                f"Local Ollama model '{_esc(wanted)}' is not installed. "
-                f"Run `ollama pull {_esc(wanted)}` or pick an installed model.</pre>"
-            )
-            self._record_kilo_error(f"Ollama model not installed: {wanted}")
-            self._set_status("Ollama model missing")
-            self.input.setPlainText(shown_title)
-            self.send_btn.setEnabled(True)
-            return
-        self._start_kilo_task(text, status, display_title=display_title, deferred=deferred)
-    def _write_kilo_ollama_config(self, root: Path, model_id: str) -> str:
-        """Write/update project Kilo config for a local Ollama model."""
-        if not model_id.startswith("ollama/"):
-            return ""
-        model_name = model_id.removeprefix("ollama/")
-        config_path = default_project_config_path(root)
-        manager = KiloConfigManager(config_path)
-        allow_sidecar = config_path.suffix.lower() == ".jsonc"
-        config = getattr(self.state.model_manager, "config", None)
-        ai = getattr(config, "ai", None)
-        context = int(getattr(ai, "ollama_context_tokens", 32768) or 32768)
-        output = int(getattr(ai, "ollama_output_tokens", 8192) or 8192)
-        keep_alive = str(getattr(ai, "ollama_keep_alive", "30m") or "30m")
-        change = manager.ensure_local_ollama(
-            model=model_name,
-            small_model=model_name,
-            base_url=self._ollama_v1_base_url(),
-            context=context,
-            output=output,
-            tool_call=True,
-            keep_alive=keep_alive,
-            allow_sidecar_for_jsonc=allow_sidecar,
-        )
-        if change.changed:
-            note = f"Configured Kilo Ollama model in {change.path.name}"
-            if change.warnings:
-                note += " (" + "; ".join(change.warnings) + ")"
-            return note
-        return ""
-    def _ensure_kilo_ollama_config(self, root: Path, model_id: str) -> str:
-        """Check project Kilo config for the selected local Ollama model.
-
-        Safety: does not write config automatically. User must apply changes from
-        Local Models / Model Settings.
-        """
-        if not model_id.startswith("ollama/"):
-            return ""
-        model_name = model_id.removeprefix("ollama/")
-        config_path = default_project_config_path(root)
-        manager = KiloConfigManager(config_path)
-        try:
-            state = manager.inspect_local_ollama()
-        except Exception:
-            state = {}
-        expected_model = f"ollama/{model_name}"
-        expected_base = self._ollama_v1_base_url().rstrip("/")
-        actual_model = str(state.get("model") or "")
-        actual_base = str(state.get("base_url") or "").rstrip("/")
-        if actual_model == expected_model and actual_base == expected_base:
-            return ""
-        return (
-            f"Local Ollama model selected ({expected_model}) but Kilo config is not configured for it. "
-            f"Use Local Models > Apply to Kilo config (target: {config_path.name})."
-        )
     def _select_kilo_session_by_id(self, session_id: str) -> None:
         idx = self.kilo_session_combo.findData(session_id)
         if idx >= 0:
@@ -432,268 +393,25 @@ class ChatPanelKiloMixin:
             self._embedding_worker = worker
             QThreadPool.globalInstance().start(worker)
         return self._embedding_cache
-    def _start_kilo_task(
-        self,
-        text: str,
-        status: KiloStatus,
-        *,
-        display_title: str | None = None,
-        deferred: object | None = None,
-    ) -> None:
-        shown_title = (display_title or text).strip()
-        self._last_prompt = shown_title
-        if not status.available:
-            self._set_status("Kilo unavailable")
-            self._append_html(
-                f"<b>Kilo</b><br><pre>{_esc(status.error or 'Kilo CLI could not start.')}"
-                "\nInstall or repair Kilo, then retry. KALI does not install or sign in to Kilo.</pre>"
-            )
-            self.input.setPlainText(shown_title)
-            self.send_btn.setEnabled(True)
-            return
+    def _kilo_model_capability_record(self, selected_model: str):
+        from aura.ai.model_capabilities import ModelCapabilityStore, resolve_capability_state
 
-        selected_model = self._kilo_model_id()
-        if selected_model.startswith("ollama/"):
-            wanted = selected_model.removeprefix("ollama/")
-            known = {n.strip().lower() for n in self._kilo_ollama_model_names}
-            if wanted.strip().lower() not in known:
-                # Cache miss: probe /api/tags off the GUI thread, then resume
-                # this send from _on_ollama_probe_done.
-                if self._kilo_ollama_probe_pending:
-                    self.input.setPlainText(shown_title)
-                    self._set_status("Checking Ollama models...")
-                    return
-                self._kilo_ollama_probe_pending = True
-                self._kilo_ollama_probe_payload = (text, status, display_title, deferred)
-                self.input.clear()
-                self.send_btn.setEnabled(False)
-                self._set_status("Checking Ollama models...")
-                threading.Thread(
-                    target=self._probe_ollama_models,
-                    args=(wanted,),
-                    daemon=True,
-                    name="ollama-model-probe",
-                ).start()
-                return
-            # Keep the model resident so mid-task eviction can't force a
-            # multi-second reload. Fire-and-forget: never block the send path.
-            threading.Thread(
-                target=self._ollama_keep_alive,
-                args=(wanted,),
-                daemon=True,
-                name="ollama-keep-alive",
-            ).start()
-        root = self.state.workspace.root
-        if root is None:
-            # Kilo always runs against a working directory, so without one the
-            # turn cannot start. Say so in the transcript instead of returning
-            # silently, and put the prompt back so the text is not lost.
-            self._append_html(
-                f"<i style='color:{self._tokens['warning']}'>No project is open, so there is no "
-                "working directory for Kilo to run in. Open a folder first "
-                "(the folder button in the sidebar), then send this message again. "
-                "Nothing was sent.</i><br>"
-            )
-            self.input.setPlainText(shown_title)
-            self.send_btn.setEnabled(True)
-            self._set_status("Open a project first")
-            return
-        project_id = ""
-        if self.state.storage is not None:
-            try:
-                project_id = self.state.storage.get_or_create_project_id(str(root))
-            except (OSError, sqlite3.Error):
-                project_id = ""
-        self._kilo_project_id = project_id
-        use_legacy = not status.acp_supported
-        if use_legacy:
-            answer = QMessageBox.warning(
-                self,
-                "ACP is unavailable",
-                f"Kilo {status.version} does not expose ACP. Continue with the legacy text runner?\n\n"
-                "Legacy mode cannot show structured tool events or route per-action ACP permission "
-                "requests through KALI. Kilo still runs with its own process permissions.",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if answer != QMessageBox.StandardButton.Yes:
-                self.input.setPlainText(shown_title)
-                return
-            self._kilo_session_id = ""
-            self._kilo_session_cwd = ""
-            self._kilo_resume_selected = False
-            self.kilo_session_combo.setCurrentIndex(0)
-        if self.kilo_auto_approve.isChecked() and not getattr(self, "_auto_approve_warned", False):
-            self._auto_approve_warned = True
-            self._append_html(
-                "<i style='color:#e0a300'>auto-approve enabled: Kilo will run file and command tools "
-                "without per-action approval. Working directory: "
-                f"{_esc(str(root))}.</i><br>"
-            )
-        self._kilo_task_id = uuid.uuid4().hex[:12]
-        ide_session_id = self._ensure_ide_session(root, title=shown_title)
-        if self.state.storage is not None and ide_session_id:
-            now = time.time()
-            self.state.storage.save_task(
-                TaskRecord(
-                    id=self._kilo_task_id,
-                    session_id=ide_session_id,
-                    workspace_root=str(root),
-                    title=shown_title[:200],
-                    description=text,
-                    state="running",
-                    mode="kilo",
-                    started_at=now,
-                    updated_at=now,
-                )
-            )
-        self._change_tracker.start_task(
-            root,
-            task_id=self._kilo_task_id,
-            kilo_session_id=self._kilo_session_id,
-            project_id=project_id,
+        clean = selected_model.removeprefix("ollama/")
+        cap = ModelCapabilityStore().get(clean, "ollama")
+        return cap, resolve_capability_state(cap)
+
+    def _acknowledge_local_model_tools(self, warning: str, shown_title: str) -> bool:
+        answer = QMessageBox.warning(
+            self,
+            "Model not verified for tool calling",
+            f"{warning}\n\n"
+            "Tool-dependent tasks need a model verified for structured tool calling. "
+            "Use this model anyway for this task?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
         )
-        if self._kilo_session_root != str(root):
-            self._refresh_kilo_session_choices()
-        self.input.clear()
-        self.plan_card.setVisible(False)
-        self._active_thought = None
-        self._active_assistant = None
-        self._active_trace = None
-        self._active_fanout = None
-        self._verification_gate = None
-        self._checkpoint_bar = None
-        self._tool_cards = {}
-        self._tool_terminal = set()
-        if use_legacy:
-            self._hide_streaming_indicator()
-        else:
-            # Optimistic placeholder: "Kilo is working…" row on frame 1 while
-            # the ACP session spins up, before the first event arrives.
-            self._show_streaming_indicator()
-        self.task_card.setVisible(True)
-        self._cancel_requested = False
-        self.task_title.setText(shown_title)
-        self.task_state.setText("Running")
-        self.task_state.setProperty("state", "busy")
-        self.task_state.style().unpolish(self.task_state)
-        self.task_state.style().polish(self.task_state)
-        self._task_started = time.monotonic()
-        self.task_meta.setText("0s")
-        self._timer.start()
-        self._kilo_tool_titles.clear()
-        self._kilo_task_cwd = str(root)
-        self._kilo_task_title = shown_title
-        self._kilo_replay_agent_open = False
-        self._kilo_replay_user_open = False
-        self._kilo_prompt_rendered = False
-        if use_legacy:
-            self._append_html(
-                f"<b>You</b><br><pre style='white-space:pre-wrap'>{_esc(shown_title)}</pre>"
-            )
-            self._kilo_prompt_rendered = True
-        interface = "Kilo CLI (legacy text)" if use_legacy else "Kilo ACP"
-        self._append_html(
-            f"<b>{interface}</b> v{_esc(status.version)} — {_esc(self._kilo_model_id())}<br>"
-        )
-        self.cancel_btn.setVisible(True)
-        self.cancel_btn.setEnabled(True)
-        self._set_status("Kilo CLI running..." if use_legacy else "Kilo ACP running...")
-        self.activity.emit("start", "Kilo task started", self._kilo_model_id())
+        return answer == QMessageBox.StandardButton.Yes
 
-        session_id = (
-            self._kilo_session_id
-            if self._kilo_session_cwd == self._kilo_task_cwd
-            else ""
-        )
-        replay_history = bool(session_id and self._kilo_resume_selected and not use_legacy)
-        if replay_history:
-            self.transcript.clear()
-            self._kilo_replay_agent_open = False
-            self._kilo_replay_user_open = False
-        selected_model = self._kilo_model_id()
-        try:
-            config_note = self._ensure_kilo_ollama_config(root, selected_model)
-        except Exception as exc:
-            self._append_html(
-                f"<i style='color:{self._tokens['warning']}'>"
-                f"{_esc(f'Kilo config check failed: {type(exc).__name__}: {exc}')}</i><br>"
-            )
-            config_note = ""
-        if config_note:
-            self._append_html(
-                f"<i style='color:{self._tokens['text_muted']}'>{_esc(config_note)}</i><br>"
-            )
-
-        # Connect + initialize off the GUI thread. The handshake blocks for up
-        # to KiloACPClient.startup_timeout and used to freeze the whole window
-        # on a cold send; ACPTransport is Future/thread based, so the client can
-        # be driven from a worker thread. This send resumes from
-        # _on_kilo_connect_ready once the connection is initialized.
-        if self._kilo_acp_client is None:
-            self._kilo_acp_client = KiloACPClient()
-        if not self._kilo_acp_client.initialized:
-            if self._kilo_connect_worker is not None:
-                # A handshake is already in flight: keep this prompt in the box.
-                self.input.setPlainText(shown_title)
-                self._set_status("Connecting to Kilo...")
-                return
-            from aura.ui.widgets.chat_workers import _KiloConnectWorker
-
-            self._kilo_connect_pending = (text, status, display_title, deferred)
-            self.input.clear()
-            self.send_btn.setEnabled(False)
-            self._set_status("Connecting to Kilo...")
-            worker = _KiloConnectWorker(self._kilo_acp_client, str(root), self)
-            worker.connected.connect(self._on_kilo_connect_ready)
-            worker.failed.connect(self._on_kilo_connect_failed)
-            worker.finished.connect(worker.deleteLater)
-            self._kilo_connect_worker = worker
-            worker.start()
-            return
-
-        worker = KiloWorker(
-            self._kilo,
-            self._kilo_acp_client,
-            text,
-            selected_model,
-            str(root),
-            session_id=session_id,
-            replay_history=replay_history,
-            auto_approve=self.kilo_auto_approve.isChecked(),
-            approval_mode=(
-                ""
-                if self.kilo_auto_approve.isChecked()
-                else str(getattr(getattr(self.state.config_service.config, "approval", None), "mode", "") or "")
-            ),
-            approval_auto_tools=tuple(
-                getattr(getattr(self.state.config_service.config, "approval", None), "auto_approve_tools", ()) or ()
-            ),
-            approval_deny_patterns=tuple(
-                getattr(getattr(self.state.config_service.config, "approval", None), "deny_patterns", ()) or ()
-            ),
-            legacy=use_legacy,
-            deferred=deferred,
-            raw_prompt=display_title or text,
-            event_sink=self._dispatch_acp_event,
-            mcp_servers=self._kilo_mcp_specs(root),
-            parent=self,
-        )
-        worker.line.connect(self._on_kilo_line)
-        worker.session_ready.connect(self._on_kilo_session_ready)
-        worker.runtime_info.connect(self._on_kilo_runtime_info)
-        worker.client_ready.connect(self._on_kilo_client_ready)
-        worker.prompt_started.connect(self._on_kilo_prompt_started)
-        worker.status.connect(self._on_kilo_status)
-        worker.permission_requested.connect(self._on_kilo_permission)
-        worker.permission_decided.connect(self._on_kilo_permission_decided)
-        worker.finished_ok.connect(self._on_kilo_done)
-        worker.failed.connect(self._on_kilo_failed)
-        worker.finished.connect(self._cleanup_kilo_worker)
-        worker.finished.connect(worker.deleteLater)
-        self._kilo_worker = worker
-        self.send_btn.setEnabled(False)
-        worker.start()
     @Slot(object)
     def _dispatch_acp_event(self, event: ACPEvent) -> None:
         """Route ACP events to the GUI thread.
@@ -705,6 +423,25 @@ class ChatPanelKiloMixin:
         """
         if isinstance(event, PermissionRequest):
             return
+        event_type = type(event).__name__
+        if event_type in {
+            "AgentMessageDelta",
+            "AgentMessageComplete",
+            "ToolCallStart",
+            "ToolCallUpdate",
+            "ToolCallComplete",
+            "ToolFailure",
+            "TaskCompleted",
+            "TaskCancelled",
+            "PlanUpdate",
+        }:
+            self._record_kilo_registry_event(event_type, event)
+        coordinator = getattr(self.state, "agent_coordinator", None)
+        if coordinator is not None and self._kilo_task_id:
+            try:
+                coordinator.note_acp_event(self._kilo_task_id, event)
+            except Exception:
+                pass
         self.acp_event.emit(event)
     def _resolve_kilo_permission_inline(self, selected_option: ACPOption | None) -> None:
         request = self._pending_kilo_permission
@@ -715,6 +452,11 @@ class ChatPanelKiloMixin:
         self._kilo_approval_bar.setVisible(False)
 
         selected_id = selected_option.option_id if selected_option is not None else None
+        self._kilo_last_permission = (
+            f"{selected_option.option_id} ({selected_option.kind})"
+            if selected_option is not None
+            else "denied/cancelled"
+        )
         worker = self._kilo_worker
         if worker is not None:
             try:
@@ -791,6 +533,37 @@ class ChatPanelKiloMixin:
         if autonomous:
             max_retries = max(max_retries, 3)
         return enabled, max_retries
+    def _model_check_failure_since(self, started_at: float, root) -> tuple[int, str, str] | None:
+        """Read the model-run check snapshot and return a failure from this turn."""
+        if started_at <= 0:
+            return None
+        try:
+            import json
+
+            from aura.core.config import data_dir
+            from aura.integrations.ide_context_server import CHECK_RESULTS_FILENAME
+
+            payload = json.loads(
+                (Path(data_dir()) / CHECK_RESULTS_FILENAME).read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            return None
+        return model_check_failure(payload, root, since=started_at)
+
+    def _record_turn_digest(self, response_text: str) -> None:
+        """Remember a compact (prompt, reply) pair for long-session compaction."""
+        prompt = str(getattr(self, "_last_prompt", "") or "").strip()
+        if not prompt:
+            return
+        turns = list(getattr(self, "_session_digest_turns", []) or [])
+        turns.append((prompt[:400], str(response_text or "").strip()[:400]))
+        self._session_digest_turns = turns[-24:]
+
+    def _session_digest_block(self) -> str:
+        from aura.core.context_budget import session_digest
+
+        return session_digest(list(getattr(self, "_session_digest_turns", []) or []))
+
     def _maybe_auto_verify(self, code: int, stopped: bool) -> None:
         """After a completed Kilo turn with changes, run targeted tests.
 
@@ -806,6 +579,14 @@ class ChatPanelKiloMixin:
                 return
             root = self.state.workspace.root
             if root is None:
+                return
+            model_failure = self._model_check_failure_since(
+                float(getattr(self, "_kilo_turn_started_at", 0.0) or 0.0), root
+            )
+            if model_failure is not None:
+                exit_code, label, output = model_failure
+                self._verify_running = True
+                self._on_verify_finished(exit_code, label, output)
                 return
             # Scope verification to this task's changes when tracked; git
             # status is only a fallback (it also sees unrelated WIP).
@@ -845,22 +626,20 @@ class ChatPanelKiloMixin:
             worker.start()
         except Exception:
             self._verify_running = False
-    def set_lsp_diagnostics_provider(self, provider) -> None:
-        """Install a callable returning live LSP diagnostics text (or '')."""
-        self._lsp_diagnostics_provider = provider
-    def _collect_lsp_diagnostics(self) -> str:
-        provider = getattr(self, "_lsp_diagnostics_provider", None)
-        if not callable(provider):
-            return ""
-        try:
-            return str(provider() or "")
-        except Exception:
-            return ""
     @Slot(int, str, str)
     def _on_verify_finished(self, exit_code: int, command: str, output: str) -> None:
         self._verify_running = False
         if exit_code == -999:
             return
+        try:
+            self._last_verify_result = {
+                "command": str(command or ""),
+                "exit_code": int(exit_code),
+                "ok": int(exit_code) == 0,
+                "output": str(output or "")[:4000],
+            }
+        except Exception:
+            pass
         try:
             _enabled, max_retries = self._auto_verify_settings()
             signature = failure_signature(output)
@@ -940,154 +719,80 @@ class ChatPanelKiloMixin:
             on_done=lambda title: self._apply_session_title(session_id, title),
         )
     @Slot()
-    def _cleanup_kilo_worker(self) -> None:
-        if self._kilo_worker is not None:
-            self._kilo_worker = None
-            self._sync_kilo_session_actions()
-        self._dequeue_next()
-    def _dequeue_next(self) -> None:
-        if self._kilo_worker is not None:
-            return
-        if not self._kilo_queue:
-            self._update_queue_label()
-            return
-        next_task = self._kilo_queue.pop(0)
-        self._update_queue_label()
-        self._set_status("Running queued task")
-        self._route_prompt(
-            next_task["text"],
-            next_task["full_prompt"],
-            deferred=next_task.get("deferred"),
+    def _fit_prompt_to_budget(
+        self, prompt: str, raw_title: str, model: str
+    ) -> tuple[str, dict]:
+        from aura.core.agent_budget import (
+            PromptBudgetError,
+            compute_prompt_budget,
+            trim_text_to_tokens,
+            with_prompt_estimate,
         )
-    def _record_kilo_error(self, message: str) -> None:
-        """Best-effort audit entry for Kilo-side failures; never raises."""
-        storage = self.state.storage
-        root = self.state.workspace.root
-        session_id = self._ide_session_id or (self._ensure_ide_session(root) if root else "")
-        if storage is None or not session_id:
-            return
+        from aura.core.context_budget import estimate_tokens
+        from aura.integrations.ollama_runtime import OllamaRuntimeManager
+
+        configured = 16384
+        runtime_context = 0
+        runtime_source = ""
+        model_max = 0
         try:
-            storage.log_audit(
-                session_id,
-                "kilo_error",
-                {"error": message[:500]},
-            )
-        except (OSError, sqlite3.Error):
-            pass
-    def _finalize_kilo_changes(
-        self, task_state: str = "completed", failure_reason: str = ""
-    ) -> None:
-        if not self._kilo_task_id or self.state.workspace.root is None:
-            return
-        try:
-            records = self._change_tracker.finalize_task(
-                self._kilo_task_id,
-                self.state.workspace.root,
-                kilo_session_id=self._kilo_session_id,
-                project_id=self._kilo_project_id,
-            )
-            storage = self.state.storage
-            if storage is not None:
-                task = storage.load_task(self._kilo_task_id)
-                if task is not None:
-                    now = time.time()
-                    task.state = task_state
-                    task.updated_at = now
-                    task.completed_at = now
-                    task.failure_reason = failure_reason
-                    if task_state == "completed":
-                        task.completion_summary = (
-                            f"Detected {len(records)} changed file(s)."
-                            if records
-                            else "No filesystem changes detected."
-                        )
-                    elif task_state == "cancelled":
-                        task.completion_summary = (
-                            f"Cancelled after detecting {len(records)} changed file(s)."
-                        )
-                    else:
-                        task.completion_summary = (
-                            f"Failed after detecting {len(records)} changed file(s)."
-                        )
-                    storage.save_task(task)
-            self.agent_changes_updated.emit()
-            if records:
-                self._append_html(
-                    "<pre>[change review] "
-                    f"Detected {len(records)} changed file(s). Open Changes to review.</pre>"
-                )
-                self.agent_files_changed.emit(records)
-        except (OSError, sqlite3.Error) as exc:
-            self._append_html(
-                f"<pre>[change tracking error] {_esc(str(exc))}</pre>"
-            )
-    def _create_turn_checkpoint(self, task_state: str) -> None:
-        """Create a git-based checkpoint for the current turn's changes."""
-        if self.state.workspace.root is None:
-            return
-        try:
-            root = Path(self.state.workspace.root)
-            # Use git status to get changed files
-            import subprocess
-            result = subprocess.run(
-                ["git", "diff", "--name-only"],
-                cwd=root, capture_output=True, text=True, timeout=5
-            )
-            if result.returncode != 0:
-                return
-            changed_files = [f.strip() for f in result.stdout.splitlines() if f.strip()]
-            if not changed_files:
-                return
-
-            # Create checkpoint using CheckpointManager
-            data_dir = (
-                self.state.storage.data_dir
-                if self.state.storage
-                else root / ".aura" / "checkpoints"
-            )
-            manager = CheckpointManager(data_dir)
-            label = f"Turn: {self._kilo_task_title[:40]} ({task_state})"
-            checkpoint_id = manager.create(label=label, project_root=root, files=changed_files)
-
-            # Save metadata to storage
-            if self.state.storage is not None:
-                self.state.storage.save_checkpoint_meta(
-                    checkpoint_id, str(root), label, len(changed_files)
-                )
-
-            # Add to checkpoint bar
-            if self._checkpoint_bar:
-                self._checkpoint_bar.setVisible(True)
-                self._checkpoint_bar.add_checkpoint(
-                    checkpoint_id, label, len(changed_files), time.time()
-                )
-
-            self._append_html(
-                f"<i style='color:{self._tokens['success']}'>Checkpoint created: {_esc(label)}</i><br>"
-            )
+            cfg_ai = getattr(self.state.config_service.config, "ai", None)
+            configured = int(getattr(cfg_ai, "ollama_context_tokens", 0) or configured)
         except Exception:
-            # Silently ignore checkpoint errors - they're non-critical
             pass
-    def _shutdown_kilo_client(self) -> None:
-        discovery = self._kilo_discovery_worker
-        if discovery is not None and discovery.isRunning():
-            discovery.wait(22000)
-        self._kilo_discovery_worker = None
-        for extra_worker in (self._kilo_control_worker,):
-            if extra_worker is not None and extra_worker.isRunning():
-                extra_worker.wait(5000)
-        worker = self._kilo_worker
-        if worker is not None and worker.isRunning():
-            worker.cancel()
-            if not worker.wait(10000):
-                if worker.client is not None:
-                    worker.client.shutdown()
-                self._kilo.cancel_current()
-                worker.wait()
-        client = self._kilo_acp_client
-        self._kilo_acp_client = None
-        if client is not None:
-            client.shutdown()
+        if model.startswith("ollama/"):
+            try:
+                manager = OllamaRuntimeManager()
+                model_max = manager.model_max_context(model)
+                info = manager.effective_context(
+                    model, configured_context=configured, model_max_context=model_max
+                )
+                runtime_context = int(info.get("runtime_context") or 0)
+                runtime_source = str(info.get("source") or "")
+                model_max = int(info.get("model_max_context") or model_max)
+            except Exception:
+                pass
+        budget = compute_prompt_budget(
+            model=model,
+            model_context=model_max or None,
+            configured_context=configured,
+            runtime_context=runtime_context or None,
+            runtime_source=runtime_source,
+            prompt_tokens=estimate_tokens(prompt),
+        )
+        if budget.fits:
+            return prompt, budget.to_dict()
+        user_tail = raw_title if raw_title and prompt.endswith(raw_title) else ""
+        context_text = prompt[: -len(user_tail)].rstrip() if user_tail else prompt
+        required = estimate_tokens(context_text) + estimate_tokens(user_tail)
+        if required <= budget.available_input:
+            return prompt, budget.to_dict()
+        user_tokens = estimate_tokens(user_tail)
+        if user_tokens + 64 > budget.available_input:
+            raise PromptBudgetError(
+                "The request alone exceeds the available input budget "
+                f"({budget.available_input:,} tokens). Shorten the message or raise "
+                "OLLAMA_CONTEXT_LENGTH on the Ollama server.",
+                budget=budget,
+            )
+        allowance = max(32, budget.available_input - user_tokens - 64)
+        trimmed = trim_text_to_tokens(context_text, allowance, keep="head")
+        trimmed += "\n…[context trimmed to fit the effective model context]…"
+        final_prompt = (trimmed + "\n\n" + user_tail).strip() if user_tail else trimmed
+        final = with_prompt_estimate(
+            budget,
+            estimate_tokens(final_prompt),
+            {"context": estimate_tokens(trimmed), "user": user_tokens},
+        )
+        data = final.to_dict()
+        data["trimmed"] = True
+        data["warnings"] = [
+            f"Prompt exceeded the {final.available_input:,}-token input budget "
+            f"(effective context {final.effective_context:,}); earlier context was trimmed "
+            "while preserving the task start and current request.",
+            *final.warnings,
+        ]
+        return final_prompt, data
     def _execute_active_plan(self) -> None:
         if self.is_running():
             return
@@ -1113,305 +818,6 @@ class ChatPanelKiloMixin:
             f"Forget {removed} learned fact(s)" + (f" matching '{keyword.strip()}'" if keyword.strip() else "") + ".",
             kind="tool",
         )
-    def _new_worktree_agent_session(self) -> None:
-        """Create an isolated git worktree and ask the shell to open it.
-
-        Kilo sessions are cwd-scoped, so the worktree gets its own agent
-        context, rules, and change tracking — the building block for
-        parallel agent runs.
-        """
-        root = self.state.workspace.root
-        if root is None:
-            self._set_status("Open a workspace first")
-            return
-        try:
-            git = GitAdapter(str(root))
-            if not git.is_repo():
-                raise RuntimeError("workspace is not a git repository")
-        except Exception as exc:
-            self._set_status(f"Worktree unavailable: {exc}")
-            return
-        name, ok = QInputDialog.getText(
-            self,
-            "New worktree agent session",
-            "Session / branch name:",
-            text="agent-task",
-        )
-        if not ok or not name.strip():
-            return
-        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", name.strip()).strip("-") or "agent-task"
-        target = Path(root) / ".worktrees" / slug
-        try:
-            git.add_worktree(target, branch=name.strip())
-        except Exception as exc:
-            self._set_status(f"Worktree failed: {exc}")
-            return
-        self._ensure_worktrees_ignored(Path(root))
-        self._set_status(f"Worktree ready: .worktrees/{slug}")
-        self.open_workspace_requested.emit(str(target))
-    def _create_background_worktree(self, root: Path, title: str, run_id: str) -> Path | None:
-        """Create an isolated ``.worktrees/bg-*`` checkout for a bg agent."""
-        try:
-            git = GitAdapter(str(root))
-            if not git.is_repo():
-                raise RuntimeError("workspace is not a git repository")
-        except Exception as exc:
-            self._set_status(f"Worktree unavailable: {exc}")
-            return None
-        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", title.lower()).strip("-")[:32] or "task"
-        branch = f"bg-{slug}-{run_id[:6]}"
-        target = Path(root) / ".worktrees" / branch
-        try:
-            git.add_worktree(target, branch=branch)
-        except Exception as exc:
-            self._set_status(f"Worktree failed: {exc}")
-            return None
-        self._ensure_worktrees_ignored(Path(root))
-        return target
-    def _run_prompt_in_background(self, isolated: bool = False) -> None:
-        """Spawn an independent ``kilo run`` process for the composer text.
-
-        Unlike queued chat prompts this does not touch the ACP session: each
-        run gets its own Kilo CLI process, so several background agents can
-        work in parallel with the main chat agent. With ``isolated=True`` the
-        agent runs inside a fresh git worktree branch instead of the main
-        checkout.
-        """
-        raw_text = self.input.toPlainText().strip()
-        if not raw_text:
-            self._set_status("Nothing to run in background")
-            return
-        root = self.state.workspace.root
-        if root is None:
-            self._set_status("Open a workspace first")
-            return
-        run_id = uuid.uuid4().hex[:8]
-        title = raw_text.splitlines()[0][:48]
-        full_prompt = self._compose_prompt_with_attachments(raw_text)
-        if self._autonomous_enabled():
-            full_prompt = _AUTONOMOUS_PREAMBLE + full_prompt
-
-        cwd = str(root)
-        worktree: Path | None = None
-        if isolated:
-            worktree = self._create_background_worktree(Path(root), title, run_id)
-            if worktree is None:
-                return
-            cwd = str(worktree)
-
-        card = _BackgroundAgentCard(
-            title,
-            worktree=str(worktree) if worktree is not None else "",
-            parent=self.chat_body,
-        )
-        card.open_requested.connect(self.open_workspace_requested.emit)
-        if worktree is not None:
-            card.append_line(f"[worktree] {worktree}")
-        self._bg_agents[run_id] = {
-            "worker": None,
-            "verify_worker": None,
-            "card": card,
-            "cwd": cwd,
-            "worktree": str(worktree) if worktree is not None else "",
-            "retries": 0,
-            "last_sig": "",
-            "title": title,
-            "prompt": full_prompt[:500],
-        }
-        card.cancel_requested.connect(lambda cid=run_id: self._cancel_bg_agent(cid))
-        self.chat_layout.insertWidget(self.chat_layout.count() - 1, card)
-        self._spawn_bg_worker(run_id, full_prompt)
-        self._set_status(
-            f"Background agent {run_id} started"
-            + (f" in worktree {worktree.name}" if worktree is not None else "")
-        )
-        self._scroll_chat_to_bottom()
-    def _spawn_bg_worker(self, run_id: str, prompt: str) -> None:
-        """(Re)start the kilo-run worker for a background agent entry."""
-        entry = self._bg_agents.get(run_id)
-        if entry is None:
-            return
-        card = entry["card"]
-        worker = _BackgroundAgentWorker(
-            prompt,
-            model=self._kilo_model_id(),
-            cwd=entry["cwd"],
-            auto_approve=self.kilo_auto_approve.isChecked(),
-            parent=self,
-        )
-        worker.line.connect(card.append_line)
-        worker.finished_run.connect(
-            lambda code, cid=run_id: self._on_bg_agent_done(cid, code)
-        )
-        worker.failed.connect(
-            lambda msg, cid=run_id: self._on_bg_agent_failed(cid, msg)
-        )
-        worker.finished.connect(worker.deleteLater)
-        entry["worker"] = worker
-        worker.start()
-        self._update_strip()
-    @staticmethod
-    def _bg_agent_running(entry: dict) -> bool:
-        for key in ("worker", "verify_worker"):
-            w = entry.get(key)
-            running = getattr(w, "isRunning", None)
-            if callable(running) and running():
-                return True
-        return False
-    def _on_bg_agent_done(self, run_id: str, code: int) -> None:
-        entry = self._bg_agents.get(run_id)
-        if entry is None:
-            return
-        entry["worker"] = None
-        if code != 0:
-            self._finish_bg_run(run_id, False, f"exit {code}")
-            return
-        self._maybe_verify_bg_run(run_id)
-    def _on_bg_agent_failed(self, run_id: str, message: str) -> None:
-        entry = self._bg_agents.get(run_id)
-        if entry is None:
-            return
-        entry["worker"] = None
-        entry["card"].append_line(f"[error] {message}")
-        self._finish_bg_run(run_id, False, "failed")
-    def _maybe_verify_bg_run(self, run_id: str) -> None:
-        """Run the targeted-test gate after a background agent finishes."""
-        entry = self._bg_agents.get(run_id)
-        if entry is None:
-            return
-        card = entry["card"]
-        enabled, max_retries = self._auto_verify_settings()
-        if not enabled or max_retries <= 0:
-            self._finish_bg_run(run_id, True, "done")
-            return
-        cwd = entry["cwd"]
-        changed = git_changed_paths(cwd)
-        if not changed:
-            self._finish_bg_run(run_id, True, "done (no changes to verify)")
-            return
-        targets = derive_targeted_tests(changed, cwd)
-        if not targets:
-            self._finish_bg_run(run_id, True, "done (no targeted tests)")
-            return
-        command = targeted_pytest_command(changed, cwd)
-        card.set_status("verifying…")
-        use_daemon = bool(
-            getattr(self.state.config_service.config.ai, "test_daemon", True)
-        )
-        worker = _VerifyWorker(command, cwd, targets=targets, use_daemon=use_daemon, parent=self)
-        worker.finished_with_result.connect(
-            lambda code, cmd, out, rid=run_id: self._on_bg_verify_done(rid, code, cmd, out)
-        )
-        worker.finished.connect(worker.deleteLater)
-        entry["verify_worker"] = worker
-        worker.start()
-        self._update_strip()
-    def _on_bg_verify_done(self, run_id: str, exit_code: int, command: str, output: str) -> None:
-        entry = self._bg_agents.get(run_id)
-        if entry is None:
-            return
-        entry["verify_worker"] = None
-        self._update_strip()
-        card = entry["card"]
-        if exit_code == -999:
-            self._finish_bg_run(run_id, False, "stopped")
-            return
-        if exit_code == 0:
-            self._finish_bg_run(run_id, True, "done — tests pass")
-            return
-        _enabled, max_retries = self._auto_verify_settings()
-        signature = failure_signature(output)
-        action, reason = next_verify_action(
-            exit_code=exit_code,
-            retries_used=int(entry["retries"]),
-            max_retries=max_retries,
-            signature=signature,
-            last_signature=str(entry["last_sig"] or ""),
-        )
-        if action == "stop":
-            card.append_line(f"[verify] {command} failed — {reason}")
-            self._finish_bg_run(run_id, False, reason or "verification failed")
-            return
-        entry["retries"] = int(entry["retries"]) + 1
-        entry["last_sig"] = signature
-        card.set_status(f"self-heal {entry['retries']}/{max_retries}…")
-        prompt = (
-            "A previous agent run changed files but the verification gate "
-            "reported failures. Fix the failing tests, then re-run the "
-            "targeted tests.\n\n" + compact_failures(output)
-        )
-        if self._autonomous_enabled():
-            prompt = _AUTONOMOUS_PREAMBLE + prompt
-        self._spawn_bg_worker(run_id, prompt)
-    def _finish_bg_run(self, run_id: str, ok: bool, detail: str) -> None:
-        entry = self._bg_agents.pop(run_id, None)
-        if entry is None:
-            return
-        card = entry["card"]
-        card.set_status(detail)
-        card.finish(ok, detail)
-        self._set_status(f"Background agent {run_id} {detail}")
-        self.activity.emit(
-            "done" if ok else "fail", f"Background agent {run_id}", detail[:160]
-        )
-        self._audit_bg_run(run_id, entry, ok, detail)
-        self._update_strip()
-        self._scroll_chat_to_bottom()
-    def _audit_bg_run(self, run_id: str, entry: dict, ok: bool, detail: str) -> None:
-        """Record a finished background agent run in the session audit log."""
-        storage = self.state.storage
-        cwd = str(entry.get("cwd") or "")
-        if storage is None or not cwd:
-            return
-        session_id = self._ide_session_id
-        if not session_id or self._ide_session_root != cwd:
-            session_id = self._ensure_ide_session(Path(cwd))
-        if not session_id:
-            return
-        try:
-            storage.log_audit(
-                session_id,
-                "background_agent",
-                {
-                    "run_id": run_id,
-                    "title": str(entry.get("title") or ""),
-                    "prompt": str(entry.get("prompt") or ""),
-                    "cwd": cwd,
-                    "worktree": str(entry.get("worktree") or ""),
-                    "retries": int(entry.get("retries") or 0),
-                    "autonomous": self._autonomous_enabled(),
-                },
-                {"ok": ok, "detail": detail},
-                approved=ok,
-            )
-        except (OSError, sqlite3.Error):
-            pass
-    @staticmethod
-    def _ensure_worktrees_ignored(root: Path) -> None:
-        ignore = root / ".gitignore"
-        try:
-            text = ignore.read_text(encoding="utf-8", errors="replace") if ignore.is_file() else ""
-            if ".worktrees/" not in text.splitlines():
-                with ignore.open("a", encoding="utf-8") as handle:
-                    if text and not text.endswith("\n"):
-                        handle.write("\n")
-                    handle.write(".worktrees/\n")
-        except OSError:
-            pass
-    def _finish_task(self, state: str, detail: str = "") -> None:
-        self._timer.stop()
-        self._hide_streaming_indicator()
-        self._cancel_requested = False
-        if self._task_started is not None:
-            self.task_meta.setText(f"{int(time.monotonic() - self._task_started)}s")
-        self.task_state.setText(state)
-        chip_state = {"Completed": "done", "Stopped": "warn"}.get(state, "fail")
-        self.task_state.setProperty("state", chip_state)
-        self.task_state.style().unpolish(self.task_state)
-        self.task_state.style().polish(self.task_state)
-        activity_state = {"Completed": "done", "Stopped": "wait", "Failed": "fail"}.get(state, "info")
-        self.activity.emit(activity_state, state, detail)
-        self.followup_bar.setVisible(state == "Completed")
     def _on_verification_rerun(self) -> None:
         """Handle verification re-run request."""
         self._fix_verification_btn.click()
