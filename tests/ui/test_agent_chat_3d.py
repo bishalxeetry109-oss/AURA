@@ -208,6 +208,18 @@ def test_context_sidebar_info_card_is_a_painted_slab(qapp) -> None:
         sidebar.close()
 
 
+def test_terminal_tabs_use_the_depth_tab_bar(qapp) -> None:
+    from aura.ui.widgets.editor_tabs import _DepthTabBar
+    from aura.ui.widgets.terminal_panel import TerminalPanel
+
+    panel = TerminalPanel()
+    try:
+        assert isinstance(panel.tabs.tabBar(), _DepthTabBar)
+        assert isinstance(panel.tabs_b.tabBar(), _DepthTabBar)
+    finally:
+        panel.close()
+
+
 def test_git_commit_box_is_a_painted_slab(qapp) -> None:
     from aura.ui.widgets.git_panel import GitPanel
 

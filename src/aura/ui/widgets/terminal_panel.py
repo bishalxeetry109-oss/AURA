@@ -527,8 +527,11 @@ class TerminalPanel(QWidget):
         self.new_terminal(target=self.tabs)
 
     def _make_tab_widget(self, object_name: str) -> QTabWidget:
+        from aura.ui.widgets.editor_tabs import _DepthTabBar
+
         tabs = QTabWidget()
         tabs.setObjectName(object_name)
+        tabs.setTabBar(_DepthTabBar(tabs))
         tabs.setDocumentMode(True)
         tabs.setTabsClosable(True)
         tabs.setMovable(True)
