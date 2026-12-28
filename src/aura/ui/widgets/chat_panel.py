@@ -5,7 +5,6 @@ import html as html_lib
 import json
 import re
 import sqlite3
-import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -102,12 +101,14 @@ from aura.ui.widgets.chat_panel_kilo_memory import ChatPanelKiloMemoryMixin
 from aura.ui.widgets.chat_panel_kilo_session import ChatPanelKiloSessionMixin
 from aura.ui.widgets.chat_panel_kilo_task import ChatPanelKiloTaskMixin
 from aura.ui.widgets.chat_panel_kilo_verify import ChatPanelKiloVerifyMixin
+from aura.ui.widgets.chat_panel_mcp import ChatPanelMcpMixin
 from aura.ui.widgets.chat_panel_mention import ChatPanelMentionMixin
 from aura.ui.widgets.chat_panel_model import ChatPanelModelMixin
 from aura.ui.widgets.chat_panel_ollama import ChatPanelOllamaMixin
 from aura.ui.widgets.chat_panel_plans import ChatPanelPlanMixin
 from aura.ui.widgets.chat_panel_proposals import ChatPanelProposalMixin
 from aura.ui.widgets.chat_panel_recovery import ChatPanelRecoveryMixin
+from aura.ui.widgets.chat_panel_selection import ChatPanelSelectionMixin
 from aura.ui.widgets.chat_panel_sessions import ChatPanelSessionRegistryMixin
 from aura.ui.widgets.chat_panel_ui import (
     SLASH_COMMANDS,  # noqa: F401 - re-exported for callers
@@ -142,6 +143,8 @@ from aura.ui.widgets.file_icons import ui_icon
 class ChatPanel(
     ChatPanelKiloMixin,
     ChatPanelUIMixin,
+    ChatPanelSelectionMixin,
+    ChatPanelMcpMixin,
     ChatPanelContextMixin,
     ChatPanelCoordinationMixin,
     ChatPanelRecoveryMixin,
@@ -399,154 +402,6 @@ class ChatPanel(
                 return True
         return super().eventFilter(obj, event)
 
-    def select_all_chat(self) -> str:
-        """Select the whole conversation, matching browser Ctrl+A behavior."""
-        text = self.transcript.toPlainText().strip()
-        if not text:
-            return ""
-        clipboard = QApplication.clipboard()
-        if clipboard is not None:
-            clipboard.setText(text)
-        for bubble in self.chat_body.findChildren(_MessageBubble):
-            bubble.select_all_text()
-        self._set_status("Selected all chat · copied to clipboard")
-        return text
-
-    # -- message selection -----------------------------------------------
-
-    def _message_bubbles(self) -> list[_MessageBubble]:
-        return list(self.chat_body.findChildren(_MessageBubble))
-
-    def is_selecting_messages(self) -> bool:
-        return bool(getattr(self, "_message_selecting", False))
-
-    def toggle_message_selection(self) -> None:
-        if self.is_selecting_messages():
-            self.exit_message_selection()
-        else:
-            self.enter_message_selection()
-
-    def enter_message_selection(self) -> None:
-        self._message_selecting = True
-        self._message_selection_anchor = None
-        for bubble in self._message_bubbles():
-            bubble.set_selectable(True)
-        self._refresh_message_select_bar()
-
-    def exit_message_selection(self) -> None:
-        self._message_selecting = False
-        self._message_selection_anchor = None
-        for bubble in self._message_bubbles():
-            bubble.set_selectable(False)
-            bubble.set_selected(False)
-        self._refresh_message_select_bar()
-
-    def _on_message_clicked(self, bubble: _MessageBubble, shift: bool = False) -> None:
-        if not self.is_selecting_messages():
-            return
-        bubbles = self._message_bubbles()
-        anchor = getattr(self, "_message_selection_anchor", None)
-        if shift and anchor in bubbles and bubble in bubbles:
-            start = bubbles.index(anchor)
-            end = bubbles.index(bubble)
-            low, high = sorted((start, end))
-            for item in bubbles[low : high + 1]:
-                item.set_selected(True)
-            self._refresh_message_select_bar()
-            return
-        bubble.set_selected(not bubble.is_selected())
-        self._message_selection_anchor = bubble
-        self._refresh_message_select_bar()
-
-    def selected_messages(self) -> list[_MessageBubble]:
-        if not self.is_selecting_messages():
-            return []
-        return [bubble for bubble in self._message_bubbles() if bubble.is_selected()]
-
-    def select_all_messages(self) -> int:
-        if not self.is_selecting_messages():
-            self.enter_message_selection()
-        bubbles = self._message_bubbles()
-        for bubble in bubbles:
-            bubble.set_selected(True)
-        self._refresh_message_select_bar()
-        return len(bubbles)
-
-    def select_messages_by_kind(self, kind: str) -> int:
-        if not self.is_selecting_messages():
-            self.enter_message_selection()
-        bubbles = [bubble for bubble in self._message_bubbles() if bubble.kind == kind]
-        for bubble in bubbles:
-            bubble.set_selected(True)
-        self._refresh_message_select_bar()
-        return len(bubbles)
-
-    def select_found_messages(self) -> int:
-        matches = list(getattr(self, "_chat_find_matches", []))
-        if not matches:
-            return 0
-        self.enter_message_selection()
-        for bubble in matches:
-            bubble.set_selected(True)
-        self._refresh_message_select_bar()
-        return len(matches)
-
-    def clear_message_selection(self) -> None:
-        for bubble in self._message_bubbles():
-            bubble.set_selected(False)
-        self._refresh_message_select_bar()
-
-    def toggle_select_all_messages(self) -> None:
-        if not self.is_selecting_messages():
-            self.select_all_messages()
-            return
-        bubbles = self._message_bubbles()
-        if bubbles and all(bubble.is_selected() for bubble in bubbles):
-            self.clear_message_selection()
-        else:
-            self.select_all_messages()
-
-    def _on_message_selection_toggled(self, bubble: _MessageBubble, checked: bool) -> None:
-        if checked and not self.is_selecting_messages():
-            self.enter_message_selection()
-            self._message_selection_anchor = bubble
-            return
-        if self.is_selecting_messages():
-            if checked:
-                self._message_selection_anchor = bubble
-            self._refresh_message_select_bar()
-
-    def _refresh_message_select_bar(self) -> None:
-        bar = getattr(self, "message_select_bar", None)
-        if bar is None:
-            return
-        selecting = self.is_selecting_messages()
-        bar.setVisible(selecting)
-        if not selecting:
-            return
-        bubbles = self._message_bubbles()
-        selected = [bubble for bubble in bubbles if bubble.is_selected()]
-        all_selected = bool(bubbles) and len(selected) == len(bubbles)
-        self._msg_select_count.setText(
-            f"{len(selected)} message{'s' if len(selected) != 1 else ''} selected"
-        )
-        self._msg_select_all_btn.setText("Deselect all" if all_selected else "Select all")
-        self._msg_select_all_btn.setEnabled(bool(bubbles))
-        self._msg_copy_selected_btn.setEnabled(bool(selected))
-        self._msg_export_selected_btn.setEnabled(bool(selected))
-
-    def copy_selected_messages(self) -> str:
-        selected = self.selected_messages()
-        text = "\n\n".join(bubble.raw_text for bubble in selected if bubble.raw_text).strip()
-        clipboard = QApplication.clipboard()
-        if clipboard is not None and text:
-            clipboard.setText(text)
-        if selected:
-            self._set_status(
-                f"Copied {len(selected)} message{'s' if len(selected) != 1 else ''}"
-            )
-        return text
-
     @Slot(int)
     def _on_permission_mode_changed(self, index: int) -> None:
         self._sync_approval_chip()
@@ -746,156 +601,6 @@ class ChatPanel(
         instruction = mode_request_instruction(key)
         return f"{instruction}\n\n{text}" if instruction else text
 
-    @Slot(str, object)
-
-    def _workspace_mcp_manager(self, root: Path | None = None):
-        from aura.integrations.mcp_client import mcp_manager_for_workspace
-
-        return mcp_manager_for_workspace(
-            root or self.state.workspace.root,
-            getattr(self.state, "mcp_manager", None),
-        )
-
-    def set_unsaved_buffers_provider(self, provider) -> None:
-        """Install a callable returning {workspace-relative path: buffer text}."""
-        self._unsaved_buffers_provider = provider
-
-    def set_ide_state_provider(self, provider) -> None:
-        """Install a callable returning IDE state (open editors, diagnostics, test results)."""
-        self._ide_state_provider = provider
-
-    def _write_unsaved_overlay_snapshot(self, workspace) -> str:
-        """Write the unsaved-buffer snapshot the MCP server overlays on reads."""
-        provider = getattr(self, "_unsaved_buffers_provider", None)
-        if not callable(provider) or workspace is None:
-            return ""
-        try:
-            files = provider() or {}
-        except Exception:
-            files = {}
-        state_provider = getattr(self, "_ide_state_provider", None)
-        state: dict = {}
-        if callable(state_provider):
-            try:
-                extra = state_provider() or {}
-                if isinstance(extra, dict):
-                    state = extra
-            except Exception:
-                state = {}
-        try:
-            from aura.core.config import data_dir
-            from aura.core.unsaved_overlay import write_unsaved_overlay
-
-            return str(
-                write_unsaved_overlay(data_dir(), Path(workspace), files, state=state)
-            )
-        except Exception:
-            return ""
-
-    def _proposal_drafts_store_path(self) -> Path:
-        from aura.core.config import data_dir
-        from aura.core.proposal_drafts import DRAFTS_FILENAME, proposal_drafts_path
-
-        task_id = str(getattr(self, "_kilo_task_id", "") or "")
-        if not task_id:
-            return Path(data_dir()) / DRAFTS_FILENAME
-        return proposal_drafts_path(data_dir(), task_id)
-
-    def _check_results_store_path(self, workspace: Path) -> Path:
-        from aura.core.config import data_dir
-        from aura.integrations.ide_context_server import check_results_path
-
-        return check_results_path(
-            data_dir(),
-            workspace,
-            scope=str(getattr(self, "_kilo_task_id", "") or ""),
-        )
-
-    def _request_active_check_cancel(self) -> bool:
-        """Signal the task-scoped MCP check runner to stop its active process."""
-        try:
-            root = getattr(self, "_kilo_task_cwd", "") or self.state.workspace.root
-            if not root:
-                return False
-            from aura.integrations.ide_context_server import CHECK_CANCEL_FILENAME
-
-            target = self._check_results_store_path(Path(root)).with_name(
-                CHECK_CANCEL_FILENAME
-            )
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text("cancel", encoding="utf-8")
-            return True
-        except OSError:
-            return False
-
-    def _kilo_mcp_specs(self, root: Path | None = None) -> list[dict]:
-        """MCP servers for ``session/new``: the IDE context server first, then user servers."""
-        specs: list[dict] = []
-        workspace = root or self.state.workspace.root
-        if workspace is not None:
-            server_args = [
-                "-m",
-                "aura.integrations.ide_context_server",
-                "--root",
-                str(workspace),
-            ]
-            overlay_path = self._write_unsaved_overlay_snapshot(workspace)
-            if overlay_path:
-                server_args.extend(["--overlay", overlay_path])
-            server_args.extend(
-                ["--results", str(self._check_results_store_path(workspace))]
-            )
-            specs.append(
-                {
-                    "name": "kali-ide-context",
-                    "command": sys.executable,
-                    "args": server_args,
-                    "env": [],
-                }
-            )
-
-            proposal_args = [
-                "-m",
-                "aura.integrations.proposal_tool_server",
-                "--root",
-                str(workspace),
-                "--drafts",
-                str(self._proposal_drafts_store_path()),
-                "--session",
-                str(getattr(self, "_kilo_session_id", "") or getattr(self, "_kilo_task_id", "") or ""),
-            ]
-            specs.append(
-                {
-                    "name": "kali-ide-proposals",
-                    "command": sys.executable,
-                    "args": proposal_args,
-                    "env": [],
-                }
-            )
-        manager = self._workspace_mcp_manager(workspace)
-        if manager is None:
-            return specs
-        seen = {"kali-ide-context"}
-        try:
-            configs = manager.servers()
-        except Exception:
-            return specs
-        for cfg in configs:
-            if not getattr(cfg, "enabled", True):
-                continue
-            if manager.is_known_unavailable(cfg.name):
-                continue
-            try:
-                spec = cfg.to_acp_spec()
-            except Exception:
-                continue
-            name = str(spec.get("name") or "")
-            if not name or name in seen:
-                continue
-            seen.add(name)
-            specs.append(spec)
-        return specs
-
     def _setup_kilo_ollama_from_chat(self) -> None:
         root = self.state.workspace.root
         if root is None:
@@ -1047,6 +752,7 @@ class ChatPanel(
         if index < 0:
             return
         mode_id = str(self.kilo_mode_combo.itemData(index) or "")
+        self._update_mode_chip(self.kilo_mode_combo.currentText())
         client = self._kilo_acp_client
         sid = self._kilo_session_id
         if not mode_id or not client or not sid or self.is_running() or self._kilo_control_worker is not None:
@@ -1146,20 +852,50 @@ class ChatPanel(
         self._sync_kilo_session_actions()
 
     @Slot(int)
+    def _draft_key(self) -> str:
+        return str(
+            getattr(self, "_ide_session_id", "") or getattr(self, "_kilo_session_id", "") or ""
+        )
+
+    def _stash_composer_draft(self) -> None:
+        """Keep unsent composer text for the current chat before switching."""
+        key = self._draft_key()
+        if not key or not hasattr(self, "input"):
+            return
+        drafts = getattr(self, "_composer_drafts", None)
+        if drafts is None:
+            drafts = {}
+            self._composer_drafts = drafts
+        text = self.input.toPlainText()
+        if text.strip():
+            drafts[key] = text
+        else:
+            drafts.pop(key, None)
+
+    def _restore_composer_draft(self) -> None:
+        """Restore an unsent draft when returning to a chat."""
+        key = self._draft_key()
+        drafts = getattr(self, "_composer_drafts", {})
+        if key and key in drafts and hasattr(self, "input"):
+            self.input.setPlainText(drafts[key])
+
     def _on_kilo_session_selected(self, index: int) -> None:
         if index < 0:
             return
         session_id = str(self.kilo_session_combo.itemData(index) or "")
         root = self.state.workspace.root
+        self._stash_composer_draft()
         if not session_id or root is None:
             self._kilo_session_id = ""
             self._kilo_session_cwd = ""
             self._kilo_resume_selected = False
+            self._restore_composer_draft()
             self._sync_kilo_session_actions()
             return
         self._kilo_session_id = session_id
         self._kilo_session_cwd = str(root)
         self._kilo_resume_selected = True
+        self._restore_composer_draft()
         self._sync_kilo_session_actions()
         self._set_status("Kilo session selected")
 
@@ -2165,7 +1901,16 @@ class ChatPanel(
                 if str(combo.itemText(i) or "").strip().lower() == wanted:
                     combo.setCurrentIndex(i)
                     break
+        self._update_mode_chip(label)
         self._update_placeholder()
+
+    def _update_mode_chip(self, label: str) -> None:
+        chip = getattr(self, "header_mode_chip", None)
+        if chip is None:
+            return
+        text = str(label or "Agent").strip() or "Agent"
+        chip.setText(text)
+        chip.setToolTip(f"Active agent mode: {text}")
 
     def _handle_slash_command(self, raw_text: str) -> bool:
         parts = raw_text.strip().split(None, 1)
@@ -2293,11 +2038,43 @@ class ChatPanel(
             lines.append(f"... and {len(rows) - 20} more")
         self._add_bubble("System", "\n".join(lines), kind="tool")
 
+    def _navigate_prompt_history(self, direction: int) -> None:
+        """Recall previously sent prompts with Up/Down at the composer edges."""
+        history = getattr(self, "_prompt_history", [])
+        if not history:
+            return
+        index = getattr(self, "_prompt_history_index", None)
+        if index is None:
+            self._prompt_history_draft = self.input.toPlainText()
+            index = len(history) if direction > 0 else len(history) - 1
+        else:
+            index += int(direction)
+        if index >= len(history):
+            self._prompt_history_index = None
+            self.input.setPlainText(getattr(self, "_prompt_history_draft", ""))
+            return
+        index = max(0, index)
+        self._prompt_history_index = index
+        self.input.setPlainText(history[index])
+        cursor = self.input.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        self.input.setTextCursor(cursor)
+
     def send_message(self) -> None:
         raw_text = self.input.toPlainText().strip()
         if not raw_text:
             return
+        history = getattr(self, "_prompt_history", None)
+        if history is None:
+            history = []
+            self._prompt_history = history
+        if not history or history[-1] != raw_text:
+            history.append(raw_text)
+        self._prompt_history_index = None
         self._chat_follow_tail = True
+        drafts = getattr(self, "_composer_drafts", None)
+        if drafts is not None:
+            drafts.pop(self._draft_key(), None)
         # A user-initiated send starts a fresh auto-verify budget.
         self._verify_retries = 0
         self._verify_last_signature = ""
@@ -2309,6 +2086,12 @@ class ChatPanel(
             if not raw_text:
                 return
         self.followup_bar.setVisible(False)
+        if (
+            getattr(self, "background_btn", None) is not None
+            and self.background_btn.isChecked()
+        ):
+            self._run_prompt_in_background(isolated=True)
+            return
         full_prompt = self._compose_prompt_with_attachments(raw_text)
         if self._autonomous_enabled():
             full_prompt = _AUTONOMOUS_PREAMBLE + full_prompt
@@ -2440,6 +2223,7 @@ class ChatPanel(
             return False
         self.clear_chat()
         self._ide_session_id = session_id
+        self._restore_composer_draft()
         self._ide_session_root = str(record.workspace_root or "")
         self._kilo_task_title = str(record.title or "Saved chat")
         self._kilo_prompt_rendered = True
