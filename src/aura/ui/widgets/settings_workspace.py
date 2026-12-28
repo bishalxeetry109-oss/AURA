@@ -561,6 +561,7 @@ class SettingsWorkspace(QWidget):
         self.accent_color.hide()
         self.accent_picker = AccentPicker("default", self)
         self.accent_picker.currentChanged.connect(self._on_accent_picked)
+        self.accent_picker.hovered.connect(self._preview_accent_hover)
         self.accent_color.currentIndexChanged.connect(self._sync_accent_picker)
         self._form_row(
             look,
@@ -675,6 +676,14 @@ class SettingsWorkspace(QWidget):
         theme = key or str(self.theme.currentData() or "dark")
         preview.set_theme(theme)
 
+    def _preview_accent_hover(self, key: str) -> None:
+        """Preview a hovered accent chip on the depth card without selecting it."""
+        preview = getattr(self, "depth_preview", None)
+        picker = getattr(self, "accent_picker", None)
+        if preview is None or picker is None:
+            return
+        preview.set_accent(picker.hex_for(key or picker.current()))
+
     def _sync_depth_preview(self, *_args) -> None:
         preview = getattr(self, "depth_preview", None)
         if preview is None:
@@ -682,6 +691,9 @@ class SettingsWorkspace(QWidget):
         level = str(self.depth_level.currentData() or "balanced")
         scale = {"subtle": 0.55, "balanced": 1.0, "cinematic": 1.35}.get(level, 1.0)
         preview.set_theme(str(self.theme.currentData() or "dark"))
+        accent_picker = getattr(self, "accent_picker", None)
+        if accent_picker is not None:
+            preview.set_accent(accent_picker.hex_for(accent_picker.current()))
         preview.set_depth_scale(scale)
         reduce_box = getattr(self, "reduce_motion", None)
         preview.set_animated(not (reduce_box is not None and reduce_box.isChecked()))

@@ -149,3 +149,19 @@ def test_theme_focus_previews_the_depth_card(qapp) -> None:
     swatch.focusOutEvent(QFocusEvent(QEvent.Type.FocusOut))
     assert preview._theme == "aurora"
     workspace.close()
+
+
+def test_accent_hover_previews_the_depth_card(qapp) -> None:
+    from aura.ui.widgets.settings_workspace import SettingsWorkspace
+
+    config = AppConfig()
+    config.theme = "aurora"
+    workspace = SettingsWorkspace(config)
+    workspace.load_config(config)
+    preview = workspace.depth_preview
+    assert preview._accent == ""
+    workspace.accent_picker.hovered.emit("emerald")
+    assert preview._accent == "#34d399"
+    workspace.accent_picker.hovered.emit("")
+    assert preview._accent == ""
+    workspace.close()

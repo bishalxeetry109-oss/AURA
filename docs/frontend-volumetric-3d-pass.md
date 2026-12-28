@@ -476,3 +476,13 @@ fires on keyboard focus (`focusInEvent` / `focusOutEvent`) so arrow-key
 auditioning matches the pointer. Covered by
 `test_theme_hover_previews_the_depth_card` and
 `test_theme_focus_previews_the_depth_card`.
+
+## 41. Accent chips preview the depth card (2026-12-28)
+
+Same audition idea for colour: `AccentSwatch` emits `hovered(key)` (enter,
+leave, focus in/out), `AccentPicker` forwards it, and `SettingsWorkspace`
+retints the Depth Preview card's accent via `DepthPreview.set_accent()` (using
+`with_accent(tokens_for(theme), hex)`) without changing the selection. The
+selected accent is also applied whenever the card re-syncs theme/depth/reduced
+motion, so the preview no longer drops the chosen accent. Covered by
+`test_accent_hover_previews_the_depth_card`.

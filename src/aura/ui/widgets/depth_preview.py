@@ -17,6 +17,7 @@ from aura.ui.qt import (
     QWidget,
     Signal,
 )
+from aura.ui.theme.palettes import with_accent
 from aura.ui.theme.tokens import resolve_theme, tokens_for
 from aura.ui.widgets.ambient_backdrop import paint_ambient
 from aura.ui.widgets.foreground_atmosphere import paint_foreground_atmosphere
@@ -40,6 +41,7 @@ class DepthPreview(QWidget):
         self.setMinimumWidth(220)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._theme = resolve_theme(theme)
+        self._accent = ""
         self._tokens = tokens_for(self._theme)
         self._depth_scale = max(0.4, min(1.6, float(depth_scale)))
         self._animated = True
@@ -72,7 +74,17 @@ class DepthPreview(QWidget):
         if name == self._theme:
             return
         self._theme = name
-        self._tokens = tokens_for(name)
+        palette = tokens_for(name)
+        self._tokens = with_accent(palette, self._accent) if self._accent else palette
+        self.update()
+
+    def set_accent(self, accent: str) -> None:
+        accent = str(accent or "")
+        if accent == self._accent:
+            return
+        self._accent = accent
+        palette = tokens_for(self._theme)
+        self._tokens = with_accent(palette, accent) if accent else palette
         self.update()
 
     def set_depth_scale(self, scale: float) -> None:

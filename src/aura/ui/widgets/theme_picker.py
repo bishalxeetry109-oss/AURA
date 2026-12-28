@@ -259,6 +259,7 @@ class AccentSwatch(QWidget):
 
     picked = Signal(str)
     navigate = Signal(int)
+    hovered = Signal(str)
 
     def __init__(self, key: str, hex_value: str, label: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -301,11 +302,21 @@ class AccentSwatch(QWidget):
 
     def enterEvent(self, event) -> None:  # noqa: N802 (Qt API)
         self._animate_hover(1.0)
+        self.hovered.emit(self._key)
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802 (Qt API)
         self._animate_hover(0.0)
+        self.hovered.emit("")
         super().leaveEvent(event)
+
+    def focusInEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().focusInEvent(event)
+        self.hovered.emit(self._key)
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().focusOutEvent(event)
+        self.hovered.emit("")
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802 (Qt API)
         if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
@@ -367,6 +378,7 @@ class AccentPicker(QWidget):
     """Row of accent colour chips behaving like a single-select control."""
 
     currentChanged = Signal(str)
+    hovered = Signal(str)
 
     def __init__(self, current: str = "default", parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -381,6 +393,7 @@ class AccentPicker(QWidget):
             swatch = AccentSwatch(key, hex_value, label, self)
             swatch.picked.connect(self._on_picked)
             swatch.navigate.connect(self._on_navigate)
+            swatch.hovered.connect(self.hovered.emit)
             row.addWidget(swatch)
             self._swatches[key] = swatch
         row.addStretch(1)
