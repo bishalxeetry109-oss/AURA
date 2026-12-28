@@ -266,17 +266,8 @@ class ChatPanelUIMixin:
             "the workspace, so a second agent run gets its own checkout."
         )
         self._action_worktree_session.triggered.connect(self._new_worktree_agent_session)
-        self._action_bg_agent = self._agent_menu.addAction(
-            "Run prompt in background agent (direct writes)"
-        )
-        self._action_bg_agent.setToolTip(
-            "Run the composer text as an independent `kilo run` process in the "
-            "current checkout. This trusted path can write files directly without "
-            "the proposal review flow; prefer 'Run prompt in background worktree'."
-        )
-        self._action_bg_agent.triggered.connect(self._run_prompt_in_background)
         self._action_bg_worktree = self._agent_menu.addAction(
-            "Run prompt in background worktree"
+            "Run prompt in isolated background worktree"
         )
         self._action_bg_worktree.setToolTip(
             "Run the composer text as a parallel background agent inside a "
@@ -787,6 +778,7 @@ class ChatPanelUIMixin:
         self.input.setObjectName("kali-input-3d")
         self._update_placeholder()
         self.input.submit_requested.connect(self.send_message)
+        self.input.history_navigate_requested.connect(self._navigate_prompt_history)
         self.input.attach_slash_commands(SLASH_COMMANDS, self._handle_slash_command)
         self.input.set_file_provider(self._mention_file_candidates)
         self.input.set_agent_provider(self._mention_agent_candidates)
@@ -906,8 +898,8 @@ class ChatPanelUIMixin:
         self.background_btn.setObjectName("kali-btn-secondary-3d")
         self.background_btn.setCheckable(True)
         self.background_btn.setToolTip(
-            "Queue the next message as a parallel background agent task "
-            "instead of the main conversation"
+            "Send the next message as a parallel background agent in an isolated "
+            "git worktree instead of the main conversation"
         )
 
         details_actions = QVBoxLayout()
@@ -1351,10 +1343,12 @@ class ChatPanelUIMixin:
         return card
 
     def _build_task_card(self) -> QFrame:
-        card = QFrame()
+        card = ChatSlab(kind="card")
         card.setObjectName("kali-card-3d")
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(14, 10, 14, 10)
+        layout.setContentsMargins(
+            14 + int(SLAB_PAD), 10 + int(SLAB_PAD), 14 + int(SLAB_PAD), 10 + int(SLAB_PAD)
+        )
         layout.setSpacing(6)
         top = QHBoxLayout()
         top.setSpacing(8)
@@ -1387,11 +1381,13 @@ class ChatPanelUIMixin:
         layout.addWidget(self.coding_task_label)
         return card
     def _build_approval_card(self) -> QFrame:
-        card = QFrame()
+        card = ChatSlab(kind="card")
         card.setObjectName("kali-card-3d")
         card.setProperty("state", "warning")
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setContentsMargins(
+            14 + int(SLAB_PAD), 12 + int(SLAB_PAD), 14 + int(SLAB_PAD), 12 + int(SLAB_PAD)
+        )
         layout.setSpacing(8)
         top = QHBoxLayout()
         top.setSpacing(8)
@@ -1588,6 +1584,7 @@ class ChatPanelUIMixin:
     def clear_chat(self) -> None:
         if self._kilo_worker is not None:
             return
+        self._stash_composer_draft()
         self._clear_chat_layout()
         self._message_selecting = False
         self._chat_follow_tail = True
@@ -1843,11 +1840,13 @@ class ChatPanelUIMixin:
             if status in {"completed", "done"}:
                 done_count += 1
 
-            row = QFrame()
+            row = ChatSlab(kind="card", state=status)
             row.setObjectName("planStepRow")
             row.setProperty("state", status)
             row_layout = QHBoxLayout(row)
-            row_layout.setContentsMargins(6, 4, 6, 4)
+            row_layout.setContentsMargins(
+                6 + int(SLAB_PAD), 4 + int(SLAB_PAD), 6 + int(SLAB_PAD), 4 + int(SLAB_PAD)
+            )
             row_layout.setSpacing(6)
 
             num_label = QLabel(f"{i+1}.")

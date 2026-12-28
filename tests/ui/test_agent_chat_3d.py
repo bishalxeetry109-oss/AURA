@@ -173,6 +173,27 @@ def test_composer_is_a_chat_slab_and_focus_lights_it(qapp, app_state) -> None:
         panel.close()
 
 
+def test_dock_cards_and_plan_rail_rows_are_painted_slabs(qapp, app_state) -> None:
+    panel = ChatPanel(app_state)
+    panel.show()
+    qapp.processEvents()
+    try:
+        assert isinstance(panel.task_card, ChatSlab)
+        assert isinstance(panel.approval_card, ChatSlab)
+        panel.update_plan_sidebar(
+            [
+                {"content": "Inspect", "status": "completed"},
+                {"content": "Patch", "status": "in_progress"},
+            ]
+        )
+        qapp.processEvents()
+        rows = panel.findChildren(ChatSlab, "planStepRow")
+        assert len(rows) == 2
+        assert {row.state() for row in rows} == {"completed", "in_progress"}
+    finally:
+        panel.close()
+
+
 def test_theme_change_flows_into_live_slabs(qapp, app_state) -> None:
     panel = ChatPanel(app_state)
     panel.show()
