@@ -5,18 +5,22 @@ from pathlib import Path
 
 from aura.core.permissions import MODE_LABELS
 from aura.core.virtual_file_overlay import VirtualFileOverlay
+from aura.ui.motion import fade_in, motion_allowed, single_shot
 from aura.ui.qt import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     Qt,
     QTextEdit,
     QTimer,
@@ -25,6 +29,11 @@ from aura.ui.qt import (
     QWidget,
     Slot,
 )
+from aura.ui.theme.chat_qss import CHAT_COLUMN_MAX
+from aura.ui.theme.metrics import BREAKPOINTS
+from aura.ui.theme.tokens import active_tokens, set_active_palette
+from aura.ui.widgets.brand_mark import HoloMark
+from aura.ui.widgets.chat_3d import SLAB_PAD, ChatSlab
 from aura.ui.widgets.chat_cards import (
     _CheckpointChipBar,
     _CodeBlock,
@@ -33,12 +42,15 @@ from aura.ui.widgets.chat_cards import (
     _plan_step_icon,
     _PlanCard,
     _SubagentFanOutCard,
+    _ToolActivityGroup,
     _ToolCard,
     _VerificationGateCard,
+    set_active_tokens,
 )
 from aura.ui.widgets.chat_composer import _TaskInput
 from aura.ui.widgets.diff_view import DiffView
 from aura.ui.widgets.file_icons import ui_icon
+from aura.ui.widgets.starter_tile import StarterTile
 
 SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/kilo", "Kilo CLI is the active agent backend"),
@@ -82,17 +94,18 @@ class ChatPanelUIMixin:
         sidebar_layout.setContentsMargins(0, 0, 0, 0)
         sidebar_layout.setSpacing(0)
 
-        self._sidebar_view = "files"
-        self._pre_plan_view = "files"
+        self._sidebar_view = "chats"
+        self._pre_plan_view = "chats"
+        # The shell owns the Explorer panel in its left dock, so the agent
+        # rail never reparents or duplicates it. Files/Search/Git live there.
         self._explorer_page = None
         if self._explorer_panel is not None:
-            self._explorer_panel.setMinimumWidth(240)
-            # The shell's activity bar owns view switching; hide the inner
-            # tab row inside the explorer panel itself.
+            # The shell's explorer dock carries the sidebar views; keep its
+            # segmented view switcher visible so every sidebar view shares
+            # one navigation surface.
             set_inner_tabs = getattr(self._explorer_panel, "set_view_tabs_visible", None)
             if callable(set_inner_tabs):
-                set_inner_tabs(False)
-            self._explorer_page = self._explorer_panel
+                set_inner_tabs(True)
 
         # -- stacked views ---------------------------------------------------
         self.sidebar_pages = QStackedWidget()
@@ -103,23 +116,22 @@ class ChatPanelUIMixin:
         # History workspace) but stays a stacked page so select_sidebar_view
         # can still reach it programmatically.
         self.sessions_sidebar = SessionsSidebar()
-        self.sessions_sidebar.setMinimumWidth(240)
+        self.sessions_sidebar.setMinimumWidth(220)
+        self.sessions_sidebar.setMaximumWidth(256)
         self.sidebar_pages.addWidget(self.sessions_sidebar)  # chats (no icon)
 
-        if self._explorer_page is not None:
-            self.sidebar_pages.addWidget(self._explorer_page)  # files/search/git
-
         self.plan_sidebar = self._build_plan_sidebar()
-        self.plan_sidebar.setMinimumWidth(240)
+        self.plan_sidebar.setMinimumWidth(220)
+        self.plan_sidebar.setMaximumWidth(256)
         self.sidebar_pages.addWidget(self.plan_sidebar)  # plan
-
-        self._select_sidebar_view("files" if self._explorer_page is not None else "plan")
 
         outer.addWidget(self.sidebar_stack)
         self.acp_event.connect(self._on_kilo_event)
         self._ollama_probe_done.connect(self._on_ollama_probe_done)
 
         body = QWidget()
+        body.setMinimumWidth(0)
+        body.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         layout = QVBoxLayout(body)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -130,17 +142,20 @@ class ChatPanelUIMixin:
         # under the composer.
         top_bar = QFrame()
         top_bar.setObjectName("chatHeaderBar")
-        top_bar.setFixedHeight(36)
+        top_bar.setFixedHeight(44)
+        top_bar.setMinimumWidth(0)
+        top_bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         strip_lay = QHBoxLayout(top_bar)
         strip_lay.setContentsMargins(8, 0, 12, 0)
         strip_lay.setSpacing(6)
 
         self.sidebar_toggle = QToolButton()
         self.sidebar_toggle.setObjectName("kali-strip-btn")
-        self._apply_ui_icon(self.sidebar_toggle, "menu")
+        self._apply_ui_icon(self.sidebar_toggle, "menu", size=14)
         self.sidebar_toggle.setCheckable(True)
         self.sidebar_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.sidebar_toggle.setToolTip("Toggle sidebar")
+        self.sidebar_toggle.setAccessibleName("Toggle chat sidebar")
         self.sidebar_toggle.toggled.connect(self._toggle_sessions_sidebar)
         self.sidebar_toggle.setChecked(True)
         strip_lay.addWidget(self.sidebar_toggle)
@@ -148,48 +163,69 @@ class ChatPanelUIMixin:
         # Plan sidebar toggle
         self.plan_toggle = QToolButton()
         self.plan_toggle.setObjectName("kali-strip-btn")
-        self._apply_ui_icon(self.plan_toggle, "plan")
+        self._apply_ui_icon(self.plan_toggle, "plan", size=14)
         self.plan_toggle.setCheckable(True)
         self.plan_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.plan_toggle.setToolTip("Toggle plan sidebar")
+        self.plan_toggle.setAccessibleName("Toggle plan sidebar")
         self.plan_toggle.toggled.connect(self._toggle_plan_sidebar)
         strip_lay.addWidget(self.plan_toggle)
 
         self.header_title = QLabel("New chat")
         self.header_title.setObjectName("chatHeaderTitle")
-        self.header_title.setToolTip("Current conversation")
-        strip_lay.addWidget(self.header_title)
+        self.header_title.setToolTip("Current conversation · double-click to rename")
+        self.header_title.setMinimumWidth(0)
+        self.header_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.header_title.installEventFilter(self)
+        strip_lay.addWidget(self.header_title, 1)
 
-        strip_lay.addStretch(1)
+        self.header_mode_chip = QLabel("Agent")
+        self.header_mode_chip.setObjectName("chatHeaderMode")
+        self.header_mode_chip.setToolTip("Active surface: agent workspace")
+        self.header_mode_chip.setFixedHeight(18)
+        strip_lay.addWidget(self.header_mode_chip, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.header_new_btn = QToolButton()
+        self.header_new_btn.setObjectName("kali-strip-btn")
+        self._apply_ui_icon(self.header_new_btn, "new_file", size=14)
+        self.header_new_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.header_new_btn.setToolTip("New chat")
+        self.header_new_btn.setAccessibleName("New chat")
+        self.header_new_btn.clicked.connect(self.clear_chat)
+        strip_lay.addWidget(self.header_new_btn)
+
+        strip_lay.addStretch(0)
+
+        self.header_status_dot = QLabel("")
+        self.header_status_dot.setObjectName("chatHeaderDot")
+        self.header_status_dot.setFixedSize(8, 8)
+        self.header_status_dot.setProperty("state", "idle")
+        self.header_status_dot.setToolTip("Agent idle")
+        self.header_status_dot.setAccessibleName("Agent status")
+        strip_lay.addWidget(self.header_status_dot, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.strip_label = QLabel("")
         self.strip_label.setObjectName("kali-strip-label")
         strip_lay.addWidget(self.strip_label)
 
-        self.strip_help_btn = QToolButton()
-        self.strip_help_btn.setObjectName("kali-strip-btn")
-        self.strip_help_btn.setText("/help")
-        self.strip_help_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.strip_help_btn.setToolTip("Show slash command reference")
-        self.strip_help_btn.clicked.connect(lambda: self._handle_slash_command("/help"))
-        strip_lay.addWidget(self.strip_help_btn)
-
-        self.strip_context_btn = QToolButton()
-        self.strip_context_btn.setObjectName("kali-strip-btn")
-        self.strip_context_btn.setText("Context (0)")
-        self.strip_context_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.strip_context_btn.setToolTip("Attach context (active file, selection, Git diff, workspace)")
-        self.strip_context_btn.clicked.connect(lambda: self.context_btn.showMenu())
-        strip_lay.addWidget(self.strip_context_btn)
-
         self.expand_btn = QToolButton()
         self.expand_btn.setObjectName("kali-strip-btn")
-        self._apply_ui_icon(self.expand_btn, "expand")
+        self._apply_ui_icon(self.expand_btn, "expand", size=14)
         self.expand_btn.setCheckable(True)
         self.expand_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.expand_btn.setToolTip("Focus mode — hide sidebar, rail and status bar")
+        self.expand_btn.setAccessibleName("Toggle focus mode")
         self.expand_btn.toggled.connect(self._set_fullscreen)
         strip_lay.addWidget(self.expand_btn)
+
+        self.hide_dock_btn = QToolButton()
+        self.hide_dock_btn.setObjectName("kali-strip-btn")
+        self._apply_ui_icon(self.hide_dock_btn, "close", size=14)
+        self.hide_dock_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.hide_dock_btn.setToolTip("Hide agent panel (Ctrl+Alt+B)")
+        self.hide_dock_btn.setAccessibleName("Hide agent panel")
+        self.hide_dock_btn.clicked.connect(self.hide_dock_requested.emit)
+        strip_lay.addWidget(self.hide_dock_btn)
 
         # ── Selector row: lives under the composer (Kilo-style pills in a
         # later pass). Built now, added to the layout after the composer.
@@ -203,8 +239,9 @@ class ChatPanelUIMixin:
         self.agent_btn = QToolButton()
         self.agent_btn.setObjectName("kali-pill-btn")
         self.agent_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.agent_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self._apply_ui_icon(self.agent_btn, "activity")
-        self.agent_btn.setText("Hybrid Auto  ▾")
+        self.agent_btn.setText("Hybrid Auto")
         self.agent_btn.setToolTip("Agent, model, and Kilo session options")
         self._agent_menu = QMenu(self.agent_btn)
 
@@ -229,10 +266,13 @@ class ChatPanelUIMixin:
             "the workspace, so a second agent run gets its own checkout."
         )
         self._action_worktree_session.triggered.connect(self._new_worktree_agent_session)
-        self._action_bg_agent = self._agent_menu.addAction("Run prompt in background agent")
+        self._action_bg_agent = self._agent_menu.addAction(
+            "Run prompt in background agent (direct writes)"
+        )
         self._action_bg_agent.setToolTip(
-            "Run the composer text as an independent `kilo run` process in "
-            "parallel with the main chat agent. Shows a live card you can stop."
+            "Run the composer text as an independent `kilo run` process in the "
+            "current checkout. This trusted path can write files directly without "
+            "the proposal review flow; prefer 'Run prompt in background worktree'."
         )
         self._action_bg_agent.triggered.connect(self._run_prompt_in_background)
         self._action_bg_worktree = self._agent_menu.addAction(
@@ -271,12 +311,19 @@ class ChatPanelUIMixin:
         self._kilo_close_action = self._agent_menu.addAction("Close current Kilo session")
         self._kilo_close_action.setEnabled(False)
         self._kilo_close_action.triggered.connect(self.close_kilo_session)
+        self._kilo_close_all_action = self._agent_menu.addAction("Close all Kilo sessions")
+        self._kilo_close_all_action.setEnabled(False)
+        self._kilo_close_all_action.triggered.connect(self.close_all_kilo_sessions)
 
         self._agent_menu.addSeparator()
         session_hdr = self._agent_menu.addAction("── Session Utilities ──")
         session_hdr.setEnabled(False)
         self._fork_local_action = self._agent_menu.addAction("Fork KALI session")
         self._fork_local_action.triggered.connect(self.fork_local_session)
+        self._select_all_chat_action = self._agent_menu.addAction("Select all conversation (Ctrl+A)")
+        self._select_all_chat_action.triggered.connect(self.select_all_chat)
+        self._select_messages_action = self._agent_menu.addAction("Select messages…")
+        self._select_messages_action.triggered.connect(self.toggle_message_selection)
         self._export_md_action = self._agent_menu.addAction("Export conversation (.md)…")
         self._export_md_action.triggered.connect(self.export_markdown)
 
@@ -319,6 +366,18 @@ class ChatPanelUIMixin:
         tbl.addWidget(self.role_combo)
         self._role_models: dict[str, str] = {}  # role label -> model id
         self._active_role: str = ""
+
+        # Compatibility chip — reflects stored verification records only.
+        self.model_compat_chip = QLabel("")
+        self.model_compat_chip.setObjectName("kali-chip-3d")
+        self.model_compat_chip.setVisible(False)
+        tbl.addWidget(self.model_compat_chip)
+        self.runtime_model_combo.currentIndexChanged.connect(
+            lambda _i: self._refresh_model_compat_chip()
+        )
+        self.kilo_model.currentIndexChanged.connect(
+            lambda _i: self._refresh_model_compat_chip()
+        )
 
         # Route badge — active backend and locality. Hidden: the agent pill
         # (first in the row) carries the route dot and label.
@@ -365,6 +424,7 @@ class ChatPanelUIMixin:
 
         self.project_pill = QToolButton()
         self.project_pill.setObjectName("chatFooterPill")
+        self.project_pill.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self._apply_ui_icon(self.project_pill, "folder")
         self.project_pill.setCursor(Qt.CursorShape.PointingHandCursor)
         self.project_pill.setToolTip("Open the local project folder")
@@ -375,6 +435,7 @@ class ChatPanelUIMixin:
 
         self.git_pill = QToolButton()
         self.git_pill.setObjectName("chatFooterPill")
+        self.git_pill.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self._apply_ui_icon(self.git_pill, "git_branch")
         self.git_pill.setCursor(Qt.CursorShape.PointingHandCursor)
         self.git_pill.setToolTip("Git branch and working-tree changes")
@@ -407,6 +468,7 @@ class ChatPanelUIMixin:
         # Runtime parameters toggle button
         self.params_btn = QToolButton()
         self.params_btn.setObjectName("kali-pill-btn")
+        self.params_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self._apply_ui_icon(self.params_btn, "settings")
         self.params_btn.setText("Params")
         self.params_btn.setCheckable(True)
@@ -441,6 +503,12 @@ class ChatPanelUIMixin:
 
         layout.addWidget(top_bar)
 
+        self._chat_find_bar = self._build_chat_find_bar()
+        layout.addWidget(self._chat_find_bar)
+
+        self.message_select_bar = self._build_message_select_bar()
+        layout.addWidget(self.message_select_bar)
+
         # Collapsible runtime parameter tuning bar (toggled from the
         # selector row under the composer; added to the layout there).
         self._params_bar = QFrame()
@@ -458,6 +526,15 @@ class ChatPanelUIMixin:
         self.temp_spin.setFixedWidth(64)
         self.temp_spin.setObjectName("kali-input-3d")
         p_lay.addWidget(self.temp_spin)
+
+        p_lay.addWidget(QLabel("Top-P"))
+        self.top_p_spin = QDoubleSpinBox()
+        self.top_p_spin.setRange(0.0, 1.0)
+        self.top_p_spin.setSingleStep(0.05)
+        self.top_p_spin.setDecimals(2)
+        self.top_p_spin.setFixedWidth(64)
+        self.top_p_spin.setObjectName("kali-input-3d")
+        p_lay.addWidget(self.top_p_spin)
 
         p_lay.addWidget(QLabel("Ctx"))
         self.ctx_combo = QComboBox()
@@ -479,7 +556,38 @@ class ChatPanelUIMixin:
         self.tools_enabled_chk.setChecked(True)
         self.tools_enabled_chk.setToolTip("Enable workspace & Git tool calling for KALI Runtime")
         p_lay.addWidget(self.tools_enabled_chk)
+
+        self.lean_tools_chk = QCheckBox("Lean tools")
+        self.lean_tools_chk.setChecked(
+            bool(getattr(self.state.config_service.config.ai, "lean_local_tools", False))
+        )
+        self.lean_tools_chk.setToolTip(
+            "Expose only five core read-only IDE tools to reduce local-model prefill latency"
+        )
+        p_lay.addWidget(self.lean_tools_chk)
         p_lay.addStretch(1)
+
+        # Runtime parameters persist to config.ai and are written into the
+        # project Kilo config for the next local-model task.
+        self.temp_spin.valueChanged.connect(
+            lambda v: self._persist_ai_setting("temperature", round(float(v), 2))
+        )
+        self.top_p_spin.valueChanged.connect(
+            lambda v: self._persist_ai_setting("top_p", round(float(v), 2))
+        )
+        self.ctx_combo.currentIndexChanged.connect(
+            lambda i: self._persist_ai_setting(
+                "ollama_context_tokens", int(self.ctx_combo.itemData(i) or 16384)
+            )
+        )
+        self.keep_alive_combo.currentIndexChanged.connect(
+            lambda i: self._persist_ai_setting(
+                "ollama_keep_alive", str(self.keep_alive_combo.itemData(i) or "30m")
+            )
+        )
+        self.lean_tools_chk.toggled.connect(
+            lambda checked: self._persist_ai_setting("lean_local_tools", bool(checked))
+        )
 
         # Hidden combo widgets kept for API/test compatibility & popup menu sync
         self.kilo_session_combo = QComboBox()
@@ -515,6 +623,18 @@ class ChatPanelUIMixin:
         self.kilo_model.currentTextChanged.connect(lambda *_: self._update_strip())
         self.runtime_model_combo.currentTextChanged.connect(lambda *_: self._update_strip())
         self._enter_kilo_mode()
+        # The shell owns the left Explorer sidebar, so the agent panel starts
+        # with its nested rail collapsed; the header buttons slide it in when
+        # the user wants sessions or the plan.
+        self._select_sidebar_view("chats")
+        self.sidebar_stack.setVisible(False)
+        self.sidebar_toggle.blockSignals(True)
+        self.sidebar_toggle.setChecked(False)
+        self.sidebar_toggle.blockSignals(False)
+        self.plan_toggle.blockSignals(True)
+        self.plan_toggle.setChecked(False)
+        self.plan_toggle.blockSignals(False)
+        self._apply_responsive_layout()
 
         # ── Task card + Live Plan card ────────────────────────────────
         # Result cards span the full chat width so diffs, traces and
@@ -534,6 +654,7 @@ class ChatPanelUIMixin:
         self.chat_scroll.setWidgetResizable(True)
         self.chat_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.chat_scroll.setMinimumHeight(220)
+        self.chat_scroll.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.chat_scroll.setObjectName("kali-well-3d")
         self.chat_body = QWidget()
         self.chat_body.setObjectName("kali-chat-canvas")
@@ -543,6 +664,15 @@ class ChatPanelUIMixin:
         self.chat_layout.addStretch(1)
         self.chat_scroll.setWidget(self.chat_body)
         layout.addWidget(self.chat_scroll, 1)
+
+        self._jump_latest_btn = QPushButton("↓  Jump to latest", self.chat_scroll)
+        self._jump_latest_btn.setObjectName("jumpLatestBtn")
+        self._jump_latest_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._jump_latest_btn.setToolTip("Scroll to the newest message")
+        self._jump_latest_btn.clicked.connect(lambda: self._scroll_chat_to_bottom(force=True))
+        self._jump_latest_btn.hide()
+        self._chat_follow_tail = True
+        self.chat_scroll.verticalScrollBar().valueChanged.connect(self._on_chat_scrolled)
 
         self.transcript = QTextEdit()
         self.transcript.setReadOnly(True)
@@ -594,18 +724,21 @@ class ChatPanelUIMixin:
             chip = QPushButton(label)
             chip.setObjectName("kali-btn-secondary-3d")
             chip.setProperty("secondary", True)
+            chip.setProperty("variant", "followup")
             chip.setToolTip(prompt)
             chip.clicked.connect(lambda _checked=False, p=prompt: self.set_prefilled_prompt(p))
             followup_layout.addWidget(chip)
         checks_chip = QPushButton("Run checks")
         checks_chip.setObjectName("kali-btn-secondary-3d")
         checks_chip.setProperty("secondary", True)
+        checks_chip.setProperty("variant", "followup")
         checks_chip.setToolTip("Run the TypeScript check preset in the Checks panel")
         checks_chip.clicked.connect(self.run_checks_requested.emit)
         followup_layout.addWidget(checks_chip)
         self._fix_verification_btn = QPushButton("Fix verification failures")
         self._fix_verification_btn.setObjectName("kali-btn-secondary-3d")
         self._fix_verification_btn.setProperty("secondary", True)
+        self._fix_verification_btn.setProperty("variant", "followup")
         self._fix_verification_btn.setToolTip(
             "The verification gate reported failing tests/lint. Ask the agent to fix them."
         )
@@ -618,21 +751,27 @@ class ChatPanelUIMixin:
         self._fix_verification_btn.setVisible(False)
         followup_layout.addWidget(self._fix_verification_btn)
         self.followup_bar.setVisible(False)
-        self.followup_bar.setMaximumWidth(920)
+        self.followup_bar.setMaximumWidth(CHAT_COLUMN_MAX)
+        self.followup_bar.setMinimumWidth(0)
         layout.addWidget(self.followup_bar, 0, Qt.AlignmentFlag.AlignHCenter)
 
         composer_wrapper = QWidget()
+        self.composer_wrapper = composer_wrapper
         composer_wrapper.setObjectName("chatComposerWrapper")
-        composer_wrapper.setMaximumWidth(920)
+        composer_wrapper.setMaximumWidth(CHAT_COLUMN_MAX)
+        composer_wrapper.setMinimumWidth(0)
+        composer_wrapper.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         wrapper_layout = QVBoxLayout(composer_wrapper)
-        wrapper_layout.setContentsMargins(12, 4, 12, 10)
+        wrapper_layout.setContentsMargins(14, 4, 14, 8)
         wrapper_layout.setSpacing(0)
 
-        composer = QFrame()
+        composer = ChatSlab(kind="composer")
         composer.setObjectName("chatComposer")
         composer_layout = QVBoxLayout(composer)
-        composer_layout.setContentsMargins(10, 8, 10, 8)
-        composer_layout.setSpacing(6)
+        composer_layout.setContentsMargins(
+            12 + int(SLAB_PAD), 9 + int(SLAB_PAD), 10 + int(SLAB_PAD), 8 + int(SLAB_PAD)
+        )
+        composer_layout.setSpacing(4)
 
         # Attached context chip strip
         self._context_bar = QWidget()
@@ -646,8 +785,6 @@ class ChatPanelUIMixin:
         self.input = _TaskInput()
         self.input.setObjectName("kali-input-3d")
         self._update_placeholder()
-        self.input.setMaximumHeight(144)
-        self.input.setMinimumHeight(48)
         self.input.submit_requested.connect(self.send_message)
         self.input.attach_slash_commands(SLASH_COMMANDS, self._handle_slash_command)
         self.input.set_file_provider(self._mention_file_candidates)
@@ -655,6 +792,10 @@ class ChatPanelUIMixin:
         self.input.quick_context_requested.connect(self.context_requested.emit)
         self.input.mention_file_requested.connect(self._attach_mentioned_file)
         self.input.files_dropped.connect(self._attach_dropped_files)
+        composer.setProperty("focused", "false")
+        self.input.focus_changed.connect(
+            lambda focused, frame=composer: self._set_composer_focus(frame, focused)
+        )
         composer_layout.addWidget(self.input)
 
         # Primary composer row: attach, agent/model, approval mode, budget,
@@ -671,6 +812,11 @@ class ChatPanelUIMixin:
         ctx_menu = QMenu(self.context_btn)
         ctx_menu.addAction("Attach active file", lambda: self.context_requested.emit("active_file"))
         ctx_menu.addAction("Attach editor selection", lambda: self.context_requested.emit("selection"))
+        ctx_menu.addAction(
+            "Attach editor context (cursor + diagnostics)",
+            lambda: self.context_requested.emit("editor_context"),
+        )
+        ctx_menu.addAction("Attach editor diagnostics", lambda: self.context_requested.emit("diagnostics"))
         ctx_menu.addAction("Attach Git diff", lambda: self.context_requested.emit("git_diff"))
         ctx_menu.addAction("Attach workspace overview", lambda: self.context_requested.emit("workspace"))
         ctx_menu.addAction("Attach Kilo rules / AGENTS.md", lambda: self.context_requested.emit("kilo_rules"))
@@ -738,7 +884,7 @@ class ChatPanelUIMixin:
         # default composer stays calm.
         self.details_panel = QWidget()
         self.details_panel.setObjectName("chatDetailsPanel")
-        self.details_panel.setMaximumWidth(920)
+        self.details_panel.setMaximumWidth(CHAT_COLUMN_MAX)
         details_layout = QVBoxLayout(self.details_panel)
         details_layout.setContentsMargins(12, 6, 12, 8)
         details_layout.setSpacing(6)
@@ -781,9 +927,292 @@ class ChatPanelUIMixin:
 
         wrapper_layout.addWidget(composer)
         wrapper_layout.addWidget(self.details_panel)
+        self.composer_hint = QLabel("Enter to send · Shift+Enter newline")
+        self.composer_hint.setObjectName("composerHint")
+        self.composer_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        wrapper_layout.addWidget(self.composer_hint)
         wrapper_layout.addWidget(self.workspace_footer)
 
         layout.addWidget(composer_wrapper, 0, Qt.AlignmentFlag.AlignHCenter)
+    def _build_chat_find_bar(self) -> QFrame:
+        """Compact find bar for searching the visible conversation."""
+        bar = QFrame()
+        bar.setObjectName("chatFindBar")
+        bar.setVisible(False)
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(12, 6, 12, 6)
+        row.setSpacing(6)
+        self._chat_find_input = QLineEdit()
+        self._chat_find_input.setObjectName("chatFindInput")
+        self._chat_find_input.setPlaceholderText("Find in conversation…")
+        self._chat_find_input.setClearButtonEnabled(True)
+        self._chat_find_input.textChanged.connect(self._on_chat_find_changed)
+        self._chat_find_input.returnPressed.connect(self._chat_find_next)
+        row.addWidget(self._chat_find_input, 1)
+        self._chat_find_count = QLabel("")
+        self._chat_find_count.setObjectName("chatFindCount")
+        row.addWidget(self._chat_find_count)
+        self._chat_find_select_btn = QToolButton()
+        self._chat_find_select_btn.setObjectName("chatFindButton")
+        self._chat_find_select_btn.setText("Select matches")
+        self._chat_find_select_btn.setToolTip("Select every matching message for bulk copy")
+        self._chat_find_select_btn.setAccessibleName("Select matching messages")
+        self._chat_find_select_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._chat_find_select_btn.setEnabled(False)
+        self._chat_find_select_btn.clicked.connect(self.select_found_messages)
+        row.addWidget(self._chat_find_select_btn)
+        self._chat_find_prev_btn = QToolButton()
+        self._chat_find_prev_btn.setObjectName("chatFindButton")
+        self._apply_ui_icon(self._chat_find_prev_btn, "chevron_up", size=13)
+        self._chat_find_prev_btn.setToolTip("Previous match (Shift+Enter)")
+        self._chat_find_prev_btn.setAccessibleName("Previous match")
+        self._chat_find_prev_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._chat_find_prev_btn.clicked.connect(self._chat_find_prev)
+        row.addWidget(self._chat_find_prev_btn)
+        self._chat_find_next_btn = QToolButton()
+        self._chat_find_next_btn.setObjectName("chatFindButton")
+        self._apply_ui_icon(self._chat_find_next_btn, "chevron_down", size=13)
+        self._chat_find_next_btn.setToolTip("Next match (Enter)")
+        self._chat_find_next_btn.setAccessibleName("Next match")
+        self._chat_find_next_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._chat_find_next_btn.clicked.connect(self._chat_find_next)
+        row.addWidget(self._chat_find_next_btn)
+        self._chat_find_close_btn = QToolButton()
+        self._chat_find_close_btn.setObjectName("chatFindButton")
+        self._apply_ui_icon(self._chat_find_close_btn, "close", size=13)
+        self._chat_find_close_btn.setToolTip("Close find (Esc)")
+        self._chat_find_close_btn.setAccessibleName("Close chat find")
+        self._chat_find_close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._chat_find_close_btn.clicked.connect(self.hide_chat_find)
+        row.addWidget(self._chat_find_close_btn)
+        self._chat_find_matches: list = []
+        self._chat_find_index = -1
+        return bar
+
+    def _build_message_select_bar(self) -> QFrame:
+        """Selection bar for picking several chat messages at once."""
+        bar = QFrame()
+        bar.setObjectName("chatFindBar")
+        bar.setVisible(False)
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(12, 6, 12, 6)
+        row.setSpacing(6)
+        self._msg_select_count = QLabel("0 messages selected")
+        self._msg_select_count.setObjectName("chatFindCount")
+        row.addWidget(self._msg_select_count)
+        row.addStretch(1)
+        self._msg_select_all_btn = QToolButton()
+        self._msg_select_all_btn.setObjectName("chatFindButton")
+        self._msg_select_all_btn.setText("Select all")
+        self._msg_select_all_btn.setToolTip("Select every message in this chat")
+        self._msg_select_all_btn.setAccessibleName("Select or deselect all messages")
+        self._msg_select_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._msg_select_all_btn.clicked.connect(self.toggle_select_all_messages)
+        row.addWidget(self._msg_select_all_btn)
+        self._msg_copy_selected_btn = QToolButton()
+        self._msg_copy_selected_btn.setObjectName("chatFindButton")
+        self._msg_copy_selected_btn.setText("Copy selected")
+        self._msg_copy_selected_btn.setToolTip("Copy the selected messages to the clipboard")
+        self._msg_copy_selected_btn.setAccessibleName("Copy selected messages")
+        self._msg_copy_selected_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._msg_copy_selected_btn.clicked.connect(self.copy_selected_messages)
+        row.addWidget(self._msg_copy_selected_btn)
+        self._msg_export_selected_btn = QToolButton()
+        self._msg_export_selected_btn.setObjectName("chatFindButton")
+        self._msg_export_selected_btn.setText("Export selected")
+        self._msg_export_selected_btn.setToolTip("Write the selected messages to a Markdown file")
+        self._msg_export_selected_btn.setAccessibleName("Export selected messages")
+        self._msg_export_selected_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._msg_export_selected_btn.clicked.connect(self.export_selected_markdown)
+        row.addWidget(self._msg_export_selected_btn)
+        self._msg_select_done_btn = QToolButton()
+        self._msg_select_done_btn.setObjectName("chatFindButton")
+        self._msg_select_done_btn.setText("Done")
+        self._msg_select_done_btn.setToolTip("Exit message selection (Esc)")
+        self._msg_select_done_btn.setAccessibleName("Exit message selection")
+        self._msg_select_done_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._msg_select_done_btn.clicked.connect(self.exit_message_selection)
+        row.addWidget(self._msg_select_done_btn)
+        return bar
+
+    def show_chat_find(self) -> None:
+        bar = getattr(self, "_chat_find_bar", None)
+        if bar is None:
+            return
+        bar.setVisible(True)
+        self._chat_find_input.setFocus()
+        self._chat_find_input.selectAll()
+        self._on_chat_find_changed(self._chat_find_input.text())
+
+    def hide_chat_find(self) -> None:
+        bar = getattr(self, "_chat_find_bar", None)
+        if bar is None:
+            return
+        bar.setVisible(False)
+        self._chat_find_clear_highlights()
+        self._chat_find_matches = []
+        self._chat_find_index = -1
+        self._chat_find_select_btn.setEnabled(False)
+        self.input.setFocus()
+
+    def _chat_find_clear_highlights(self) -> None:
+        if not hasattr(self, "chat_body"):
+            return
+        for bubble in self.chat_body.findChildren(_MessageBubble):
+            bubble.set_search_state("")
+
+    def _on_chat_find_changed(self, text: str) -> None:
+        self._chat_find_clear_highlights()
+        needle = str(text or "").strip().lower()
+        self._chat_find_matches = []
+        self._chat_find_index = -1
+        if not needle:
+            self._chat_find_count.setText("")
+            self._chat_find_select_btn.setEnabled(False)
+            return
+        for bubble in self.chat_body.findChildren(_MessageBubble):
+            if needle in (getattr(bubble, "raw_text", "") or "").lower():
+                self._chat_find_matches.append(bubble)
+        self._chat_find_select_btn.setEnabled(bool(self._chat_find_matches))
+        if not self._chat_find_matches:
+            self._chat_find_count.setText("No matches")
+            return
+        self._chat_find_index = 0
+        self._chat_find_apply(scroll=True)
+
+    def _chat_find_apply(self, *, scroll: bool) -> None:
+        matches = getattr(self, "_chat_find_matches", [])
+        index = getattr(self, "_chat_find_index", -1)
+        for position, bubble in enumerate(matches):
+            bubble.set_search_state("active" if position == index else "match")
+        if 0 <= index < len(matches):
+            self._chat_find_count.setText(f"{index + 1} of {len(matches)}")
+            if scroll:
+                self.chat_scroll.ensureWidgetVisible(matches[index], 0, 60)
+
+    def _chat_find_next(self) -> None:
+        matches = getattr(self, "_chat_find_matches", [])
+        if not matches:
+            return
+        self._chat_find_index = (self._chat_find_index + 1) % len(matches)
+        self._chat_find_apply(scroll=True)
+
+    def _chat_find_prev(self) -> None:
+        matches = getattr(self, "_chat_find_matches", [])
+        if not matches:
+            return
+        self._chat_find_index = (self._chat_find_index - 1) % len(matches)
+        self._chat_find_apply(scroll=True)
+
+    def _set_composer_focus(self, frame: QFrame, focused: bool) -> None:
+        """Toggle the composer focus ring via the ``focused`` dynamic property."""
+        if frame is None:
+            return
+        frame.setProperty("focused", "true" if focused else "false")
+        if isinstance(frame, ChatSlab):
+            frame.set_state("focus" if focused else "")
+        style = frame.style()
+        style.unpolish(frame)
+        style.polish(frame)
+        frame.update()
+
+    def _sync_chat_column(self) -> None:
+        """Keep the conversation in one centred 780 px column."""
+        if not hasattr(self, "chat_scroll") or not hasattr(self, "chat_layout"):
+            return
+        viewport = self.chat_scroll.viewport()
+        avail = viewport.width() if viewport is not None else self.chat_scroll.width()
+        if avail <= 0:
+            avail = self.chat_scroll.width()
+        content_max = CHAT_COLUMN_MAX - 36
+        side = max(18, (avail - content_max) // 2)
+        margins = self.chat_layout.contentsMargins()
+        if margins.left() != side or margins.right() != side:
+            self.chat_layout.setContentsMargins(side, 16, side, 16)
+        wrapper = getattr(self, "composer_wrapper", None)
+        if wrapper is not None:
+            target = max(300, min(CHAT_COLUMN_MAX, avail - 32))
+            if wrapper.width() != target:
+                wrapper.setFixedWidth(target)
+        followup = getattr(self, "followup_bar", None)
+        if followup is not None:
+            followup.setMaximumWidth(max(300, min(CHAT_COLUMN_MAX, avail - 32)))
+        self._position_jump_latest()
+
+    def _position_jump_latest(self) -> None:
+        button = getattr(self, "_jump_latest_btn", None)
+        if button is None or not button.isVisible():
+            return
+        button.adjustSize()
+        x = (self.chat_scroll.width() - button.width()) // 2
+        y = self.chat_scroll.height() - button.height() - 14
+        button.move(max(0, x), max(0, y))
+        button.raise_()
+
+    def _on_chat_scrolled(self, value: int) -> None:
+        button = getattr(self, "_jump_latest_btn", None)
+        bar = getattr(getattr(self, "chat_scroll", None), "verticalScrollBar", lambda: None)()
+        if button is None or bar is None:
+            return
+        self._chat_follow_tail = (bar.maximum() - value) <= 24
+        should_show = (bar.maximum() - value) > 80
+        if should_show != button.isVisible():
+            button.setVisible(should_show)
+            if should_show:
+                self._position_jump_latest()
+
+    def _apply_responsive_layout(self) -> None:
+        """Adapt header/composer density to the dock width (VS Code sidebar)."""
+        if not hasattr(self, "strip_label"):
+            return
+        self._sync_chat_column()
+        width = self.width()
+        self._reflow_starter_grid(width)
+        compact = width < BREAKPOINTS["dock_compact"]
+        for widget in (
+            getattr(self, "strip_label", None),
+            getattr(self, "budget_chip", None),
+        ):
+            if widget is not None:
+                widget.setVisible(not compact)
+        if compact:
+            for widget in (getattr(self, "approval_chip", None), getattr(self, "details_btn", None)):
+                if widget is not None:
+                    widget.setVisible(False)
+        else:
+            for widget in (getattr(self, "approval_chip", None), getattr(self, "details_btn", None)):
+                if widget is not None:
+                    widget.setVisible(True)
+        for chip in getattr(self, "_hint_chips", []):
+            chip.setVisible(width >= BREAKPOINTS["dock_hint"])
+        hint = getattr(self, "composer_hint", None)
+        if hint is not None:
+            hint.setVisible(width >= BREAKPOINTS["dock_hint"])
+        # Hide the plan toggle entirely when there is no plan rail to show.
+        plan_toggle = getattr(self, "plan_toggle", None)
+        if plan_toggle is not None:
+            plan_toggle.setVisible(not compact)
+
+    def _reflow_starter_grid(self, width: int) -> None:
+        """Stack quick-start tiles in one column when the dock is narrow."""
+        grid = getattr(self, "_starter_grid", None)
+        tiles = getattr(self, "_starter_tiles", None)
+        if grid is None or not tiles:
+            return
+        columns = 2 if width >= 400 else 1
+        if getattr(self, "_starter_grid_columns", None) == columns:
+            return
+        for tile in tiles:
+            grid.removeWidget(tile)
+        for index, tile in enumerate(tiles):
+            row, column = divmod(index, columns)
+            grid.addWidget(tile, row, column)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1 if columns == 2 else 0)
+        self._starter_grid_columns = columns
+        grid.invalidate()
+        grid.activate()
+
     def _sync_approval_chip(self) -> None:
         """Mirror the permission combo's current mode onto the composer chip."""
         chip = getattr(self, "approval_chip", None)
@@ -804,61 +1233,104 @@ class ChatPanelUIMixin:
         self.empty_card.setMaximumWidth(720)
         empty_row = QHBoxLayout()
         empty_row.setContentsMargins(0, 0, 0, 0)
-        empty_row.addStretch(1)
         empty_row.addWidget(self.empty_card, 1)
-        empty_row.addStretch(1)
-        self.chat_layout.insertLayout(0, empty_row)
+        self.chat_layout.insertStretch(0, 1)
+        self.chat_layout.insertLayout(1, empty_row)
+
+    def _dismiss_empty_state(self) -> None:
+        card = getattr(self, "empty_card", None)
+        if card is None:
+            return
+        # A freshly inserted empty card is not shown until the next event-loop
+        # pass, and that pass can re-show it when the layout reparents it.
+        # Hide now and once more after the layout settles.
+        if not card.isHidden():
+            card.setVisible(False)
+        self.chat_layout.setStretch(0, 0)
+        single_shot(self, 0, card.hide)
     def _build_empty_state_card(self) -> QFrame:
         card = QFrame()
         card.setObjectName("kali-card-3d")
+        card.setMinimumWidth(0)
+        card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(20, 22, 20, 20)
-        layout.setSpacing(12)
+        layout.setContentsMargins(22, 30, 22, 20)
+        layout.setSpacing(10)
 
-        hero = QLabel("What can I help you build?")
+        tokens = getattr(self, "_tokens", None) or active_tokens()
+        mark = HoloMark(tokens, size=68, parent=card)
+        mark.setObjectName("emptyStateMark")
+        mark.set_animated(motion_allowed(getattr(self, "state", None)))
+        self.empty_mark = mark
+        layout.addWidget(mark, 0, Qt.AlignmentFlag.AlignHCenter)
+        layout.addSpacing(2)
+
+        from aura.ui.widgets.premium_pages import GradientTextLabel
+
+        hero = GradientTextLabel(
+            "What can I help you build?",
+            tokens,
+            pixel_size=17,
+            align=Qt.AlignmentFlag.AlignHCenter,
+        )
+        hero.setWordWrap(True)
         hero.setObjectName("kali-text-hero")
-        hero.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(hero)
+        layout.addWidget(hero, 0, Qt.AlignmentFlag.AlignHCenter)
 
         self.empty_state = QLabel(
-            "Describe a task and Kilo will plan, edit, and verify it in your workspace.\n"
-            "Attach files with @ Context or pick a quick start below."
+            "Describe a task and the agent will plan, edit, and verify it in your "
+            "workspace. Attach files with @ or pick a quick start."
         )
         self.empty_state.setObjectName("kali-text-muted")
         self.empty_state.setWordWrap(True)
         self.empty_state.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.empty_state)
 
-        starters_row1 = QHBoxLayout()
-        starters_row1.setSpacing(8)
-        starters_row2 = QHBoxLayout()
-        starters_row2.setSpacing(8)
-        starter_specs = [
-            ("Explain active file", "explain_file", "file", starters_row1),
-            ("Review Git diff", "review_diff", "git_branch", starters_row1),
-            ("Find bugs & run tests", "run_tests", "check", starters_row2),
-            ("Refactor & document", "refactor_docs", "activity", starters_row2),
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(10)
+        starters = [
+            ("Explain", "Explain active file", "explain_file", "file", "Active file"),
+            ("Review", "Review Git diff", "review_diff", "git_branch", "Git diff"),
+            ("Fix error", "Fix this error", "fix_error", "alert", "This error"),
+            ("Tests", "Generate tests", "generate_tests", "check", "New tests"),
+            ("Refactor", "Refactor selection", "refactor_selection", "activity", "Selection"),
+            ("Docs", "Add documentation", "add_documentation", "output", "Docstrings"),
         ]
-        for label, kind, icon_name, target_row in starter_specs:
-            btn = QPushButton(label)
-            btn.setObjectName("kali-btn-secondary-3d")
-            self._apply_ui_icon(btn, icon_name)
+        self._starter_tiles: list[StarterTile] = []
+        motion_on = motion_allowed(getattr(self, "state", None))
+        for index, (label, description, kind, icon_name, subtitle) in enumerate(starters):
+            btn = StarterTile(label, icon_name, tokens, card, description=subtitle)
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            btn.setToolTip(f"Start with: {description}")
+            btn.setAccessibleName(description)
+            btn.set_animated(motion_on)
             btn.clicked.connect(lambda _=False, k=kind: self._trigger_starter(k))
-            target_row.addWidget(btn)
-        layout.addLayout(starters_row1)
-        layout.addLayout(starters_row2)
+            self._starter_tiles.append(btn)
+            grid.addWidget(btn, index // 2, index % 2)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(12)
+        self._starter_grid = grid
+        self._starter_grid_columns = 2
+        layout.addSpacing(4)
+        layout.addLayout(grid)
 
+        self._hint_chips: list[QLabel] = []
         hints = QHBoxLayout()
-        hints.setSpacing(8)
+        hints.setSpacing(6)
         hints.addStretch(1)
-        for text in ("Enter  Send", "Shift+Enter  Newline", "Ctrl+K  Commands"):
+        for text in ("Enter Send", "Shift+Enter Newline"):
             chip = QLabel(text)
             chip.setObjectName("kali-chip-3d")
             chip.setProperty("state", "idle")
             hints.addWidget(chip)
+            self._hint_chips.append(chip)
         hints.addStretch(1)
         layout.addLayout(hints)
         return card
+
     def _build_task_card(self) -> QFrame:
         card = QFrame()
         card.setObjectName("kali-card-3d")
@@ -870,7 +1342,7 @@ class ChatPanelUIMixin:
         dot = QLabel("")
         dot.setObjectName("kali-chip-3d")
         dot.setFixedSize(16, 16)
-        dot_icon = ui_icon("activity", "#d29922", size=12)
+        dot_icon = ui_icon("activity", str(self._tokens.get("warning") or "#d6a44a"), size=12)
         if not dot_icon.isNull():
             dot.setPixmap(dot_icon.pixmap(12, 12))
         top.addWidget(dot)
@@ -890,6 +1362,10 @@ class ChatPanelUIMixin:
         self.task_meta = QLabel("0s")
         self.task_meta.setObjectName("kali-text-muted")
         layout.addWidget(self.task_meta)
+        self.coding_task_label = QLabel()
+        self.coding_task_label.setObjectName("kali-text-muted")
+        self.coding_task_label.setVisible(False)
+        layout.addWidget(self.coding_task_label)
         return card
     def _build_approval_card(self) -> QFrame:
         card = QFrame()
@@ -904,7 +1380,7 @@ class ChatPanelUIMixin:
         warn.setObjectName("kali-chip-3d")
         warn.setProperty("state", "warn")
         warn.setFixedSize(18, 18)
-        warn_icon = ui_icon("alert", "#d29922", size=14)
+        warn_icon = ui_icon("alert", str(self._tokens.get("warning") or "#d6a44a"), size=14)
         if not warn_icon.isNull():
             warn.setPixmap(warn_icon.pixmap(14, 14))
         top.addWidget(warn)
@@ -930,18 +1406,31 @@ class ChatPanelUIMixin:
         return card
     def apply_theme(self, tokens: dict) -> None:
         self._tokens = tokens
-        color = str(tokens.get("text_muted") or "#8b8e96")
+        set_active_tokens(tokens)
+        set_active_palette(tokens)
+        color = str(tokens.get("text_muted") or "#989aa3")
         for btn, name, size in getattr(self, "_ui_icon_buttons", []):
             icon = ui_icon(name, color, size=size)
             if not icon.isNull():
                 btn.setIcon(icon)
+        motion_on = motion_allowed(getattr(self, "state", None))
+        mark = getattr(self, "empty_mark", None)
+        if mark is not None:
+            mark.set_tokens(tokens)
+            mark.set_animated(motion_on)
+        for tile in getattr(self, "_starter_tiles", []):
+            tile.set_tokens(tokens)
+            tile.set_animated(motion_on)
         self.approval_diff.apply_theme(tokens)
         for view in self.findChildren(DiffView):
             view.apply_theme(tokens)
         for bubble in self.findChildren(_MessageBubble):
-            bubble._tokens = tokens
+            bubble.set_tokens(tokens)
             if bubble.kind == "assistant" and bubble.raw_text:
                 bubble.set_text(bubble.raw_text)
+        for slab in self.findChildren(ChatSlab):
+            slab.set_tokens(tokens)
+            slab.set_animated(motion_on)
     def export_markdown(self) -> None:
         md = self.transcript.toPlainText().strip()
         if not md:
@@ -957,6 +1446,28 @@ class ChatPanelUIMixin:
         try:
             Path(path).write_text(md, encoding="utf-8")
             self._set_status(f"Exported {Path(path).name}")
+        except OSError as exc:
+            QMessageBox.warning(self, "Export failed", str(exc))
+    def selected_messages_markdown(self) -> str:
+        selected = self.selected_messages()
+        if not selected:
+            return ""
+        return "\n\n---\n\n".join(bubble.raw_text for bubble in selected if bubble.raw_text).strip()
+    def export_selected_markdown(self) -> None:
+        md = self.selected_messages_markdown()
+        if not md:
+            self._set_status("Nothing selected")
+            return
+        root = getattr(getattr(self.state, "workspace", None), "root", None)
+        start = str((root or Path.home()) / "kali-selection.md")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export Selected Messages", start, "Markdown (*.md);;All Files (*)"
+        )
+        if not path:
+            return
+        try:
+            Path(path).write_text(md, encoding="utf-8")
+            self._set_status(f"Exported {len(self.selected_messages())} selected messages")
         except OSError as exc:
             QMessageBox.warning(self, "Export failed", str(exc))
     def _active_model_tooltip(self) -> str:
@@ -1058,27 +1569,40 @@ class ChatPanelUIMixin:
     def clear_chat(self) -> None:
         if self._kilo_worker is not None:
             return
-        while self.chat_layout.count() > 1:
-            item = self.chat_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.deleteLater()
-            elif item.layout() is not None:
-                sub = item.layout()
-                while sub.count():
-                    child = sub.takeAt(0)
-                    child_widget = child.widget()
-                    if child_widget is not None:
-                        child_widget.deleteLater()
+        self._clear_chat_layout()
+        self._message_selecting = False
+        self._chat_follow_tail = True
+        if hasattr(self, "message_select_bar"):
+            self.message_select_bar.setVisible(False)
+        if hasattr(self, "_chat_find_bar"):
+            self._chat_find_bar.setVisible(False)
+            self._chat_find_input.blockSignals(True)
+            self._chat_find_input.clear()
+            self._chat_find_input.blockSignals(False)
+            self._chat_find_matches = []
+            self._chat_find_index = -1
         self._insert_empty_card()
         self.transcript.clear()
         self._active_assistant = None
         self._active_thought = None
         self._active_trace = None
+        self._active_tool_group = None
+        self._persisted_tool_keys = set()
+        self._tool_terminal = set()
+        self._tool_cards = {}
+        self._session_digest_turns = []
         self._streaming_label = None
+        self._recovery_cards = {}
+        self._recovery_group = None
+        self._recovery_group_header = None
+        self._recovery_group_body = None
+        self._recovery_group_body_layout = None
+        self._recovery_group_count = 0
         self.plan_card.setVisible(False)
         self.task_card.setVisible(False)
         self.approval_card.setVisible(False)
+        if hasattr(self, "_kilo_approval_bar"):
+            self._kilo_approval_bar.setVisible(False)
         self.followup_bar.setVisible(False)
         self._attached_contexts.clear()
         self._rebuild_context_bar()
@@ -1093,45 +1617,97 @@ class ChatPanelUIMixin:
         self._kilo_replay_user_open = False
         self.kilo_session_combo.setCurrentIndex(0)
         self._sync_kilo_session_actions()
+        self.input.clear()
+        try:
+            self._kilo_queue.clear()
+            self._update_queue_label()
+        except Exception:
+            pass
+        self._kilo_pending_prompt = ""
+        self._pending_kilo_permission = None
+        self._kilo_connect_pending = None
+        self._kilo_task_id = ""
+        self._kilo_task_cwd = ""
+        self._kilo_registration_id = ""
+        self._kilo_files_inspected = []
+        self._verify_retries = 0
+        self._verify_last_signature = ""
+        self._verify_turns_without_change = 0
         self._set_status("Ready")
+        self.session_updated.emit("")
+    def _clear_chat_layout(self) -> None:
+        while self.chat_layout.count():
+            item = self.chat_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.hide()
+                widget.deleteLater()
+            elif item.layout() is not None:
+                self._clear_nested_layout(item.layout())
+
+    def _clear_nested_layout(self, layout) -> None:
+        while layout.count():
+            child = layout.takeAt(0)
+            widget = child.widget()
+            if widget is not None:
+                widget.hide()
+                widget.deleteLater()
+            elif child.layout() is not None:
+                self._clear_nested_layout(child.layout())
+
     def _toggle_sessions_sidebar(self, checked: bool) -> None:
         stack = getattr(self, "sidebar_stack", None)
-        if stack is not None:
-            stack.setVisible(checked and not getattr(self, "_fullscreen", False))
+        if stack is None:
+            sidebar = getattr(self, "sessions_sidebar", None)
+            if sidebar is not None:
+                sidebar.setVisible(checked and not getattr(self, "_fullscreen", False))
             return
-        sidebar = getattr(self, "sessions_sidebar", None)
-        if sidebar is not None:
-            sidebar.setVisible(checked and not getattr(self, "_fullscreen", False))
+        if checked:
+            self._select_sidebar_view("chats")
+            return
+        stack.setVisible(False)
+        plan_toggle = getattr(self, "plan_toggle", None)
+        if plan_toggle is not None:
+            plan_toggle.blockSignals(True)
+            plan_toggle.setChecked(False)
+            plan_toggle.blockSignals(False)
+        self.sidebar_visibility_changed.emit(False)
+
     def _toggle_plan_sidebar(self, checked: bool) -> None:
         if not hasattr(self, "plan_sidebar"):
             return
         if checked:
             self._select_sidebar_view("plan")
-        else:
-            self._select_sidebar_view(getattr(self, "_pre_plan_view", "files"))
+            return
+        stack = getattr(self, "sidebar_stack", None)
+        if stack is not None:
+            stack.setVisible(False)
+        sidebar_toggle = getattr(self, "sidebar_toggle", None)
+        if sidebar_toggle is not None:
+            sidebar_toggle.blockSignals(True)
+            sidebar_toggle.setChecked(False)
+            sidebar_toggle.blockSignals(False)
+        self.sidebar_visibility_changed.emit(False)
     def _select_sidebar_view(self, view: str) -> None:
-        """Switch the left-rail view: chats | files | search | git | plan."""
-        if view in ("files", "search", "git") and self._explorer_page is None:
-            view = "plan"
+        """Switch the agent rail view: chats | plan.
+
+        Files, Search and Git are owned by the shell's Explorer dock; legacy
+        callers asking for them land on Chats instead of a second copy.
+        """
+        if view in ("files", "search", "git"):
+            view = "chats"
         if view == "chats":
             self.sidebar_pages.setCurrentWidget(self.sessions_sidebar)
             self._sidebar_view = "chats"
-        elif view in ("files", "search", "git"):
-            switch = getattr(self._explorer_page, "switch_tab", None)
-            if callable(switch):
-                switch(view)
-            self.sidebar_pages.setCurrentWidget(self._explorer_page)
-            self._sidebar_view = view
         elif view == "plan" and hasattr(self, "plan_sidebar"):
             if self._sidebar_view != "plan":
                 self._pre_plan_view = self._sidebar_view
             self.sidebar_pages.setCurrentWidget(self.plan_sidebar)
             self._sidebar_view = "plan"
         else:
-            # Unknown/legacy views (e.g. "chats") fall back to the default.
-            fallback = "files" if self._explorer_page is not None else "plan"
-            if fallback != view or view != self._sidebar_view:
-                self._select_sidebar_view(fallback)
+            # Unknown/legacy views fall back to Chats.
+            if view != "chats" or self._sidebar_view != "chats":
+                self._select_sidebar_view("chats")
                 return
 
         plan_toggle = getattr(self, "plan_toggle", None)
@@ -1142,20 +1718,41 @@ class ChatPanelUIMixin:
 
         # Choosing a view implies the rail should be visible.
         stack = getattr(self, "sidebar_stack", None)
-        if stack is not None and not stack.isVisible():
+        if stack is not None:
             stack.setVisible(True)
-            sidebar_toggle = getattr(self, "sidebar_toggle", None)
-            if sidebar_toggle is not None and not sidebar_toggle.isChecked():
-                sidebar_toggle.blockSignals(True)
-                sidebar_toggle.setChecked(True)
-                sidebar_toggle.blockSignals(False)
+        sidebar_toggle = getattr(self, "sidebar_toggle", None)
+        if sidebar_toggle is not None and not sidebar_toggle.isChecked():
+            sidebar_toggle.blockSignals(True)
+            sidebar_toggle.setChecked(True)
+            sidebar_toggle.blockSignals(False)
 
         self.sidebar_view_changed.emit(self._sidebar_view)
+        self.sidebar_visibility_changed.emit(True)
     def select_sidebar_view(self, view: str) -> None:
         """Public entry point used by the shell (palette, rail, shortcuts)."""
         self._select_sidebar_view(view)
     def current_sidebar_view(self) -> str:
         return getattr(self, "_sidebar_view", "files")
+    def toggle_agent_chats(self) -> None:
+        """Toggle the agent's nested Chats rail (keyboard/palette entry)."""
+        stack = getattr(self, "sidebar_stack", None)
+        active = stack is not None and stack.isVisible() and self._sidebar_view == "chats"
+        toggle = getattr(self, "sidebar_toggle", None)
+        if toggle is not None:
+            toggle.setChecked(not active)
+        else:
+            self._toggle_sessions_sidebar(not active)
+    def toggle_agent_plan(self) -> None:
+        """Toggle the agent's nested Plan rail (keyboard/palette entry)."""
+        if not hasattr(self, "plan_sidebar"):
+            return
+        stack = getattr(self, "sidebar_stack", None)
+        active = stack is not None and stack.isVisible() and self._sidebar_view == "plan"
+        toggle = getattr(self, "plan_toggle", None)
+        if toggle is not None:
+            toggle.setChecked(not active)
+        else:
+            self._toggle_plan_sidebar(not active)
     def _build_plan_sidebar(self) -> QWidget:
         """Build the plan sidebar widget (Qoder-style plan panel)."""
         from aura.ui.qt import QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, Qt, QVBoxLayout, QWidget
@@ -1169,10 +1766,15 @@ class ChatPanelUIMixin:
         # Header
         header = QHBoxLayout()
         header.setSpacing(6)
+        header.setContentsMargins(4, 2, 4, 0)
         title = QLabel("Plan")
-        title.setObjectName("kali-text-strong")
+        title.setObjectName("planRailTitle")
         header.addWidget(title)
         header.addStretch(1)
+        self.plan_rail_progress = QLabel("")
+        self.plan_rail_progress.setObjectName("planRailProgress")
+        self.plan_rail_progress.setVisible(False)
+        header.addWidget(self.plan_rail_progress)
         layout.addLayout(header)
 
         # Steps area (scrollable)
@@ -1210,6 +1812,7 @@ class ChatPanelUIMixin:
                 w.deleteLater()
 
         done_count = 0
+        added = 0
         for i, step in enumerate(steps):
             content = str(step.get("content") or step.get("title") or step.get("text") or "").strip()
             if not content:
@@ -1226,36 +1829,42 @@ class ChatPanelUIMixin:
             row_layout.setSpacing(6)
 
             num_label = QLabel(f"{i+1}.")
-            num_label.setObjectName("kali-text-muted")
+            num_label.setObjectName("planStepNum")
             num_label.setFixedWidth(20)
             row_layout.addWidget(num_label)
 
             glyph_label = QLabel("")
             glyph_label.setObjectName("kali-chip-3d")
             glyph_label.setProperty("state", status)
-            glyph_label.setFixedSize(18, 18)
+            glyph_label.setFixedSize(16, 16)
             step_icon = _plan_step_icon(status)
             if not step_icon.isNull():
-                glyph_label.setPixmap(step_icon.pixmap(14, 14))
+                glyph_label.setPixmap(step_icon.pixmap(12, 12))
             row_layout.addWidget(glyph_label)
 
             content_label = QLabel(content)
             content_label.setWordWrap(True)
-            content_label.setObjectName("kali-text")
+            content_label.setObjectName("planStepText")
             row_layout.addWidget(content_label, 1)
 
             self.plan_steps_layout.addWidget(row)
+            added += 1
 
-        total = self.plan_steps_layout.count() - 1  # -1 for stretch
-        if total > 0:
+        self.plan_steps_layout.addStretch(1)
+        if added > 0:
             self.plan_execute_btn.setVisible(True)
+            self.plan_rail_progress.setText(f"{done_count}/{added} done")
+            self.plan_rail_progress.setVisible(True)
         else:
             self.plan_execute_btn.setVisible(False)
+            self.plan_rail_progress.setText("")
+            self.plan_rail_progress.setVisible(False)
+        self.plan_updated.emit([dict(step) for step in steps if isinstance(step, dict)])
     def _ensure_trace(self) -> _ExecutionTrace:
         """The active turn's execution trace, created lazily after the bubble."""
         if self._active_trace is not None:
             return self._active_trace
-        self.empty_card.setVisible(False)
+        self._dismiss_empty_state()
         trace = _ExecutionTrace(parent=self.chat_body)
         idx = self.chat_layout.count() - 1
         if self._active_assistant is not None:
@@ -1264,7 +1873,7 @@ class ChatPanelUIMixin:
                 idx = bubble_idx + 1
         self.chat_layout.insertWidget(idx, trace)
         self._active_trace = trace
-        QTimer.singleShot(0, self._scroll_chat_to_bottom)
+        single_shot(self, 0, self._scroll_chat_to_bottom)
         return trace
     def _route_to_trace(self, widget: QWidget) -> None:
         """Move an already-inserted feed card into the active trace, if any."""
@@ -1276,7 +1885,7 @@ class ChatPanelUIMixin:
         """Ensure the subagent fan-out card exists and is visible."""
         if self._active_fanout is not None:
             return self._active_fanout
-        self.empty_card.setVisible(False)
+        self._dismiss_empty_state()
         fanout = _SubagentFanOutCard(parent=self.chat_body)
         # Insert after the active assistant bubble
         idx = self.chat_layout.count() - 1
@@ -1286,7 +1895,7 @@ class ChatPanelUIMixin:
                 idx = bubble_idx + 1
         self.chat_layout.insertWidget(idx, fanout)
         self._active_fanout = fanout
-        QTimer.singleShot(0, self._scroll_chat_to_bottom)
+        single_shot(self, 0, self._scroll_chat_to_bottom)
         return fanout
     def _on_checkpoint_diff(self, checkpoint_id: str) -> None:
         """Show diff for selected checkpoint."""
@@ -1295,16 +1904,33 @@ class ChatPanelUIMixin:
         """Restore selected checkpoint."""
         self._set_status(f"Restoring checkpoint {checkpoint_id}...")
     def _hide_streaming_indicator(self) -> None:
+        timer = getattr(self, "_streaming_pulse_timer", None)
+        if timer is not None:
+            timer.stop()
+            timer.deleteLater()
+            self._streaming_pulse_timer = None
         label = getattr(self, "_streaming_label", None)
         if label is not None:
             self.chat_layout.removeWidget(label)
             label.deleteLater()
         self._streaming_label = None
-    def _scroll_chat_to_bottom(self) -> None:
+    def _scroll_chat_to_bottom(self, force: bool = False) -> None:
         bar = self.chat_scroll.verticalScrollBar()
+        if not force and not getattr(self, "_chat_follow_tail", True):
+            return
         bar.setValue(bar.maximum())
+    def _place_tool_card(self, card: _ToolCard) -> None:
+        """Group consecutive tool cards under one collapsible activity block."""
+        group = getattr(self, "_active_tool_group", None)
+        if group is None:
+            group = _ToolActivityGroup(parent=self.chat_body)
+            self.chat_layout.insertWidget(self.chat_layout.count() - 1, group)
+            self._active_tool_group = group
+        group.add_card(card)
+
     def _add_bubble(self, author: str, body: str, *, kind: str = "assistant") -> _MessageBubble:
-        self.empty_card.setVisible(False)
+        self._dismiss_empty_state()
+        self._active_tool_group = None
         bubble = _MessageBubble(
             author,
             body,
@@ -1315,25 +1941,72 @@ class ChatPanelUIMixin:
         bubble.code_insert_requested.connect(self.code_insert_requested.emit)
         bubble.diff_apply_requested.connect(self._on_diff_apply)
         bubble.diff_revert_requested.connect(self._on_diff_revert)
+        bubble.selection_toggled.connect(
+            lambda checked, b=bubble: self._on_message_selection_toggled(b, checked)
+        )
+        bubble.select_all_requested.connect(self.select_all_messages)
+        bubble.select_kind_requested.connect(self.select_messages_by_kind)
+        bubble.selection_clicked.connect(
+            lambda shift, b=bubble: self._on_message_clicked(b, shift)
+        )
+        if self.is_selecting_messages():
+            bubble.set_selectable(True)
         self.chat_layout.insertWidget(self.chat_layout.count() - 1, bubble)
+        self._animate_in(bubble)
         self.transcript.moveCursor(self.transcript.textCursor().MoveOperation.End)
         if body:
             prefix = f"{author}: " if author else ""
             self.transcript.insertPlainText(f"{prefix}{body}\n")
-        QTimer.singleShot(0, self._scroll_chat_to_bottom)
+        single_shot(self, 0, self._scroll_chat_to_bottom)
         return bubble
-    def _add_tool_row(self, title: str, detail: str = "", *, ok: bool = True) -> _ToolCard:
-        self.empty_card.setVisible(False)
+    def _animate_in(self, widget: QWidget) -> None:
+        """Short fade-in owned by the centralized motion lifecycle helper."""
+        config_service = getattr(getattr(self, "state", None), "config_service", None)
+        if not motion_allowed(config_service):
+            return
+        fade_in(widget, 160)
+
+    def _add_tool_row(
+        self,
+        title: str,
+        detail: str = "",
+        *,
+        ok: bool = True,
+        persist: bool = True,
+    ) -> _ToolCard:
+        self._dismiss_empty_state()
         state = "done" if ok else "fail"
         card = _ToolCard(title, detail, state=state, parent=self.chat_body)
         if self._active_trace is not None:
             self._active_trace.add_event(card)
         else:
-            self.chat_layout.insertWidget(self.chat_layout.count() - 1, card)
+            self._place_tool_card(card)
         self.transcript.moveCursor(self.transcript.textCursor().MoveOperation.End)
         self.transcript.insertPlainText(f"{title}\n{detail}\n" if detail else f"{title}\n")
-        QTimer.singleShot(0, self._scroll_chat_to_bottom)
+        if persist:
+            self._append_session_message(
+                "tool",
+                detail or title,
+                meta={"title": title, "detail": detail, "ok": bool(ok)},
+            )
+        single_shot(self, 0, self._scroll_chat_to_bottom)
         return card
+
+    def _record_tool_card(self, key: str, title: str, detail: str, *, ok: bool = True) -> None:
+        """Persist a completed/failed tool card once per tool key."""
+        persisted = getattr(self, "_persisted_tool_keys", None)
+        if persisted is None:
+            persisted = set()
+            self._persisted_tool_keys = persisted
+        marker = str(key or title or "")
+        if not marker or marker in persisted:
+            return
+        persisted.add(marker)
+        self._append_session_message(
+            "tool",
+            detail or title,
+            meta={"title": title, "detail": detail, "ok": bool(ok)},
+        )
     def _ensure_tool_card(
         self,
         tool_id: str,
@@ -1357,11 +2030,11 @@ class ChatPanelUIMixin:
             if self._active_trace is not None:
                 self._active_trace.add_event(card)
             else:
-                self.chat_layout.insertWidget(self.chat_layout.count() - 1, card)
+                self._place_tool_card(card)
             self.transcript.moveCursor(self.transcript.textCursor().MoveOperation.End)
             self.transcript.insertPlainText(f"{title}\n")
             self._tool_cards[tool_id] = card
-            QTimer.singleShot(0, self._scroll_chat_to_bottom)
+            single_shot(self, 0, self._scroll_chat_to_bottom)
         else:
             if state == "running":
                 card.set_running(detail)
@@ -1407,7 +2080,7 @@ class ChatPanelUIMixin:
         self._route_to_trace(bubble)
         return bubble
     def _add_code_card(self, title: str, text: str) -> _MessageBubble:
-        bubble = self._add_bubble("Code", title, kind="assistant")
+        bubble = self._add_bubble("Code", "", kind="assistant")
         block = _CodeBlock(title, text[:12000], parent=bubble)
         block.insert_requested.connect(self.code_insert_requested.emit)
         bubble.add_widget(block)
