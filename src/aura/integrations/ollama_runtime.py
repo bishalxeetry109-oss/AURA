@@ -31,6 +31,7 @@ DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 # vars always win (setdefault below).
 MANAGED_OLLAMA_ENV = {
     "OLLAMA_KEEP_ALIVE": "1h",
+    "OLLAMA_CONTEXT_LENGTH": "16384",
     "OLLAMA_NUM_PARALLEL": "2",
     "OLLAMA_FLASH_ATTENTION": "1",
     "OLLAMA_KV_CACHE_TYPE": "q8_0",
@@ -123,6 +124,134 @@ class OllamaRuntimeManager:
         models = data.get("models")
         return models if isinstance(models, list) else []
 
+    def effective_context(
+        self,
+        model: str,
+        *,
+        configured_context: int | None = None,
+        model_max_context: int | None = None,
+        pinned_context: int | None = None,
+    ) -> dict[str, Any]:
+        """Resolve the context Ollama will actually use for ``model``.
+
+        Kilo's ``limit.context`` controls its own outgoing trimming but is not
+        forwarded to Ollama's inference request. Ollama uses the runner's slot
+        context (``/api/ps``), which comes from OLLAMA_CONTEXT_LENGTH for a
+        KALI-managed server or the server/model default for an external one.
+
+        ``pinned_context`` is the ``num_ctx`` the caller forwards on every
+        request (the Kilo bridge does this), so Ollama will run ``model`` at
+        that context even before the first request loads it.
+        """
+        clean = str(model or "").removeprefix("ollama/").strip()
+        runtime_context = 0
+        loaded = False
+        for entry in self.list_running_models():
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or entry.get("model") or "").removeprefix("ollama/").strip()
+            if name != clean:
+                continue
+            loaded = True
+            ctx = entry.get("context_length")
+            if isinstance(ctx, int) and ctx > 0:
+                runtime_context = ctx
+            break
+        managed = bool(self._load_state().get("owned_by_kali"))
+        source = "runtime-loaded" if runtime_context else ""
+        if not runtime_context:
+            env_ctx = os.environ.get("OLLAMA_CONTEXT_LENGTH", "").strip()
+            if env_ctx.isdigit() and int(env_ctx) > 0:
+                runtime_context = int(env_ctx)
+                source = "environment"
+            elif managed and isinstance(configured_context, int) and configured_context > 0:
+                runtime_context = int(configured_context)
+                source = "managed-config"
+            elif isinstance(pinned_context, int) and pinned_context > 0:
+                runtime_context = int(pinned_context)
+                source = "request-num-ctx"
+            else:
+                runtime_context = 0
+                source = "external-default"
+        configured = int(configured_context or 0)
+        model_max = int(model_max_context or 0)
+        candidates = [value for value in (model_max, configured) if value > 0]
+        if runtime_context > 0:
+            candidates.append(runtime_context)
+        context = min(candidates) if candidates else 4096
+        return {
+            "model": clean,
+            "effective_context": context,
+            "runtime_context": runtime_context,
+            "configured_context": configured,
+            "model_max_context": model_max,
+            "source": source,
+            "model_loaded": loaded,
+            "managed_by_kali": managed,
+        }
+
+    @staticmethod
+    def plan_loaded_models(
+        running_models: list[dict[str, Any]],
+        *,
+        target_model: str,
+        active_models: set[str] | None = None,
+    ) -> dict[str, Any]:
+        """Plan safe unloads of idle models before starting a new inference."""
+        clean_target = str(target_model or "").removeprefix("ollama/").strip()
+        active = {str(m).removeprefix("ollama/").strip() for m in (active_models or set()) if str(m).strip()}
+        loaded: list[dict[str, Any]] = []
+        for entry in running_models or []:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or entry.get("model") or "").removeprefix("ollama/").strip()
+            if not name:
+                continue
+            loaded.append(
+                {
+                    "name": name,
+                    "size_bytes": int(entry.get("size") or 0),
+                    "context_length": entry.get("context_length"),
+                    "expires_at": entry.get("expires_at", ""),
+                }
+            )
+        names = {item["name"] for item in loaded}
+        unload_candidates = [
+            item["name"]
+            for item in loaded
+            if item["name"] != clean_target and item["name"] not in active
+        ]
+        return {
+            "target_model": clean_target,
+            "target_loaded": clean_target in names,
+            "loaded_models": loaded,
+            "active_models": sorted(active),
+            "unload_candidates": unload_candidates,
+            "conflict_models": sorted(names & active - {clean_target}),
+        }
+
+    def release_idle_models(
+        self,
+        target_model: str,
+        *,
+        active_models: set[str] | None = None,
+        unload: bool = True,
+    ) -> dict[str, Any]:
+        """Unload idle models only; never touches models in active inference."""
+        plan = self.plan_loaded_models(
+            self.list_running_models(),
+            target_model=target_model,
+            active_models=active_models,
+        )
+        unloaded: list[str] = []
+        if unload:
+            for name in plan["unload_candidates"]:
+                result = self.unload_model(name)
+                if not result.get("error"):
+                    unloaded.append(name)
+        plan["unloaded"] = unloaded
+        return plan
+
     def status(self) -> OllamaRuntimeStatus:
         exe = self.detect_executable()
         api = self.api_version()
@@ -146,7 +275,12 @@ class OllamaRuntimeManager:
         )
 
     # -- lifecycle -----------------------------------------------------
-    def start(self, *, wait_seconds: float = 8.0) -> OllamaRuntimeStatus:
+    def start(
+        self,
+        *,
+        wait_seconds: float = 8.0,
+        context_length: int | None = None,
+    ) -> OllamaRuntimeStatus:
         current = self.status()
         if current.api_reachable:
             return current
@@ -155,7 +289,10 @@ class OllamaRuntimeManager:
             return current
 
         env = os.environ.copy()
-        for key, value in MANAGED_OLLAMA_ENV.items():
+        managed_env = dict(MANAGED_OLLAMA_ENV)
+        if isinstance(context_length, int) and context_length > 0:
+            managed_env["OLLAMA_CONTEXT_LENGTH"] = str(context_length)
+        for key, value in managed_env.items():
             env.setdefault(key, value)
         proc = subprocess.Popen(
             [current.executable, "serve"],
@@ -215,6 +352,21 @@ class OllamaRuntimeManager:
     def show_model(self, name: str) -> dict[str, Any]:
         data = self._post_json("/api/show", {"model": name})
         return data if isinstance(data, dict) else {}
+
+    def model_max_context(self, name: str) -> int:
+        """Read the model's advertised maximum context from ``/api/show``."""
+        clean = str(name or "").removeprefix("ollama/").strip()
+        if not clean:
+            return 0
+        try:
+            info = self.show_model(clean).get("model_info")
+        except Exception:
+            return 0
+        if isinstance(info, dict):
+            for key, value in info.items():
+                if str(key).endswith(".context_length") and isinstance(value, int) and value > 0:
+                    return value
+        return 0
 
     def delete_model(self, name: str) -> dict[str, Any]:
         return self._delete_json("/api/delete", {"model": name})
@@ -417,10 +569,10 @@ class OllamaRuntimeManager:
             check=False,
         )
 
-    def _get_json(self, path: str) -> dict[str, Any] | None:
+    def _get_json(self, path: str, timeout: float = 6) -> dict[str, Any] | None:
         try:
             req = Request(f"{self.base_url}{path}", headers={"Accept": "application/json"})
-            with urlopen(req, timeout=3) as resp:
+            with urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
             return data if isinstance(data, dict) else {"data": data}
         except Exception:

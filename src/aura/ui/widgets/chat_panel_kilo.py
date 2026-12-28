@@ -6,14 +6,6 @@ import time
 import uuid
 from pathlib import Path
 
-from aura.core.targeted_tests import derive_targeted_tests, targeted_pytest_command
-from aura.core.verify_loop import (
-    compact_failures,
-    failure_signature,
-    git_changed_paths,
-    model_check_failure,
-    next_verify_action,
-)
 from aura.integrations.git import GitAdapter
 from aura.integrations.kilo_acp import ACPEvent, ACPOption, PermissionRequest
 from aura.storage.db import SessionRecord
@@ -26,11 +18,8 @@ from aura.ui.widgets.chat_panel_ui import (  # shared helpers
     _esc,
 )
 from aura.ui.widgets.chat_workers import (
-    KiloDiscoveryWorker,
     _EmbeddingIndexWorker,
-    _KiloControlWorker,
     _SymbolIndexWorker,
-    _VerifyWorker,
 )
 
 _DETACHED_WORKERS: set[object] = set()
@@ -223,114 +212,11 @@ class ChatPanelKiloMixin:
         config = getattr(self.state.model_manager, "config", None)
         ai = getattr(config, "ai", None)
         return bool(getattr(ai, "local_only", False))
-    def _enter_kilo_mode(self) -> None:
-        """Kilo CLI is the only agent backend; reveal its controls once."""
-        self.kilo_model.setVisible(True)
-        self.kilo_mode_combo.setVisible(self.kilo_mode_combo.count() > 0)
-        self.kilo_session_combo.setVisible(True)
-        self.kilo_auto_approve.setVisible(True)
-        if hasattr(self, "setup_kilo_ollama_btn"):
-            self.setup_kilo_ollama_btn.setVisible(True)
-        if hasattr(self, "test_kilo_ollama_btn"):
-            self.test_kilo_ollama_btn.setVisible(True)
-        if hasattr(self, "runtime_model_combo"):
-            self.runtime_model_combo.setVisible(False)
-        if hasattr(self, "params_btn"):
-            # Temperature/context/keep-alive write into the project Kilo config
-            # for the next local task, so the parameter bar stays available.
-            self.params_btn.setVisible(True)
-            self._params_bar.setVisible(self.params_btn.isChecked())
-        if hasattr(self, "tools_enabled_chk"):
-            self.tools_enabled_chk.setVisible(False)
-        if hasattr(self, "lean_tools_chk"):
-            self.lean_tools_chk.setVisible(True)
-        self._update_route_chip()
-        self._update_placeholder()
-        self._refresh_kilo_session_choices()
-        self._start_kilo_discovery()
-    def _start_kilo_discovery(self) -> None:
-        if self._kilo_discovery_status is not None or self._kilo_discovery_worker is not None:
-            return
-        self._set_status("Checking Kilo installation...")
-        worker = KiloDiscoveryWorker(
-            self._kilo,
-            include_all_models=not self._is_local_only(),
-            parent=self,
-        )
-        worker.completed.connect(self._on_kilo_discovery_complete)
-        worker.finished.connect(worker.deleteLater)
-        worker.finished.connect(self._cleanup_kilo_discovery)
-        self._kilo_discovery_worker = worker
-        worker.start()
     @Slot(object)
-    def _on_kilo_connect_ready(self, _client: object) -> None:
-        self._kilo_connect_worker = None
-        pending = self._kilo_connect_pending
-        self._kilo_connect_pending = None
-        self.send_btn.setEnabled(True)
-        if pending is None:
-            return
-        text, status, display_title, deferred = pending
-        # Config and client were already prepared for this send; re-writing
-        # them now trips Kilo's own config normalisation and needlessly
-        # discards the freshly connected client.
-        self._kilo_skip_config_sync = True
-        try:
-            self._start_kilo_task(text, status, display_title=display_title, deferred=deferred)
-        finally:
-            self._kilo_skip_config_sync = False
 
     @Slot(str)
-    def _on_kilo_connect_failed(self, err: str) -> None:
-        self._kilo_connect_worker = None
-        pending = self._kilo_connect_pending
-        self._kilo_connect_pending = None
-        self._kilo_acp_client = None
-        self._release_coordinator_task(state="failed")
-        self._kilo_task_id = ""
-        self.send_btn.setEnabled(True)
-        self.cancel_btn.setVisible(False)
-        self.cancel_btn.setEnabled(False)
-        self._append_html(
-            f"<i style='color:{self._tokens['error']}'>"
-            f"{_esc(f'Kilo ACP connection failed: {err}')}</i><br>"
-        )
-        if pending is not None:
-            text, _status, display_title, _deferred = pending
-            self.input.setPlainText((display_title or text).strip())
-        self._set_status("Kilo connection failed")
 
     @Slot()
-    def _cleanup_kilo_discovery(self) -> None:
-        self._kilo_discovery_worker = None
-    def _select_kilo_session_by_id(self, session_id: str) -> None:
-        idx = self.kilo_session_combo.findData(session_id)
-        if idx >= 0:
-            self.kilo_session_combo.setCurrentIndex(idx)
-    def _sync_kilo_session_actions(self) -> None:
-        can_control = bool(
-            self._kilo_session_id
-            and self._kilo_acp_client is not None
-            and self._kilo_acp_client.initialized
-            and not self.is_running()
-        )
-        caps = self._kilo_acp_client.capabilities if self._kilo_acp_client else None
-        self._kilo_fork_action.setEnabled(bool(can_control and caps and caps.fork_session))
-        self._kilo_close_action.setEnabled(bool(can_control and caps and caps.close_session))
-    def fork_kilo_session(self) -> None:
-        client = self._kilo_acp_client
-        sid = self._kilo_session_id
-        root = self.state.workspace.root
-        if not client or not sid or root is None or self._kilo_control_worker is not None:
-            return
-        self._set_status("Forking Kilo session…")
-        worker = _KiloControlWorker("fork", lambda: client.fork_session(sid, str(root)), self)
-        worker.completed.connect(self._on_kilo_control_ok)
-        worker.failed.connect(self._on_kilo_control_failed)
-        worker.finished.connect(worker.deleteLater)
-        worker.finished.connect(self._cleanup_kilo_control)
-        self._kilo_control_worker = worker
-        worker.start()
     @Slot()
     def _cleanup_kilo_control(self) -> None:
         self._kilo_control_worker = None
@@ -525,180 +411,10 @@ class ChatPanelKiloMixin:
             storage.log_audit(session_id, "kilo_permission", args, result, approved)
         except (OSError, sqlite3.Error) as exc:
             self._append_html(f"<pre>[audit error] {_esc(str(exc))}</pre>")
-    def _auto_verify_settings(self) -> tuple[bool, int]:
-        ai = self.state.config_service.config.ai
-        autonomous = self._autonomous_enabled()
-        enabled = bool(getattr(ai, "auto_verify", True)) or autonomous
-        max_retries = max(0, int(getattr(ai, "auto_verify_max_retries", 3) or 0))
-        if autonomous:
-            max_retries = max(max_retries, 3)
-        return enabled, max_retries
-    def _model_check_failure_since(self, started_at: float, root) -> tuple[int, str, str] | None:
-        """Read the model-run check snapshot and return a failure from this turn."""
-        if started_at <= 0:
-            return None
-        try:
-            import json
 
-            from aura.core.config import data_dir
-            from aura.integrations.ide_context_server import CHECK_RESULTS_FILENAME
 
-            payload = json.loads(
-                (Path(data_dir()) / CHECK_RESULTS_FILENAME).read_text(encoding="utf-8")
-            )
-        except (OSError, ValueError):
-            return None
-        return model_check_failure(payload, root, since=started_at)
 
-    def _record_turn_digest(self, response_text: str) -> None:
-        """Remember a compact (prompt, reply) pair for long-session compaction."""
-        prompt = str(getattr(self, "_last_prompt", "") or "").strip()
-        if not prompt:
-            return
-        turns = list(getattr(self, "_session_digest_turns", []) or [])
-        turns.append((prompt[:400], str(response_text or "").strip()[:400]))
-        self._session_digest_turns = turns[-24:]
-
-    def _session_digest_block(self) -> str:
-        from aura.core.context_budget import session_digest
-
-        return session_digest(list(getattr(self, "_session_digest_turns", []) or []))
-
-    def _maybe_auto_verify(self, code: int, stopped: bool) -> None:
-        """After a completed Kilo turn with changes, run targeted tests.
-
-        Failures trigger one compact auto follow-up (bounded by
-        ``ai.auto_verify_max_retries`` and an identical-failure guard);
-        see ``aura.core.verify_loop``. Never raises into the done handler.
-        """
-        try:
-            if stopped or code != 0 or getattr(self, "_verify_running", False):
-                return
-            enabled, max_retries = self._auto_verify_settings()
-            if not enabled or max_retries <= 0:
-                return
-            root = self.state.workspace.root
-            if root is None:
-                return
-            model_failure = self._model_check_failure_since(
-                float(getattr(self, "_kilo_turn_started_at", 0.0) or 0.0), root
-            )
-            if model_failure is not None:
-                exit_code, label, output = model_failure
-                self._verify_running = True
-                self._on_verify_finished(exit_code, label, output)
-                return
-            # Scope verification to this task's changes when tracked; git
-            # status is only a fallback (it also sees unrelated WIP).
-            changed: list[str] = []
-            try:
-                records = self._change_tracker.list_changes(self._kilo_task_id or None)
-                changed = [str(r.file_path) for r in records if getattr(r, "file_path", "")]
-            except Exception:
-                changed = []
-            if not changed:
-                changed = git_changed_paths(root)
-            if not changed:
-                self._verify_turns_without_change += 1
-                if self._verify_turns_without_change >= self._verify_max_turns_without_change:
-                    self._set_status("Auto-verify stalled: no changes detected")
-                    self._verify_turns_without_change = 0
-                return
-            self._verify_turns_without_change = 0
-            targets = derive_targeted_tests(changed, root)
-            if not targets:
-                # Nothing testable changed; the full-suite fallback would
-                # exceed the verify timeout and report a bogus failure.
-                self._set_status("Auto-verify: no targeted tests for changed files")
-                return
-            command = targeted_pytest_command(changed, root)
-            self._verify_running = True
-            self._set_status("Auto-verify: running targeted tests...")
-            use_daemon = bool(
-                getattr(self.state.config_service.config.ai, "test_daemon", True)
-            )
-            worker = _VerifyWorker(
-                command, str(root), targets=targets, use_daemon=use_daemon, parent=self
-            )
-            worker.finished_with_result.connect(self._on_verify_finished)
-            worker.finished.connect(worker.deleteLater)
-            self._verify_worker = worker
-            worker.start()
-        except Exception:
-            self._verify_running = False
     @Slot(int, str, str)
-    def _on_verify_finished(self, exit_code: int, command: str, output: str) -> None:
-        self._verify_running = False
-        if exit_code == -999:
-            return
-        try:
-            self._last_verify_result = {
-                "command": str(command or ""),
-                "exit_code": int(exit_code),
-                "ok": int(exit_code) == 0,
-                "output": str(output or "")[:4000],
-            }
-        except Exception:
-            pass
-        try:
-            _enabled, max_retries = self._auto_verify_settings()
-            signature = failure_signature(output)
-            retries_used = int(getattr(self, "_verify_retries", 0) or 0)
-            action, reason = next_verify_action(
-                exit_code=exit_code,
-                retries_used=retries_used,
-                max_retries=max_retries,
-                signature=signature,
-                last_signature=str(getattr(self, "_verify_last_signature", "") or ""),
-            )
-            if action == "pass":
-                self._fix_verification_btn.setVisible(False)
-                self._set_status("Auto-verify passed")
-                # Update verification gate card
-                if self._verification_gate:
-                    self._verification_gate.set_result(True, exit_code, output, command)
-                return
-            compact = compact_failures(output)
-            from aura.core.diagnostics import format_diagnostics, parse_diagnostics
-
-            diag_text = format_diagnostics(parse_diagnostics(compact))
-            if diag_text:
-                compact = compact + "\n\nDiagnostics:\n" + diag_text
-            lsp_text = self._collect_lsp_diagnostics()
-            if lsp_text:
-                compact = compact + "\n\nLSP diagnostics (open editors):\n" + lsp_text
-            self._append_html(
-                f"<pre>[auto-verify] {command} exited {exit_code}. "
-                f"{'Retrying with Kilo...' if action == 'retry' else 'Showing manual fix.'}</pre>"
-            )
-            busy = self._kilo_worker is not None and self._kilo_worker.isRunning()
-            if action == "stop" or busy:
-                self._fix_verification_btn.setVisible(True)
-                self.followup_bar.setVisible(True)
-                self._set_status(reason or "Auto-verify failed")
-                # Update verification gate card
-                if self._verification_gate:
-                    self._verification_gate.set_result(False, exit_code, output, command)
-                return
-            self._verify_retries = retries_used + 1
-            self._verify_last_signature = signature
-            # Reflection step: when approaching max retries, ask the model to
-            # reason about what is blocked before the next fix attempt.
-            reflection = ""
-            if self._verify_retries >= max(1, max_retries - 1):
-                reflection = (
-                    "\n\nReflect on what is blocking progress: are you editing the "
-                    "right files? Is the test target correct? Is there a "
-                    "configuration or environment issue? State your plan before "
-                    "making changes."
-                )
-            prompt = (
-                "The verification gate reported failures. Fix the failing tests/lint "
-                "issues below, then run the targeted tests again." + reflection + "\n\n" + compact
-            )
-            self._route_prompt(prompt, prompt)
-        except Exception:
-            self._verify_running = False
     def _maybe_title_session(self, session_id: str, *, shown_title: str = "") -> None:
         """Generate a session title after the turn completes, never mid-stream.
 
@@ -745,7 +461,10 @@ class ChatPanelKiloMixin:
                 manager = OllamaRuntimeManager()
                 model_max = manager.model_max_context(model)
                 info = manager.effective_context(
-                    model, configured_context=configured, model_max_context=model_max
+                    model,
+                    configured_context=configured,
+                    model_max_context=model_max,
+                    pinned_context=configured,
                 )
                 runtime_context = int(info.get("runtime_context") or 0)
                 runtime_source = str(info.get("source") or "")
@@ -801,23 +520,3 @@ class ChatPanelKiloMixin:
             "Implement the plan above step by step and verify your edits.",
             auto_send=True,
         )
-    def _project_memory_root(self) -> str:
-        root = getattr(self.state.workspace, "root", None)
-        return str(root) if root else ""
-    def _forget_project_memory(self, keyword: str) -> None:
-        storage = self.state.storage
-        root = self._project_memory_root()
-        if storage is None or not root:
-            self._add_bubble(
-                "System", "Project memory needs a workspace and local storage.", kind="tool"
-            )
-            return
-        removed = storage.forget_learned_facts(root, keyword.strip())
-        self._add_bubble(
-            "System",
-            f"Forget {removed} learned fact(s)" + (f" matching '{keyword.strip()}'" if keyword.strip() else "") + ".",
-            kind="tool",
-        )
-    def _on_verification_rerun(self) -> None:
-        """Handle verification re-run request."""
-        self._fix_verification_btn.click()
