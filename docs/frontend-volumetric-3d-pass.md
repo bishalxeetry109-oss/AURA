@@ -471,6 +471,8 @@ Covered by `test_depth_preview_cycles_from_keyboard`.
 `ThemeSwatch` now emits `hovered(key)` on enter and `hovered("")` on leave;
 `ThemePicker` forwards it and `SettingsWorkspace` uses it to retint the Depth
 Preview card to the hovered theme without changing the selection, then snaps
-back to the current theme when the pointer leaves the grid. Lets you audition
-the room before committing to it. Covered by
-`test_theme_hover_previews_the_depth_card`.
+back to the current theme when the pointer leaves the grid. The same preview
+fires on keyboard focus (`focusInEvent` / `focusOutEvent`) so arrow-key
+auditioning matches the pointer. Covered by
+`test_theme_hover_previews_the_depth_card` and
+`test_theme_focus_previews_the_depth_card`.

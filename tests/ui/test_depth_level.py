@@ -130,3 +130,22 @@ def test_theme_hover_previews_the_depth_card(qapp) -> None:
     workspace.theme_picker.hovered.emit("")
     assert preview._theme == "obsidian"
     workspace.close()
+
+
+def test_theme_focus_previews_the_depth_card(qapp) -> None:
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QFocusEvent
+
+    from aura.ui.widgets.settings_workspace import SettingsWorkspace
+
+    config = AppConfig()
+    config.theme = "aurora"
+    workspace = SettingsWorkspace(config)
+    workspace.load_config(config)
+    preview = workspace.depth_preview
+    swatch = workspace.theme_picker._swatches["nord"]
+    swatch.focusInEvent(QFocusEvent(QEvent.Type.FocusIn))
+    assert preview._theme == "nord"
+    swatch.focusOutEvent(QFocusEvent(QEvent.Type.FocusOut))
+    assert preview._theme == "aurora"
+    workspace.close()
