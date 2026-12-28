@@ -194,6 +194,20 @@ def test_dock_cards_and_plan_rail_rows_are_painted_slabs(qapp, app_state) -> Non
         panel.close()
 
 
+def test_context_sidebar_info_card_is_a_painted_slab(qapp) -> None:
+    from aura.ui.widgets.context_sidebar import ContextSidebar
+
+    sidebar = ContextSidebar()
+    try:
+        sidebar.set_content("agent", "Agent", rows=[("Model", "kilo"), ("Mode", "code")])
+        qapp.processEvents()
+        slabs = sidebar.findChildren(ChatSlab, "kali-card-3d")
+        assert len(slabs) == 1
+        assert slabs[0].kind() == "card"
+    finally:
+        sidebar.close()
+
+
 def test_theme_change_flows_into_live_slabs(qapp, app_state) -> None:
     panel = ChatPanel(app_state)
     panel.show()

@@ -18,6 +18,7 @@ from aura.ui.qt import (
     Signal,
 )
 from aura.ui.theme.tokens import muted_color as _muted_color
+from aura.ui.widgets.chat_3d import SLAB_PAD, ChatSlab
 from aura.ui.widgets.file_icons import ui_icon
 from aura.ui.widgets.primitives import SectionHeader
 
@@ -143,10 +144,12 @@ class ContextSidebar(QWidget):
 
         # Info card — all key/value rows in a single card
         if rows:
-            card = QFrame()
+            card = ChatSlab(kind="card")
             card.setObjectName("kali-card-3d")
             card_layout = QVBoxLayout(card)
-            card_layout.setContentsMargins(12, 8, 12, 8)
+            card_layout.setContentsMargins(
+                12 + int(SLAB_PAD), 8 + int(SLAB_PAD), 12 + int(SLAB_PAD), 8 + int(SLAB_PAD)
+            )
             card_layout.setSpacing(0)
             for i, (label, value) in enumerate(rows):
                 card_layout.addWidget(self._row(label, value))
