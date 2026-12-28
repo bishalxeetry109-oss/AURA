@@ -114,3 +114,19 @@ def test_depth_preview_cycles_from_keyboard(qapp) -> None:
     QTest.keyClick(preview, Qt.Key.Key_Space)
     assert len(fired) == 2
     preview.close()
+
+
+def test_theme_hover_previews_the_depth_card(qapp) -> None:
+    from aura.ui.widgets.settings_workspace import SettingsWorkspace
+
+    config = AppConfig()
+    config.theme = "obsidian"
+    workspace = SettingsWorkspace(config)
+    workspace.load_config(config)
+    preview = workspace.depth_preview
+    assert preview._theme == "obsidian"
+    workspace.theme_picker.hovered.emit("sakura")
+    assert preview._theme == "sakura"
+    workspace.theme_picker.hovered.emit("")
+    assert preview._theme == "obsidian"
+    workspace.close()

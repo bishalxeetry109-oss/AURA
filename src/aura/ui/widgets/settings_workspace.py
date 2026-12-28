@@ -545,6 +545,7 @@ class SettingsWorkspace(QWidget):
         self.theme.hide()
         self.theme_picker = ThemePicker("dark", self)
         self.theme_picker.currentChanged.connect(self._on_theme_picked)
+        self.theme_picker.hovered.connect(self._preview_theme_hover)
         self.theme.currentIndexChanged.connect(self._sync_theme_picker)
         self._form_row(
             look,
@@ -665,6 +666,14 @@ class SettingsWorkspace(QWidget):
         count = self.depth_level.count()
         if count > 0:
             self.depth_level.setCurrentIndex((self.depth_level.currentIndex() + 1) % count)
+
+    def _preview_theme_hover(self, key: str) -> None:
+        """Preview a hovered theme swatch in the depth card without selecting it."""
+        preview = getattr(self, "depth_preview", None)
+        if preview is None:
+            return
+        theme = key or str(self.theme.currentData() or "dark")
+        preview.set_theme(theme)
 
     def _sync_depth_preview(self, *_args) -> None:
         preview = getattr(self, "depth_preview", None)

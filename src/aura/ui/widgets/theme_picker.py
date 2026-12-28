@@ -56,6 +56,7 @@ class ThemeSwatch(QWidget):
 
     picked = Signal(str)
     navigate = Signal(int)
+    hovered = Signal(str)
 
     def __init__(self, key: str, label: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -98,10 +99,12 @@ class ThemeSwatch(QWidget):
 
     def enterEvent(self, event) -> None:  # noqa: N802 (Qt API)
         self._animate_hover(1.0)
+        self.hovered.emit(self._key)
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802 (Qt API)
         self._animate_hover(0.0)
+        self.hovered.emit("")
         super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802 (Qt API)
@@ -422,6 +425,7 @@ class ThemePicker(QWidget):
     """Row of theme swatches that behaves like a single-select control."""
 
     currentChanged = Signal(str)
+    hovered = Signal(str)
 
     def __init__(self, current: str = "dark", parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -434,18 +438,28 @@ class ThemePicker(QWidget):
         self._grid.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         self._we = 86
         self._columns = len(_SWATCHES)
+        self._width_columns = self._columns
         self._swatches: dict[str, ThemeSwatch] = {}
         for key, label in _SWATCHES:
             swatch = ThemeSwatch(key, label, self)
             swatch.picked.connect(self._on_picked)
             swatch.navigate.connect(self._on_navigate)
+            swatch.hovered.connect(self.hovered.emit)
             self._swatches[key] = swatch
         self._relayout(self._columns)
         self.set_current(current)
 
     def _relayout(self, columns: int) -> None:
-        columns = max(1, min(len(self._swatches), int(columns)))
+        total = len(self._swatches)
+        width_columns = max(1, min(total, int(columns)))
+        rows = -(-total // width_columns)
+        # Never leave a lone swatch on the last row: once the grid has to wrap,
+        # spread the tiles evenly over the same number of rows instead.
+        if rows > 1:
+            width_columns = min(width_columns, -(-total // rows))
+        columns = width_columns
         self._columns = columns
+        self._width_columns = max(1, min(total, int(columns)))
         for swatch in self._swatches.values():
             self._grid.removeWidget(swatch)
         for index, swatch in enumerate(self._swatches.values()):
@@ -460,7 +474,7 @@ class ThemePicker(QWidget):
         super().resizeEvent(event)
         columns = (self.width() + 8) // (self._we + 8)
         columns = max(1, min(len(self._swatches), columns))
-        if columns != self._columns:
+        if columns != getattr(self, "_width_columns", self._columns):
             self._relayout(columns)
 
     def _on_picked(self, key: str) -> None:

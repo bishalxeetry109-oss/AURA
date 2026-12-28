@@ -465,3 +465,12 @@ strong focus, activates cycling on Enter / Return / Space, carries an
 accessible name ("3D depth preview — press Enter to cycle depth level") and
 paints an `accent_soft` focus ring around its rounded card while focused.
 Covered by `test_depth_preview_cycles_from_keyboard`.
+
+## 40. Theme swatch hover previews the depth card (2026-12-28)
+
+`ThemeSwatch` now emits `hovered(key)` on enter and `hovered("")` on leave;
+`ThemePicker` forwards it and `SettingsWorkspace` uses it to retint the Depth
+Preview card to the hovered theme without changing the selection, then snaps
+back to the current theme when the pointer leaves the grid. Lets you audition
+the room before committing to it. Covered by
+`test_theme_hover_previews_the_depth_card`.
