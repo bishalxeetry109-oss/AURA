@@ -29,6 +29,7 @@ from aura.ui.qt import (
     QPen,
     QPointF,
     QPolygonF,
+    QPushButton,
     QRadialGradient,
     QRectF,
     QSize,
@@ -58,6 +59,8 @@ _DEFAULT_AURORA = ("#4d6bff", "#8b5cf6", "#22d3ee")
 TITLE_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 META_ROLE = int(Qt.ItemDataRole.UserRole) + 2
 FLAGS_ROLE = int(Qt.ItemDataRole.UserRole) + 3
+SELECTABLE_ROLE = int(Qt.ItemDataRole.UserRole) + 4
+SELECTED_ROLE = int(Qt.ItemDataRole.UserRole) + 5
 
 
 def _tint(value: str, alpha: int) -> QColor:
@@ -290,11 +293,44 @@ class GradientTextLabel(QLabel):
         self.updateGeometry()
         self.update()
 
+    def _wrap_lines(self, metrics: QFontMetrics, text: str, width: int) -> list[str]:
+        lines: list[str] = []
+        current = ""
+        for word in text.split():
+            trial = word if not current else f"{current} {word}"
+            if not current or metrics.horizontalAdvance(trial) <= width:
+                current = trial
+            else:
+                lines.append(current)
+                current = word
+        if current:
+            lines.append(current)
+        return lines or [text]
+
+    def setWordWrap(self, on: bool) -> None:  # noqa: N802 (Qt API)
+        super().setWordWrap(on)
+        policy = QSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        policy.setHeightForWidth(bool(on))
+        self.setSizePolicy(policy)
+        self.updateGeometry()
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802 (Qt API)
+        metrics = QFontMetrics(self.font())
+        if not self.wordWrap():
+            return metrics.height() + 6
+        lines = self._wrap_lines(metrics, self.text(), max(16, int(width)))
+        return metrics.height() * max(1, len(lines)) + 6
+
     def sizeHint(self) -> QSize:  # noqa: N802 (Qt API)
         metrics = QFontMetrics(self.font())
+        if self.wordWrap():
+            width = self.width() if self.width() > 32 else 220
+            return QSize(width, self.heightForWidth(width))
         return QSize(metrics.horizontalAdvance(self.text()) + 18, metrics.height() + 6)
 
     def minimumSizeHint(self) -> QSize:  # noqa: N802 (Qt API)
+        if self.wordWrap():
+            return QSize(48, QFontMetrics(self.font()).height() + 6)
         return QSize(min(48, self.sizeHint().width()), self.sizeHint().height())
 
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
@@ -313,30 +349,291 @@ class GradientTextLabel(QLabel):
         accent_soft = qcolor(tokens.get("accent_soft"), aurora[0])
         rect = self.contentsRect()
         metrics = QFontMetrics(self.font())
-        text = metrics.elidedText(text, Qt.TextElideMode.ElideRight, max(8, rect.width()))
-        width = min(float(rect.width()), float(metrics.horizontalAdvance(text)) + 2.0)
-        start = QPointF(rect.left(), 0.0)
-        if self._align & Qt.AlignmentFlag.AlignHCenter:
-            start = QPointF(rect.left() + max(0.0, (rect.width() - width) / 2.0), 0.0)
-        gradient = QLinearGradient(start, QPointF(start.x() + width, 0.0))
-        if light:
-            gradient.setColorAt(0.0, mix(base, accent, 0.04))
-            gradient.setColorAt(0.55, accent)
-            gradient.setColorAt(1.0, mix(qcolor(aurora[1], aurora[0]), accent, 0.35).darker(118))
+        if self.wordWrap():
+            lines = self._wrap_lines(metrics, text, max(16, rect.width()))
         else:
-            gradient.setColorAt(0.0, QColor("#ffffff"))
-            gradient.setColorAt(0.52, mix(base, accent_soft, 0.55))
-            gradient.setColorAt(1.0, mix(accent_soft, qcolor(aurora[2]), 0.62))
+            lines = [metrics.elidedText(text, Qt.TextElideMode.ElideRight, max(8, rect.width()))]
+        line_h = metrics.height()
+        top = rect.center().y() - (line_h * len(lines)) / 2.0
+        centered = bool(self._align & Qt.AlignmentFlag.AlignHCenter)
+        right = bool(self._align & Qt.AlignmentFlag.AlignRight)
+        painter.setFont(self.font())
         if self._glow.alpha() > 0:
             glow_path = QPainterPath()
-            baseline = rect.center().y() - metrics.height() / 2.0 + metrics.ascent()
-            glow_path.addText(QPointF(start.x() + 1.0, baseline), self.font(), text)
+            for index, line in enumerate(lines):
+                lw = metrics.horizontalAdvance(line)
+                if centered:
+                    lx = rect.left() + max(0.0, (rect.width() - lw) / 2.0)
+                elif right:
+                    lx = rect.right() - lw
+                else:
+                    lx = rect.left()
+                baseline = top + index * line_h + metrics.ascent()
+                glow_path.addText(QPointF(lx + 1.0, baseline), self.font(), line)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(with_alpha(self._glow, self._glow.alphaF() * 0.5))
             painter.drawPath(glow_path)
-        painter.setFont(self.font())
-        painter.setPen(QPen(QBrush(gradient), 1.0))
-        painter.drawText(rect, self._align | Qt.AlignmentFlag.AlignVCenter, text)
+        for index, line in enumerate(lines):
+            width = min(float(rect.width()), float(metrics.horizontalAdvance(line)) + 2.0)
+            if centered:
+                start_x = rect.left() + max(0.0, (rect.width() - width) / 2.0)
+            elif right:
+                start_x = rect.right() - width
+            else:
+                start_x = float(rect.left())
+            gradient = QLinearGradient(QPointF(start_x, 0.0), QPointF(start_x + width, 0.0))
+            if light:
+                gradient.setColorAt(0.0, mix(base, accent, 0.04))
+                gradient.setColorAt(0.55, accent)
+                gradient.setColorAt(1.0, mix(qcolor(aurora[1], aurora[0]), accent, 0.35).darker(118))
+            else:
+                gradient.setColorAt(0.0, QColor("#ffffff"))
+                gradient.setColorAt(0.52, mix(base, accent_soft, 0.55))
+                gradient.setColorAt(1.0, mix(accent_soft, qcolor(aurora[2]), 0.62))
+            painter.setPen(QPen(QBrush(gradient), 1.0))
+            baseline = top + index * line_h + metrics.ascent()
+            painter.drawText(QPointF(start_x, baseline), line)
+        painter.end()
+
+
+class DepthButton(QPushButton):
+    """Raised glass call-to-action with hover lift, sheen and press depth."""
+
+    def __init__(
+        self,
+        text: str = "",
+        variant: str = "primary",
+        tokens: dict[str, Any] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(text, parent)
+        self.setObjectName("depthButton")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMinimumHeight(32)
+        self.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self._tokens = dict(tokens or {})
+        self._variant = "primary" if variant == "primary" else "secondary"
+        self._animated = True
+        self._hover = 0.0
+        self._press = 0.0
+        self._sheen: float | None = None
+        self._hover_anim = QVariantAnimation(self)
+        self._hover_anim.setDuration(160)
+        self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._hover_anim.valueChanged.connect(self._on_hover)
+        self._press_anim = QVariantAnimation(self)
+        self._press_anim.setDuration(110)
+        self._press_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._press_anim.valueChanged.connect(self._on_press)
+        self._sheen_anim = QVariantAnimation(self)
+        self._sheen_anim.setDuration(460)
+        self._sheen_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._sheen_anim.setStartValue(0.0)
+        self._sheen_anim.setEndValue(1.0)
+        self._sheen_anim.valueChanged.connect(self._on_sheen)
+        self._sheen_anim.finished.connect(self._clear_sheen)
+        self.pressed.connect(lambda: self._animate_press(1.0))
+        self.released.connect(lambda: self._animate_press(0.0))
+
+    def set_variant(self, variant: str) -> None:
+        self._variant = "primary" if variant == "primary" else "secondary"
+        self.update()
+
+    def set_tokens(self, tokens: dict[str, Any] | None) -> None:
+        self._tokens = dict(tokens or {})
+        self.update()
+
+    def set_animated(self, on: bool) -> None:
+        self._animated = bool(on)
+        if not self._animated:
+            self._hover_anim.stop()
+            self._press_anim.stop()
+            self._sheen_anim.stop()
+            self._hover = 0.0
+            self._press = 0.0
+            self._sheen = None
+            self.update()
+
+    def _on_hover(self, value) -> None:
+        self._hover = max(0.0, min(1.0, float(value)))
+        self.update()
+
+    def _on_press(self, value) -> None:
+        self._press = max(0.0, min(1.0, float(value)))
+        self.update()
+
+    def _on_sheen(self, value) -> None:
+        self._sheen = float(value)
+        self.update()
+
+    def _clear_sheen(self) -> None:
+        self._sheen = None
+        self.update()
+
+    def _animate_hover(self, target: float) -> None:
+        self._hover_anim.stop()
+        if not self._animated:
+            self._hover = target
+            self.update()
+            return
+        self._hover_anim.setStartValue(self._hover)
+        self._hover_anim.setEndValue(target)
+        self._hover_anim.start()
+
+    def _animate_press(self, target: float) -> None:
+        self._press_anim.stop()
+        if not self._animated:
+            self._press = target
+            self.update()
+            return
+        self._press_anim.setStartValue(self._press)
+        self._press_anim.setEndValue(target)
+        self._press_anim.start()
+
+    def enterEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().enterEvent(event)
+        self._animate_hover(1.0)
+        if self._animated:
+            self._sheen = 0.0
+            self._sheen_anim.stop()
+            self._sheen_anim.start()
+
+    def leaveEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().leaveEvent(event)
+        self._animate_hover(0.0)
+        self._sheen_anim.stop()
+        self._sheen = None
+
+    def sizeHint(self) -> QSize:  # noqa: N802 (Qt API)
+        metrics = QFontMetrics(self.font())
+        return QSize(metrics.horizontalAdvance(self.text()) + 38, max(32, metrics.height() + 15))
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        tokens = self._tokens or active_tokens()
+        light = is_light_tokens(tokens)
+        accent = qcolor(tokens.get("accent"), "#7c6cff")
+        accent_soft = qcolor(tokens.get("accent_soft"), accent)
+        accent_strong = qcolor(tokens.get("accent_strong"), accent.darker(122))
+        primary_fg = qcolor(tokens.get("primary_fg"), "#ffffff")
+        text = qcolor(tokens.get("text"), "#e8e9ee")
+        surface = qcolor(tokens.get("surface"), "#191a1f")
+        hover = self._hover
+        press = self._press
+        enabled = self.isEnabled()
+        primary = self._variant == "primary"
+
+        lift = (hover * 1.6 - press * 1.4) if enabled else 0.0
+        body = QRectF(1.0, 1.5, float(self.width()) - 2.0, float(self.height()) - 5.0)
+        radius = 10.0
+        painter.save()
+        painter.translate(0.0, -lift)
+        body_path = QPainterPath()
+        body_path.addRoundedRect(body, radius, radius)
+
+        # Ground shadow: deepens as the button lifts.
+        shadow = QColor(4, 8, 22) if light else QColor(0, 0, 0)
+        for step, spread in enumerate((3.0, 1.6)):
+            alpha = (0.10 if light else 0.26) * (0.65 + 0.5 * hover) * (1.0 - step * 0.28)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(with_alpha(shadow, alpha))
+            painter.drawRoundedRect(body.translated(0.0, spread + lift * 0.4), radius, radius)
+
+        if primary:
+            top = mix(accent_soft, QColor("#ffffff"), 0.16 if not light else 0.05)
+            mid = accent
+            bottom = mix(accent, accent_strong, 0.72)
+            fill = QLinearGradient(body.topLeft(), body.bottomLeft())
+            fill.setColorAt(0.0, top)
+            fill.setColorAt(0.48, mid)
+            fill.setColorAt(1.0, bottom)
+            label = primary_fg
+        else:
+            top_c = surface.lighter(126) if not light else QColor(255, 255, 255, 224)
+            bottom_c = surface.darker(112) if not light else QColor(238, 242, 250, 205)
+            if not light:
+                top_c.setAlpha(228)
+                bottom_c.setAlpha(196)
+            fill = QLinearGradient(body.topLeft(), body.bottomLeft())
+            fill.setColorAt(0.0, top_c)
+            fill.setColorAt(1.0, bottom_c)
+            label = text
+        if not enabled:
+            painter.setOpacity(0.5)
+        painter.setBrush(QBrush(fill))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawPath(body_path)
+
+        # Specular sheen band on hover.
+        if self._sheen is not None:
+            x = body.left() - body.width() * 0.4 + self._sheen * body.width() * 1.8
+            band = QPolygonF(
+                [
+                    QPointF(x, body.top()),
+                    QPointF(x + body.width() * 0.24, body.top()),
+                    QPointF(x + body.width() * 0.10, body.bottom()),
+                    QPointF(x - body.width() * 0.14, body.bottom()),
+                ]
+            )
+            painter.save()
+            painter.setClipPath(body_path)
+            band_color = QColor(255, 255, 255, 82 if not primary else 64)
+            painter.setBrush(band_color)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawPolygon(band)
+            painter.restore()
+
+        # Lit top lip and rim.
+        rim = with_alpha(QColor("#ffffff"), 0.34 + 0.22 * hover) if primary else with_alpha(
+            accent if hover > 0.01 else qcolor(tokens.get("border", "#3a3d4a")),
+            0.30 + 0.55 * hover,
+        )
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(rim, 1.0 + 0.4 * hover))
+        painter.drawPath(body_path)
+        lip = QLinearGradient(body.topLeft(), body.topRight())
+        lip_color = QColor("#ffffff")
+        lip.setColorAt(0.0, with_alpha(lip_color, 0.05 + 0.25 * hover))
+        lip.setColorAt(0.5, with_alpha(lip_color, 0.42 + 0.35 * hover))
+        lip.setColorAt(1.0, with_alpha(lip_color, 0.05 + 0.25 * hover))
+        painter.setPen(QPen(QBrush(lip), 1.0))
+        painter.drawLine(
+            QPointF(body.left() + radius, body.top() + 1.0),
+            QPointF(body.right() - radius, body.top() + 1.0),
+        )
+
+        if hover > 0.01 and enabled:
+            glow = QRadialGradient(body.center(), body.width() * 0.7)
+            glow.setColorAt(0.0, with_alpha(QColor("#ffffff"), 0.14 * hover))
+            glow.setColorAt(1.0, with_alpha(QColor("#ffffff"), 0.0))
+            painter.save()
+            painter.setClipPath(body_path)
+            painter.setBrush(QBrush(glow))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRect(body)
+            painter.restore()
+
+        font = QFont(self.font())
+        font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(font)
+        painter.setPen(label)
+        painter.drawText(
+            body.adjusted(10.0, 0.0, -10.0, 0.0),
+            int(Qt.AlignmentFlag.AlignCenter),
+            self.text(),
+        )
+        painter.restore()
+
+        if self.hasFocus():
+            focus = qcolor(accent_soft if not light else accent, "#8aabf9")
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(with_alpha(focus, 0.9), 1.4))
+            painter.drawRoundedRect(
+                QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -3.0), radius + 1.0, radius + 1.0
+            )
         painter.end()
 
 
@@ -1049,6 +1346,8 @@ class SessionCardDelegate(QStyledItemDelegate):
         aurora = _aurora(tokens)
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        selectable = bool(index.data(SELECTABLE_ROLE))
+        checked = selectable and bool(index.data(SELECTED_ROLE))
         rect = QRectF(option.rect).adjusted(2.0, 2.0, -2.0, -2.0)
         body = paint_glass_slab(
             painter,
@@ -1056,7 +1355,7 @@ class SessionCardDelegate(QStyledItemDelegate):
             tokens,
             radius=15.0,
             lift=1.0 if hovered else 0.0,
-            active=selected,
+            active=selected or checked,
             sheen=0.52 if hovered and not selected else None,
         )
 
@@ -1064,10 +1363,35 @@ class SessionCardDelegate(QStyledItemDelegate):
         muted = qcolor(tokens.get("text_muted"), "#989aa3")
         accent = qcolor(tokens.get("accent"), aurora[1])
 
-        # Extruded chat tile on the left.
+        # Extruded chat tile on the left, after a selection checkbox when active.
         tile_side = 42.0
-        tile = QRectF(body.left() + 14.0, body.center().y() - tile_side / 2.0, tile_side, tile_side)
-        _paint_icon_tile(painter, tile, tokens, "chat", selected=selected)
+        tile_left = body.left() + 14.0
+        if selectable:
+            box = QRectF(body.left() + 14.0, body.center().y() - 9.0, 18.0, 18.0)
+            painter.setPen(QPen(with_alpha(accent if checked else muted, 0.85 if checked else 0.5), 1.4))
+            if checked:
+                painter.setBrush(with_alpha(accent, 0.92))
+            else:
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(box, 5.0, 5.0)
+            if checked:
+                pen = QPen(QColor(255, 255, 255), 2.0)
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                painter.setPen(pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawLine(
+                    QPointF(box.left() + 4.4, box.center().y() + 0.2),
+                    QPointF(box.center().x() - 0.6, box.bottom() - 4.8),
+                )
+                painter.drawLine(
+                    QPointF(box.center().x() - 0.6, box.bottom() - 4.8),
+                    QPointF(box.right() - 4.0, box.top() + 4.8),
+                )
+            painter.setPen(Qt.PenStyle.NoPen)
+            tile_left = box.right() + 12.0
+        tile = QRectF(tile_left, body.center().y() - tile_side / 2.0, tile_side, tile_side)
+        _paint_icon_tile(painter, tile, tokens, "chat", selected=selected or checked)
 
         flags = index.data(FLAGS_ROLE) or []
         title = str(index.data(TITLE_ROLE) or index.data(Qt.ItemDataRole.DisplayRole) or "")

@@ -672,6 +672,7 @@ class ChatPanelUIMixin:
         self._jump_latest_btn.clicked.connect(lambda: self._scroll_chat_to_bottom(force=True))
         self._jump_latest_btn.hide()
         self._chat_follow_tail = True
+        self._unseen_messages = 0
         self.chat_scroll.verticalScrollBar().valueChanged.connect(self._on_chat_scrolled)
 
         self.transcript = QTextEdit()
@@ -1155,11 +1156,29 @@ class ChatPanelUIMixin:
         if button is None or bar is None:
             return
         self._chat_follow_tail = (bar.maximum() - value) <= 24
+        if self._chat_follow_tail and getattr(self, "_unseen_messages", 0):
+            self._unseen_messages = 0
+            button.setText(self._jump_latest_label())
         should_show = (bar.maximum() - value) > 80
         if should_show != button.isVisible():
             button.setVisible(should_show)
             if should_show:
                 self._position_jump_latest()
+
+    def _jump_latest_label(self) -> str:
+        n = getattr(self, "_unseen_messages", 0)
+        if n > 0:
+            return f"↓  {n} new message{'s' if n != 1 else ''}"
+        return "↓  Jump to latest"
+
+    def _note_unseen_message(self, count: int = 1) -> None:
+        if getattr(self, "_chat_follow_tail", True):
+            return
+        self._unseen_messages = getattr(self, "_unseen_messages", 0) + max(1, int(count))
+        button = getattr(self, "_jump_latest_btn", None)
+        if button is not None:
+            button.setText(self._jump_latest_label())
+            self._position_jump_latest()
 
     def _apply_responsive_layout(self) -> None:
         """Adapt header/composer density to the dock width (VS Code sidebar)."""
@@ -1572,6 +1591,9 @@ class ChatPanelUIMixin:
         self._clear_chat_layout()
         self._message_selecting = False
         self._chat_follow_tail = True
+        self._unseen_messages = 0
+        if hasattr(self, "_jump_latest_btn"):
+            self._jump_latest_btn.setText(self._jump_latest_label())
         if hasattr(self, "message_select_bar"):
             self.message_select_bar.setVisible(False)
         if hasattr(self, "_chat_find_bar"):
@@ -1918,6 +1940,10 @@ class ChatPanelUIMixin:
         bar = self.chat_scroll.verticalScrollBar()
         if not force and not getattr(self, "_chat_follow_tail", True):
             return
+        self._unseen_messages = 0
+        button = getattr(self, "_jump_latest_btn", None)
+        if button is not None:
+            button.setText(self._jump_latest_label())
         bar.setValue(bar.maximum())
     def _place_tool_card(self, card: _ToolCard) -> None:
         """Group consecutive tool cards under one collapsible activity block."""
@@ -1953,6 +1979,7 @@ class ChatPanelUIMixin:
             bubble.set_selectable(True)
         self.chat_layout.insertWidget(self.chat_layout.count() - 1, bubble)
         self._animate_in(bubble)
+        self._note_unseen_message()
         self.transcript.moveCursor(self.transcript.textCursor().MoveOperation.End)
         if body:
             prefix = f"{author}: " if author else ""
@@ -1981,6 +2008,7 @@ class ChatPanelUIMixin:
             self._active_trace.add_event(card)
         else:
             self._place_tool_card(card)
+            self._note_unseen_message()
         self.transcript.moveCursor(self.transcript.textCursor().MoveOperation.End)
         self.transcript.insertPlainText(f"{title}\n{detail}\n" if detail else f"{title}\n")
         if persist:

@@ -1,0 +1,177 @@
+:root {
+  color-scheme: dark;
+  --kali-bg: #0f1013;
+  --kali-panel: #17181c;
+  --kali-border: #24252b;
+  --kali-text: #eaeaea;
+  --kali-muted: #96989f;
+  --kali-faint: #82848e;
+  --kali-accent: #8aabf9;
+  --kali-cursor: #6c94f5;
+  --kali-selection: rgba(108, 148, 245, 0.22);
+  --kali-gutter: #5c5e66;
+  --kali-gutter-active: #c6c8d0;
+  --kali-current-line: #14151a;
+  --kali-scroll-thumb: #373941;
+  --kali-shadow: rgba(0, 0, 0, 0.32);
+  --kali-error: #dc526a;
+  --kali-warning: #d6a44a;
+  --kali-success: #2a9a76;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--kali-bg);
+  color: var(--kali-text);
+  font-family: "JetBrains Mono", "Cascadia Code", "Consolas", monospace;
+}
+
+#editor {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  outline: none;
+  background: var(--kali-bg);
+}
+
+#loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  background: var(--kali-bg);
+  z-index: 20;
+  transition: opacity 160ms ease;
+}
+
+#loading.hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.loading-mark {
+  width: 42px;
+  height: 42px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  background: var(--kali-panel);
+  border: 1px solid var(--kali-border);
+  color: var(--kali-accent);
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.loading-text {
+  font-size: 12px;
+  color: var(--kali-muted);
+  letter-spacing: 0.02em;
+}
+
+#status {
+  position: absolute;
+  right: 10px;
+  bottom: 6px;
+  z-index: 15;
+  max-width: 70%;
+  padding: 2px 8px;
+  border-radius: 5px;
+  background: rgba(21, 22, 26, 0.85);
+  border: 1px solid var(--kali-border);
+  color: var(--kali-muted);
+  font-size: 11px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+
+#status.visible { opacity: 1; }
+
+.monaco-editor .margin,
+.monaco-editor-background {
+  background: var(--kali-bg) !important;
+}
+
+.monaco-editor .current-line ~ .line-numbers {
+  color: var(--kali-gutter-active) !important;
+}
+
+.monaco-editor .line-numbers {
+  color: var(--kali-gutter) !important;
+  font-variant-numeric: tabular-nums;
+}
+
+.monaco-editor .cursors-layer .cursor {
+  border-left-color: var(--kali-cursor) !important;
+}
+
+.monaco-editor .selection,
+.monaco-editor .selected-text {
+  background: var(--kali-selection) !important;
+}
+
+.kali-ghost-text {
+  color: var(--kali-faint) !important;
+  font-style: italic;
+  opacity: 0.8;
+}
+
+.kali-preview-range {
+  background: rgba(79, 209, 139, 0.18) !important;
+  border-bottom: 1px dashed rgba(79, 209, 139, 0.75);
+}
+
+.kali-preview-insert {
+  background: rgba(79, 209, 139, 0.22) !important;
+}
+
+.monaco-hover,
+.monaco-editor .suggest-widget,
+.monaco-editor .parameter-hints-widget,
+.monaco-editor .rename-box,
+.monaco-editor .monaco-diff-editor,
+.monaco-editor .find-widget {
+  border-radius: 8px !important;
+  box-shadow: 0 8px 24px var(--kali-shadow) !important;
+  border: 1px solid var(--kali-border) !important;
+}
+
+.monaco-editor .find-widget {
+  top: 6px !important;
+  right: 12px !important;
+}
+
+.monaco-editor .breadcrumbs {
+  padding-left: 8px !important;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track { background: transparent; }
+
+::-webkit-scrollbar-thumb {
+  background: var(--kali-scroll-thumb);
+  border-radius: 6px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--kali-muted);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}

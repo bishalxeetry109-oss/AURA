@@ -21,6 +21,7 @@ from aura.core.context_budget import MAX_INDEX_FILES, WorkspaceIndex, format_byt
 from aura.core.editor_context import (
     CHAT_ACTIONS,
     build_chat_context,
+    build_compact_chat_context,
     build_workspace_edit_prompt,
     collect_editor_context,
 )
@@ -174,6 +175,7 @@ from aura.ui.theme.tokens import (
     LAYOUT,
     PANEL,
     active_tokens,
+    apply_app_font,
     build_qss,
     palette_for_tokens,
     resolve_theme,
@@ -443,6 +445,35 @@ class MainWindow(QMainWindow):
         rows.sort(key=lambda r: (r.get("severity", 1) != 1, str(r.get("path")), r.get("line", 0)))
         return format_diagnostic_rows(rows, max_chars=max_chars)
 
+    def _git_context_text(self, *, limit: int = 20) -> str:
+        """Compact git state block (branch, ahead/behind, dirty files) for prompts."""
+        root = self.state.workspace.root
+        if root is None:
+            return ""
+        try:
+            from aura.integrations.git import GitAdapter
+
+            git = GitAdapter(root)
+            if not git.is_repo():
+                return ""
+            status = git.status()
+        except Exception:
+            return ""
+        head = f"Branch: {status.branch or '(detached)'}"
+        if status.ahead or status.behind:
+            head += f" (ahead {status.ahead}, behind {status.behind})"
+        lines = [head]
+        entries = list(status.entries)
+        if entries:
+            lines.append(f"Uncommitted changes ({len(entries)}):")
+            for entry in entries[:limit]:
+                lines.append(f"  {entry.index_status}{entry.worktree_status} {entry.path}")
+            if len(entries) > limit:
+                lines.append(f"  ... {len(entries) - limit} more")
+        else:
+            lines.append("Working tree clean.")
+        return "\n".join(lines)
+
     def _update_index_status(self) -> None:
         """Show honest workspace-index state in the status bar."""
         label = getattr(self, "index_label", None)
@@ -508,26 +539,49 @@ class MainWindow(QMainWindow):
         if sweep is not None:
             sweep.follow_host()
 
+    _TEXT_STATUS_CHIPS = frozenset(
+        {"blame_label", "cost_label", "usage_label", "agent_label", "index_label"}
+    )
+
+    @staticmethod
+    def _status_chip_has_content(widget) -> bool:
+        """A text chip with nothing to say collapses instead of drawing a pill."""
+        text = str(widget.text() or "").strip() if hasattr(widget, "text") else ""
+        if text:
+            return True
+        pixmap = widget.pixmap() if hasattr(widget, "pixmap") else None
+        if pixmap is not None and not pixmap.isNull():
+            return True
+        icon = widget.icon() if hasattr(widget, "icon") else None
+        return icon is not None and not icon.isNull()
+
     def _sync_statusbar_compact(self) -> None:
         """Drop secondary status-bar indicators when the window gets narrow."""
         width = self.width()
         for attr, visible in (
-            ("blame_label", width >= 1320),
-            ("cost_label", width >= 1360),
-            ("usage_label", width >= 1260),
+            ("blame_label", width >= 1480),
+            ("cost_label", width >= 1620),
+            ("usage_label", width >= 1300),
             ("indent_label", width >= 1180),
             ("encoding_label", width >= 1100),
             ("eol_label", width >= 1060),
-            ("agent_label", width >= 1240),
-            ("status_beacon", width >= 1240),
+            ("agent_label", width >= 1340),
+            ("status_beacon", width >= 1340),
             ("model_label", width >= 1200),
             ("index_label", width >= 1120),
-            ("privacy_label", width >= 1320),
-            ("notification_button", width >= 1360),
+            ("privacy_label", width >= 1560),
+            ("notification_button", width >= 1560),
         ):
             widget = getattr(self, attr, None)
-            if widget is not None:
-                widget.setVisible(visible)
+            if widget is None:
+                continue
+            if attr in self._TEXT_STATUS_CHIPS and not self._status_chip_has_content(widget):
+                widget.setVisible(False)
+                continue
+            if attr == "agent_label" and self._is_passive_agent_status(widget.text()):
+                widget.setVisible(False)
+                continue
+            widget.setVisible(visible)
         # Transient status messages own the left cluster; never paint static
         # indicators underneath an active message.
         if self.statusBar().currentMessage():
@@ -838,8 +892,19 @@ class MainWindow(QMainWindow):
         editor_corner = QWidget(self.editor_tabs)
         editor_corner.setObjectName("editorTabCorner")
         corner_lay = QHBoxLayout(editor_corner)
-        corner_lay.setContentsMargins(0, 0, 2, 0)
+        corner_lay.setContentsMargins(0, 0, 4, 0)
         corner_lay.setSpacing(2)
+        new_tab_btn = QToolButton(editor_corner)
+        new_tab_btn.setObjectName("editorNewTabButton")
+        new_tab_btn.setToolTip("New File (Ctrl+N)")
+        new_tab_btn.setAccessibleName("New File")
+        new_tab_btn.setAutoRaise(True)
+        new_tab_btn.setFixedSize(20, 20)
+        new_tab_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        new_tab_btn.setText("\uff0b")
+        new_tab_btn.clicked.connect(self.editor_tabs.new_untitled)
+        corner_lay.addWidget(new_tab_btn)
+        self._editor_new_tab_button = new_tab_btn
         tabs_list_btn = QToolButton(editor_corner)
         tabs_list_btn.setObjectName("editorTabListButton")
         tabs_list_btn.setToolTip("Open editors")
@@ -947,10 +1012,12 @@ class MainWindow(QMainWindow):
         split_lay.setContentsMargins(0, 0, 0, 0)
         split_lay.setSpacing(0)
         self.editor_toolbar = EditorToolbar(self.editor_split_container)
+        self.editor_toolbar.add_group()
         self.editor_toolbar.add_button("find", "search", "Find / Replace (Ctrl+F)", self._toggle_find)
         self.editor_toolbar.add_button("goto_line", "chevron_right", "Go to Line (Ctrl+G)", self._go_to_line)
         self.editor_toolbar.add_button("goto_symbol", "activity", "Go to Symbol (Ctrl+Shift+O)", self._go_to_symbol)
-        self.editor_toolbar.add_separator()
+        self.editor_toolbar.end_group()
+        self.editor_toolbar.add_group()
         self.editor_toolbar.add_button("split", "split", "Split Editor (Ctrl+\\)", self._toggle_split_editor)
         self.editor_toolbar.add_button(
             "copy_path", "file", "Copy Path of Active File", lambda: self._copy_active_path(False)
@@ -958,9 +1025,16 @@ class MainWindow(QMainWindow):
         self.editor_toolbar.add_button(
             "reveal", "folder", "Reveal Active File in Explorer", self._reveal_active_in_explorer
         )
-        self.editor_toolbar.add_separator()
-        self.editor_toolbar.add_button("word_wrap", "panel", "Toggle Word Wrap (Alt+Z)", self._toggle_word_wrap)
-        self.editor_toolbar.add_button("minimap", "expand", "Toggle Minimap", self._toggle_minimap)
+        self.editor_toolbar.end_group()
+        self.editor_toolbar.add_group()
+        self.editor_toolbar.add_button(
+            "word_wrap", "panel", "Toggle Word Wrap (Alt+Z)", self._toggle_word_wrap, checkable=True
+        )
+        self.editor_toolbar.add_button(
+            "minimap", "expand", "Toggle Minimap", self._toggle_minimap, checkable=True
+        )
+        self.editor_toolbar.end_group()
+        self._sync_editor_toolbar_state()
         split_lay.addWidget(self.editor_toolbar)
         split_lay.addWidget(self.editor_vsplitter)
         self.workspace_stack.addWidget(self.editor_split_container)
@@ -1044,6 +1118,11 @@ class MainWindow(QMainWindow):
         self.chat_panel = ChatPanel(self.state, self, explorer_panel=self.explorer_panel)
         self.chat_panel.hide_dock_requested.connect(self._toggle_chat_dock)
         self.chat_panel.set_lsp_diagnostics_provider(self._lsp_diagnostics_text)
+        self.chat_panel.set_editor_context_provider(self._chat_editor_context_block)
+        self.chat_panel.set_git_context_provider(self._git_context_text)
+        self.chat_panel.set_unsaved_buffers_provider(self._dirty_editor_buffers)
+        self.chat_panel.set_ide_state_provider(self._ide_context_state_for_mcp)
+        self.chat_panel.set_attachment_freshness_provider(self._attachment_fresh_text)
         self.chat_panel.plan_updated.connect(self.plan_panel.set_steps)
         self.plan_panel.execute_requested.connect(self._execute_plan_from_sidebar)
         self.activity_panel = ActivityPanel(self)
@@ -1077,6 +1156,7 @@ class MainWindow(QMainWindow):
         self.sessions_sidebar.session_selected.connect(self._on_session_selected)
         self.sessions_sidebar.new_session_requested.connect(self._on_new_session)
         self.sessions_sidebar.state_changed.connect(self._persist_sessions_sidebar_state)
+        self.chat_panel.session_updated.connect(self._on_chat_session_updated)
         # Cursor layout: the agent chat lives in a right-hand dock next to
         # the editor (built in _build_docks), not as a full-screen page.
         self.agent_page = None
@@ -1952,6 +2032,22 @@ class MainWindow(QMainWindow):
         active_id = str(getattr(session, "id", "") or "")
         self.sessions_sidebar.refresh(self.state.storage, str(root) if root else "")
         self.history_page.refresh(self.state.storage, str(root) if root else "", active_id)
+        if active_id and getattr(self.chat_panel, "_kilo_worker", None) is None:
+            try:
+                record = self.state.storage.load_session(active_id)
+                missing = record is None
+            except Exception:
+                record = None
+                missing = False
+            if missing:
+                self.chat_panel.clear_chat()
+                self.sessions_sidebar.set_active("")
+            elif record is not None:
+                title = str(getattr(record, "title", "") or "").strip()
+                header = getattr(self.chat_panel, "header_title", None)
+                if title and header is not None and header.text() != title:
+                    header.setText(title)
+        self._refresh_hero_recents()
 
     def _on_history_session_open(self, session_id: str) -> None:
         if self.chat_panel.load_session(session_id):
@@ -1960,6 +2056,11 @@ class MainWindow(QMainWindow):
             self._refresh_hero_recents()
         else:
             self.statusBar().showMessage("Could not load that session", 4000)
+
+    def _on_chat_session_updated(self, session_id: str) -> None:
+        self._refresh_sessions_sidebar()
+        self.sessions_sidebar.set_active(session_id)
+        self._refresh_hero_recents()
 
     def _on_session_selected(self, session_id: str) -> None:
         if self.chat_panel.load_session(session_id):
@@ -1978,10 +2079,33 @@ class MainWindow(QMainWindow):
         self._refresh_sessions_sidebar()
         self.chat_panel.input.setFocus()
 
+    def _agent_find_in_conversation(self) -> None:
+        self._select_workspace("agent")
+        self.chat_panel.show_chat_find()
+
+    def _agent_select_messages(self) -> None:
+        self._select_workspace("agent")
+        self.chat_panel.toggle_message_selection()
+
+    def _agent_select_chats(self) -> None:
+        self._select_workspace("agent")
+        sidebar = getattr(self, "sessions_sidebar", None)
+        if sidebar is None:
+            return
+        if not sidebar.isVisible():
+            self.chat_panel.toggle_agent_chats()
+        sidebar.set_selection_mode(True)
+
+    def _agent_select_history(self) -> None:
+        self._select_workspace("history")
+        history_page = getattr(self, "history_page", None)
+        if history_page is not None:
+            history_page.set_selection_mode(True)
+
     # -- rail utility actions ---------------------------------------------
     def _cycle_theme(self) -> None:
         """Cycle dark -> light -> system -> cyber -> cursor -> aurora -> dark."""
-        order = ("dark", "light", "system", "cyber", "cursor", "aurora", "kali")
+        order = ("dark", "light", "solar", "system", "cyber", "cursor", "aurora", "kali", "nord")
         cfg = self.state.config_service.config
         try:
             nxt = order[(order.index(cfg.theme) + 1) % len(order)]
@@ -2016,7 +2140,7 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "privacy_label"):
             return
         local_only = bool(self.state.config_service.config.ai.local_only)
-        self.privacy_label.setText("Local-Only Privacy" if local_only else "Standard Routing")
+        self.privacy_label.setText("Local-only" if local_only else "Standard")
 
     def _update_branch_label(self) -> None:
         """Web footer parity: show the real Git branch and change count."""
@@ -2100,6 +2224,7 @@ class MainWindow(QMainWindow):
             "search": "Search",
             "git": "Source Control",
             "debug": "Run and Debug",
+            "extensions": "Extensions",
             "plan": "Plan",
         }
         label.setText(titles.get(tab, "Explorer"))
@@ -2372,6 +2497,7 @@ class MainWindow(QMainWindow):
             editor.setFocus()
         else:
             target.setFocus()
+        self._sync_editor_context()
         self.statusBar().showMessage(f"Group {self._editor_groups().index(target) + 1}", 1500)
 
     def _toggle_maximize_editor_group(self) -> None:
@@ -2547,6 +2673,7 @@ class MainWindow(QMainWindow):
             editor.setFocus()
         else:
             group.setFocus()
+        self._sync_editor_context()
 
     def _toggle_third_editor_group(self) -> None:
         """Toggle the third editor group for three-column layouts."""
@@ -3166,6 +3293,7 @@ class MainWindow(QMainWindow):
         self.health_chip.setFixedSize(18, 18)
 
         bar = self.statusBar()
+        bar.setSizeGripEnabled(False)
         # Web footer parity: git branch and privacy state on the left.
         self.branch_label = self._make_status_button(
             "No Git",
@@ -3338,8 +3466,20 @@ class MainWindow(QMainWindow):
             return "working"
         return "idle"
 
+    @staticmethod
+    def _is_passive_agent_status(text: str) -> bool:
+        """Readiness chatter from the engine never earns a status pill."""
+        value = str(text or "").strip().lower()
+        if not value or value in {"ready", "idle"}:
+            return True
+        return value.startswith("kilo ready") or value.startswith("checking kilo")
+
     def _set_agent_status(self, text: str) -> None:
         self.agent_label.setText(text)
+        show_chip = (
+            not self._is_passive_agent_status(text) and self.width() >= 1340
+        )
+        self.agent_label.setVisible(show_chip)
         beacon = getattr(self, "status_beacon", None)
         if beacon is not None:
             beacon.set_state(self._beacon_state_for(text))
@@ -3352,7 +3492,7 @@ class MainWindow(QMainWindow):
         ai = self.state.config_service.config.ai
         model = ai.model_name or ai.model_path or "no model"
         local = " local-only" if getattr(ai, "local_only", False) else ""
-        return f"{ai.provider}:{model}{local}"
+        return f"{ai.provider} · {model}{local}"
 
     def _boot_provider_health_probe(self) -> None:
         """Boot-time health probe: keeps the status bar free for real messages."""
@@ -3770,7 +3910,7 @@ class MainWindow(QMainWindow):
 
         # Single brand mark, at the far top-left just before the File menu:
         # the logo pixmap inside an animated aurora halo ring.
-        logo_pixmap = self._brand_logo_pixmap(18)
+        logo_pixmap = self._brand_logo_pixmap(16)
         self.brand_logo = GlowLogo(logo_pixmap)
         self.brand_logo.setToolTip(f"{APP_DISPLAY_NAME} — Agent workspace")
         self.brand_logo.setAccessibleName(f"{APP_DISPLAY_NAME} logo")
@@ -4292,6 +4432,8 @@ class MainWindow(QMainWindow):
             ("cursor", "Cursor"),
             ("aurora", "Aurora"),
             ("kali", "KALI"),
+            ("nord", "Nord"),
+            ("solar", "Solar"),
         ):
             action = QAction(label, self, checkable=True)
             action.setChecked(current_theme == key)
@@ -4623,6 +4765,8 @@ class MainWindow(QMainWindow):
             group.current_file_changed.connect(self._record_recent_file)
             group.current_file_changed.connect(self._auto_reveal_active_file)
             group.current_file_changed.connect(self._remember_editor_path)
+            group.current_file_changed.connect(lambda _p: self._sync_editor_context())
+            group.tabs_changed.connect(self._sync_editor_context)
             group.definition_side_requested.connect(self._open_in_split_group)
         self.extensions_view.extension_toggled.connect(self._on_extension_toggled)
         self.extensions_view.install_requested.connect(self._on_extension_install)
@@ -4775,6 +4919,155 @@ class MainWindow(QMainWindow):
             return None
         return getattr(panel, "_kilo_acp_client", None)
 
+    def _ide_context_state_for_mcp(self) -> dict:
+        """Read-only IDE state for the context server's editor/diagnostics tools (G-08)."""
+        root = self.state.workspace.root
+        if root is None:
+            return {}
+        try:
+            root_path = Path(root).resolve()
+        except OSError:
+            return {}
+        open_editors: list[dict] = []
+        diagnostics: list[dict] = []
+        for group in self._editor_groups():
+            try:
+                paths = group.open_paths()
+            except Exception:
+                continue
+            try:
+                current = group.current_editor()
+            except Exception:
+                current = None
+            for path in paths:
+                editor = group.editor_for_path(path)
+                if editor is None:
+                    continue
+                try:
+                    rel = Path(path).resolve().relative_to(root_path).as_posix()
+                except (OSError, ValueError):
+                    continue
+                cursor = {}
+                get_cursor = getattr(editor, "get_cursor_position", None)
+                if callable(get_cursor):
+                    try:
+                        cursor = get_cursor() or {}
+                    except Exception:
+                        cursor = {}
+                is_dirty = getattr(editor, "is_dirty", None)
+                try:
+                    dirty = bool(is_dirty()) if callable(is_dirty) else False
+                except Exception:
+                    dirty = False
+                open_editors.append(
+                    {
+                        "path": rel,
+                        "active": editor is current,
+                        "dirty": dirty,
+                        "line": int(cursor.get("line", 1) or 1),
+                        "column": int(cursor.get("column", 1) or 1),
+                    }
+                )
+            diag_fn = getattr(group, "workspace_diagnostics", None)
+            if callable(diag_fn):
+                try:
+                    rows = diag_fn(limit=80) or []
+                except Exception:
+                    rows = []
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    try:
+                        rel = (
+                            Path(str(row.get("path") or ""))
+                            .resolve()
+                            .relative_to(root_path)
+                            .as_posix()
+                        )
+                    except (OSError, ValueError):
+                        continue
+                    diagnostics.append(
+                        {
+                            "path": rel,
+                            "line": row.get("line", 1),
+                            "column": row.get("column", 1),
+                            "severity": row.get("severity", 3),
+                            "message": str(row.get("message") or "")[:300],
+                            "source": str(row.get("source") or ""),
+                        }
+                    )
+        test_results = getattr(self.chat_panel, "_last_verify_result", None)
+        return {
+            "open_editors": open_editors[:50],
+            "diagnostics": diagnostics[:80],
+            "test_results": test_results if isinstance(test_results, dict) else None,
+        }
+
+    def _attachment_fresh_text(self, source: str) -> str | None:
+        """Latest text for an attached file source: live buffer first, else disk."""
+        if not source:
+            return None
+        try:
+            path = Path(source)
+        except (TypeError, ValueError):
+            return None
+        for group in self._editor_groups():
+            try:
+                editor = group.editor_for_path(str(path))
+            except Exception:
+                editor = None
+            if editor is None:
+                continue
+            try:
+                return editor.text()
+            except Exception:
+                break
+        try:
+            return path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+
+    def _dirty_editor_buffers(self) -> dict[str, str]:
+        """Unsaved editor buffers as {workspace-relative path: text} (G-06)."""
+        root = self.state.workspace.root
+        if root is None:
+            return {}
+        try:
+            root_path = Path(root).resolve()
+        except OSError:
+            return {}
+        from aura.core.unsaved_overlay import MAX_OVERLAY_FILE_CHARS
+
+        buffers: dict[str, str] = {}
+        for group in self._editor_groups():
+            try:
+                paths = group.open_paths()
+            except Exception:
+                continue
+            for path in paths:
+                editor = group.editor_for_path(path)
+                is_dirty = getattr(editor, "is_dirty", None)
+                if editor is None or not callable(is_dirty) or not is_dirty():
+                    continue
+                try:
+                    rel = Path(path).resolve().relative_to(root_path).as_posix()
+                except (OSError, ValueError):
+                    continue
+                text = editor.text() if hasattr(editor, "text") else ""
+                if isinstance(text, str) and text:
+                    buffers[rel] = text[:MAX_OVERLAY_FILE_CHARS]
+        return buffers
+
+    def _chat_editor_context_block(self) -> str:
+        """Compact live-editor block attached to chat prompts (G-05)."""
+        editor, context = self._current_editor_context()
+        if editor is None or context is None:
+            return ""
+        try:
+            return build_compact_chat_context(context)
+        except Exception:
+            return ""
+
     def _current_editor_context(self):
         editor = self._active_editor()
         if editor is None:
@@ -4798,7 +5091,7 @@ class MainWindow(QMainWindow):
             else:
                 body = context.text
                 label = f"File: {name}"
-            self.chat_panel.attach_context(label, body[:24000])
+            self.chat_panel.attach_context(label, body[:24000], source=context.path)
             self.statusBar().showMessage(f"Attached {name} context to chat", 3000)
             return
 
@@ -5352,6 +5645,8 @@ class MainWindow(QMainWindow):
             "Cursor": "cursor",
             "Aurora": "aurora",
             "KALI": "kali",
+            "Nord": "nord",
+            "Solar": "solar",
         }
         for action in self.theme_group.actions():
             action.setChecked(labels.get(action.text()) == theme)
@@ -5417,6 +5712,7 @@ class MainWindow(QMainWindow):
         tokens["specular_weight"] = float(material.specular)
         app = QApplication.instance()
         if app is not None:
+            apply_app_font(app)
             app.setStyleSheet(build_qss(name, glass=glass, accent=accent, density=density))
             try:
                 app.setPalette(palette_for_tokens(tokens))
@@ -5441,6 +5737,9 @@ class MainWindow(QMainWindow):
         self._refresh_rail_icons(tokens)
         self._refresh_status_icons()
         self._refresh_window_control_icons()
+        toolbar = getattr(self, "editor_toolbar", None)
+        if toolbar is not None:
+            toolbar.refresh_icons()
         brand = getattr(self, "brand_logo", None)
         if brand is not None and hasattr(brand, "set_tokens"):
             brand.set_tokens(tokens)
@@ -5466,6 +5765,8 @@ class MainWindow(QMainWindow):
         self.chat_panel.apply_theme(tokens)
         self.git_panel.apply_theme(tokens)
         self.explorer.apply_theme(tokens)
+        if hasattr(self.explorer, "set_motion_enabled"):
+            self.explorer.set_motion_enabled(self._motion_ok)
         self.activity_panel.apply_theme(tokens)
         if hasattr(self.preview_panel, "apply_theme"):
             self.preview_panel.apply_theme(tokens)
@@ -6049,6 +6350,7 @@ class MainWindow(QMainWindow):
         if not path or not Path(path).is_file():
             label.setText("")
             label.setToolTip("")
+            label.setVisible(False)
             self._last_blame_info = None
             return
         line = int(getattr(self, "_cursor_position", (1, 1))[0] or 1)
@@ -6084,6 +6386,7 @@ class MainWindow(QMainWindow):
         if not info:
             label.setText("")
             label.setToolTip("")
+            label.setVisible(False)
             return
         from datetime import datetime
 
@@ -6126,6 +6429,61 @@ class MainWindow(QMainWindow):
         timer = getattr(self, "_blame_timer", None)
         if timer is not None:
             timer.start()
+
+    def _mark_active_editor_group(self) -> None:
+        """Light the active group's pane rim and quiet the inactive ones."""
+        try:
+            active = self._active_editor_group()
+        except Exception:
+            return
+        for group in self._editor_groups():
+            want = group is active
+            if hasattr(group, "set_active_focus"):
+                group.set_active_focus(want)
+            if bool(group.property("activeGroup")) == want:
+                continue
+            group.setProperty("activeGroup", want)
+            style = group.style()
+            if style is not None:
+                style.unpolish(group)
+                style.polish(group)
+            group.update()
+
+    def _sync_editor_context(self) -> None:
+        """Mirror the active file's identity into the workspace context bar."""
+        toolbar = getattr(self, "editor_toolbar", None)
+        self._mark_active_editor_group()
+        if toolbar is None:
+            return
+        try:
+            group = self._active_editor_group()
+            editor = group.current_editor() if group is not None else None
+        except Exception:
+            group = None
+            editor = None
+        path = str(getattr(editor, "path", "") or "") if editor is not None else ""
+        if editor is None or not path:
+            toolbar.set_context("No file open", "Start a file or open a folder", "")
+            return
+        name = Path(path).name
+        rel = group.relative_path_for(path) if group is not None else name
+        parent = Path(rel).parent
+        detail = "" if str(parent) in ("", ".") else parent.as_posix()
+        if len(detail) > 36:
+            detail = "\u2026/" + detail[-32:].lstrip("/")
+        override = editor.language_mode() if hasattr(editor, "language_mode") else ""
+        lang_id = override or language_id_for_path(path)
+        badge = self._LANGUAGE_NAMES.get(lang_id or "", "Plain Text")
+        toolbar.set_context(name, detail, badge, path=path)
+
+    def _sync_editor_toolbar_state(self) -> None:
+        """Reflect editor config toggles on the context bar's checkable tools."""
+        toolbar = getattr(self, "editor_toolbar", None)
+        if toolbar is None:
+            return
+        cfg = self.state.config_service.config.editor
+        toolbar.set_button_checked("word_wrap", bool(getattr(cfg, "word_wrap", False)))
+        toolbar.set_button_checked("minimap", bool(getattr(cfg, "minimap", True)))
 
     def _show_language_menu(self) -> None:
         menu = QMenu(self)
@@ -6529,6 +6887,11 @@ class MainWindow(QMainWindow):
             self.showFullScreen()
 
     def _on_focus_changed(self, _old, new) -> None:
+        if new is not None:
+            for group in self._editor_groups():
+                if new is group or group.isAncestorOf(new):
+                    self._mark_active_editor_group()
+                    break
         if not getattr(self, "_zen_mode", False) or new is None:
             return
         for group in self._editor_groups():
@@ -7610,6 +7973,7 @@ class MainWindow(QMainWindow):
             cfg.editor.word_wrap,
         )
         self.state.config_service.save()
+        self._sync_editor_toolbar_state()
         self.statusBar().showMessage(
             f"Word wrap: {'on' if cfg.editor.word_wrap else 'off'}", 2500
         )
@@ -7800,6 +8164,7 @@ class MainWindow(QMainWindow):
         cfg.editor.minimap = not bool(getattr(cfg.editor, "minimap", True))
         self._apply_minimap(cfg.editor.minimap)
         self.state.config_service.save()
+        self._sync_editor_toolbar_state()
         self.statusBar().showMessage(
             f"Minimap: {'on' if cfg.editor.minimap else 'off'}", 2000
         )
@@ -8432,6 +8797,30 @@ class MainWindow(QMainWindow):
         palette.add_command("show_models", "View: Ollama & Kilo Models", lambda: self._select_workspace("models"), "models")
         palette.add_command("show_history", "View: Session History", lambda: self._select_workspace("history"), "history")
         palette.add_command("new_session", "Agent: New Chat Session", self._on_new_session, "chat")
+        palette.add_command(
+            "agent_find",
+            "Agent: Find in Conversation",
+            self._agent_find_in_conversation,
+            "search",
+        )
+        palette.add_command(
+            "agent_select_messages",
+            "Agent: Select Messages…",
+            self._agent_select_messages,
+            "chat",
+        )
+        palette.add_command(
+            "agent_select_chats",
+            "Agent: Select Chats in Side Bar",
+            self._agent_select_chats,
+            "chat",
+        )
+        palette.add_command(
+            "history_select_chats",
+            "Agent: Select Chats in Session History",
+            self._agent_select_history,
+            "history",
+        )
         palette.add_command("cycle_theme", "View: Cycle Theme", self._cycle_theme, "theme")
         for _theme_key, _theme_label in (
             ("dark", "Dark"),
@@ -8440,6 +8829,8 @@ class MainWindow(QMainWindow):
             ("cyber", "Cyber"),
             ("aurora", "Aurora"),
             ("kali", "KALI"),
+            ("nord", "Nord"),
+            ("solar", "Solar"),
             ("system", "System"),
         ):
             palette.add_command(
@@ -9161,10 +9552,14 @@ class MainWindow(QMainWindow):
             "cursor": "Cursor",
             "aurora": "Aurora",
             "kali": "KALI",
+            "nord": "Nord",
+            "solar": "Solar",
         }
         for action in self.theme_group.actions():
             action.setChecked(action.text() == theme_labels.get(cfg.theme))
         self._refresh_hero_recents()
+        self._sync_editor_toolbar_state()
+        self._sync_editor_context()
 
     def _save_settings(self, config: AppConfig) -> None:
         current = self.state.config_service.config

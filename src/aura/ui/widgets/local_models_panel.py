@@ -45,6 +45,7 @@ from aura.ui.qt import (
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
+    QEvent,
     QFont,
     QFormLayout,
     QFrame,
@@ -69,8 +70,9 @@ from aura.ui.qt import (
     Signal,
     Slot,
 )
+from aura.ui.widgets.depth_empty import DepthEmptyState
 from aura.ui.widgets.page_header import PageHeader
-from aura.ui.widgets.premium_pages import GlassListDelegate, GlassSection, ModelRowDelegate
+from aura.ui.widgets.premium_pages import GlassListDelegate, GlassSection, ModelRowDelegate, StatPill
 
 
 class _WorkerSignals(QWidget):
@@ -198,6 +200,17 @@ class LocalModelsPanel(QWidget):
         layout.setContentsMargins(20, 4, 20, 16)
         layout.setSpacing(12)
 
+        stat_row = QHBoxLayout()
+        stat_row.setSpacing(10)
+        self.runtime_pill = StatPill("Runtime", "checking")
+        self.installed_pill = StatPill("Installed", "0")
+        self.loaded_pill = StatPill("Loaded", "0")
+        self.kilo_pill = StatPill("Kilo CLI", "unknown")
+        for pill in (self.runtime_pill, self.installed_pill, self.loaded_pill, self.kilo_pill):
+            stat_row.addWidget(pill)
+        stat_row.addStretch(1)
+        layout.addLayout(stat_row)
+
         status_group = GlassSection(
             "Ollama runtime",
             "Local runtime health, loaded models and connection target.",
@@ -293,6 +306,14 @@ class LocalModelsPanel(QWidget):
         self.models_list.setMouseTracking(True)
         self.models_list.setSpacing(2)
         models_layout.addWidget(self.models_list)
+        self.models_empty = DepthEmptyState(
+            "models",
+            "No local models installed",
+            "Pull a model below or start Ollama, then refresh.",
+            parent=self.models_list.viewport(),
+        )
+        self.models_empty.setVisible(False)
+        self.models_list.viewport().installEventFilter(self)
         mrow = QHBoxLayout()
         mrow.setSpacing(6)
         self.use_btn = QPushButton("Use in KALI")
@@ -572,6 +593,8 @@ class LocalModelsPanel(QWidget):
         self.refresh_btn.setEnabled(False)
         self.refresh_btn.setText("Checking…")
         self.status_label.setText("Checking local runtime…")
+        if hasattr(self, "runtime_pill"):
+            self.runtime_pill.set_value("checking…")
         with self._refresh_lock:
             self._refresh_generation += 1
             generation = self._refresh_generation
@@ -688,10 +711,14 @@ class LocalModelsPanel(QWidget):
         self.refresh_btn.setText("Refresh")
         if error:
             self.status_label.setText(f"Status check failed: {error}. Start Ollama, then press Refresh.")
+            if hasattr(self, "runtime_pill"):
+                self.runtime_pill.set_value("offline")
             return
         st = payload.get("status")
         if st is None:
             self.status_label.setText("No status available. Press Refresh to try again.")
+            if hasattr(self, "runtime_pill"):
+                self.runtime_pill.set_value("unavailable")
             return
         self._render_status(st, payload)
         self._populate_models(st)
@@ -724,7 +751,26 @@ class LocalModelsPanel(QWidget):
         self.status_label.setText(" | ".join(parts))
         running = st.running_models or []
         self.running_label.setText(f"Loaded models: {OllamaRuntimeManager.format_running_models(running)}")
+        if hasattr(self, "runtime_pill"):
+            if st.api_reachable:
+                self.runtime_pill.set_value("reachable")
+            elif st.installed:
+                self.runtime_pill.set_value("offline")
+            else:
+                self.runtime_pill.set_value("not found")
+            self.loaded_pill.set_value(str(len(running)))
         report = payload.get("compat")
+        if hasattr(self, "kilo_pill"):
+            if report is not None:
+                self.kilo_pill.set_value(
+                    "ACP ready"
+                    if report.kilo_acp_supported
+                    else ("installed" if report.kilo_installed else "missing")
+                )
+            elif payload.get("compat_error"):
+                self.kilo_pill.set_value("check failed")
+            else:
+                self.kilo_pill.set_value("not checked")
         if report is not None:
             self.kilo_label.setText(
                 f"Kilo CLI: {'yes' if report.kilo_installed else 'no'} | "
@@ -827,8 +873,39 @@ class LocalModelsPanel(QWidget):
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, m)
             self.models_list.addItem(item)
-        if self.models_list.count() == 0:
-            self.models_list.addItem("No local Ollama models installed.")
+        installed = len(st.models or [])
+        if hasattr(self, "installed_pill"):
+            self.installed_pill.set_value(str(installed))
+        empty = getattr(self, "models_empty", None)
+        if empty is not None:
+            if installed == 0:
+                self._position_models_empty()
+                empty.show()
+                empty.raise_()
+            else:
+                empty.hide()
+
+    def _position_models_empty(self) -> None:
+        empty = getattr(self, "models_empty", None)
+        if empty is None:
+            return
+        viewport = self.models_list.viewport()
+        if viewport.width() <= 0 or viewport.height() <= 0:
+            return
+        width = max(200, min(340, viewport.width() - 24))
+        height = min(176, max(136, viewport.height() - 16))
+        x = (viewport.width() - width) // 2
+        y = max(4, (viewport.height() - height) // 2 - 10)
+        empty.setGeometry(x, y, width, height)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 (Qt API)
+        if (
+            hasattr(self, "models_empty")
+            and obj is self.models_list.viewport()
+            and event.type() == QEvent.Type.Resize
+        ):
+            self._position_models_empty()
+        return super().eventFilter(obj, event)
 
     def _render_hardware(self, payload: dict) -> None:
         if payload.get("hardware_error"):
@@ -1548,6 +1625,12 @@ class LocalModelsPanel(QWidget):
             keep_alive = (
                 str(self.keep_alive_combo.currentData() or "1h") if hasattr(self, "keep_alive_combo") else "1h"
             )
+            try:
+                from aura.ai.thinking_control import agent_thinking_option
+
+                thinking = agent_thinking_option(self._mgr.base_url, name)
+            except Exception:
+                thinking = None
             change = mgr.ensure_local_ollama(
                 model=name,
                 base_url=base_v1,
@@ -1555,6 +1638,7 @@ class LocalModelsPanel(QWidget):
                 output=8192,
                 tool_call=True,
                 keep_alive=keep_alive,
+                thinking=thinking,
                 small_model=name,
                 allow_sidecar_for_jsonc=sidecar,
             )

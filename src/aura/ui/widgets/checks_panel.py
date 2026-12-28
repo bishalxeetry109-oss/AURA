@@ -22,6 +22,7 @@ from aura.ui.qt import (
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
+    Qt,
     QThread,
     QTreeWidget,
     QTreeWidgetItem,
@@ -188,8 +189,27 @@ class ChecksPanel(QWidget):
         font = QFont("JetBrains Mono", 9)
         font.setStyleHint(QFont.StyleHint.Monospace)
         self.result_view.setFont(font)
-        self.result_view.setPlaceholderText("Command output appears here.")
+        self.result_empty = DepthEmptyState(
+            "terminal",
+            "No command output yet",
+            "Run a verification preset or command to see its log here.",
+            emblem_size=44,
+        )
+        self.result_empty_page = QWidget()
+        empty_layout = QVBoxLayout(self.result_empty_page)
+        empty_layout.setContentsMargins(0, 0, 0, 0)
+        empty_layout.addStretch(1)
+        empty_layout.addWidget(self.result_empty, 0, Qt.AlignmentFlag.AlignHCenter)
+        empty_layout.addStretch(1)
+        self.result_view.setVisible(False)
+        self.result_view.document().contentsChanged.connect(self._sync_result_empty)
+        layout.addWidget(self.result_empty_page, 3)
         layout.addWidget(self.result_view, 3)
+
+    def _sync_result_empty(self) -> None:
+        has_text = bool(self.result_view.toPlainText().strip())
+        self.result_view.setVisible(has_text)
+        self.result_empty_page.setVisible(not has_text)
 
     # ------------------------------------------------------------- actions
 

@@ -17,6 +17,7 @@ from aura.ui.qt import (
     QListWidget,
     QListWidgetItem,
     QPlainTextEdit,
+    QSizePolicy,
     Qt,
     QWidget,
     Signal,
@@ -43,6 +44,7 @@ class _TaskInput(QPlainTextEdit):
     quick_context_requested = Signal(str)
     mention_file_requested = Signal(str)
     files_dropped = Signal(list)
+    focus_changed = Signal(bool)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -55,7 +57,22 @@ class _TaskInput(QPlainTextEdit):
         self._mention_popup = self._make_popup()
         self._mention_popup.itemClicked.connect(self._accept_mention_item)
         self.textChanged.connect(self._update_autocomplete)
+        self.textChanged.connect(self._sync_height)
         self.setAcceptDrops(True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._sync_height()
+
+    def _sync_height(self) -> None:
+        lines = max(1, self.document().blockCount())
+        self.setFixedHeight(min(200, max(44, lines * 20 + 24)))
+
+    def focusInEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().focusInEvent(event)
+        self.focus_changed.emit(True)
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().focusOutEvent(event)
+        self.focus_changed.emit(False)
 
     @staticmethod
     def _make_popup() -> QListWidget:

@@ -4,6 +4,7 @@ Tools:
   ide_propose_edit  record one or more exact search/replace edits to an existing file
   ide_propose_file  record a draft for a new file that does not exist yet
   ide_propose_delete  record a draft that deletes an existing file (still needs approval)
+  ide_propose_rename  record a rename as a create + delete draft pair
   ide_list_proposals  list the drafts queued for the current workspace
 
 Security boundary: drafts live in the app data directory (``--drafts``); the
@@ -26,6 +27,7 @@ from aura.core.proposal_drafts import (
     propose_delete,
     propose_edit,
     propose_file,
+    propose_rename,
     summarize_drafts,
 )
 from aura.integrations.ide_context_server import MCP_PROTOCOL_VERSION
@@ -109,6 +111,28 @@ _TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "ide_propose_rename",
+        "description": (
+            "Draft a rename: the file is recreated at the new path and removed from the "
+            "old path. The user reviews the diff and approves before anything changes."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Workspace-relative path of the existing file.",
+                },
+                "new_path": {
+                    "type": "string",
+                    "description": "Workspace-relative destination path (must not exist).",
+                },
+                "summary": {"type": "string", "description": "Short reason for the rename."},
+            },
+            "required": ["path", "new_path"],
+        },
+    },
+    {
         "name": "ide_list_proposals",
         "description": "List the drafted edits waiting for review in the IDE.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -162,6 +186,22 @@ class DraftContext:
             "The user will review the diff in the IDE; the file has not been modified."
         )
 
+    def propose_rename(self, arguments: dict[str, Any]) -> str:
+        if not self.drafts_path:
+            return "Error: no draft store is configured for this session."
+        created, removed = propose_rename(
+            self.drafts_path,
+            self.root,
+            str(arguments.get("path") or ""),
+            str(arguments.get("new_path") or ""),
+            summary=str(arguments.get("summary") or ""),
+            session=self.session,
+        )
+        return (
+            f"Drafted rename {removed.file_path} -> {created.file_path}. "
+            "The user will review the diff in the IDE; the file has not been modified."
+        )
+
     def propose_edit(self, arguments: dict[str, Any]) -> str:
         if not self.drafts_path:
             return "Error: no draft store is configured for this session."
@@ -199,6 +239,8 @@ def _call_tool(ctx: DraftContext, name: str, arguments: dict[str, Any]) -> str:
         return ctx.propose_file(arguments)
     if name == "ide_propose_delete":
         return ctx.propose_delete(arguments)
+    if name == "ide_propose_rename":
+        return ctx.propose_rename(arguments)
     if name == "ide_list_proposals":
         return summarize_drafts(ctx.drafts())
     return f"Error: unknown tool {name!r}"

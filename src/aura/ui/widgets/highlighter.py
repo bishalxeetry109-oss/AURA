@@ -27,6 +27,7 @@ except Exception:  # pragma: no cover - pygments is a hard dep, but stay defensi
 from aura.ui.theme.tokens import DARK as _DARK
 
 TOKEN_COLORS: dict[str, str] = dict(_DARK["syntax"])
+BRACKET_COLORS = ("#ffd700", "#da70d6", "#179fff", "#ff7b72", "#79c0ff", "#56d364")
 
 # Suffix -> Pygments lexer alias, used as a fast path and for unknown extensions.
 EXTENSION_ALIASES: dict[str, str] = {
@@ -104,11 +105,40 @@ class PygmentsHighlighter(QSyntaxHighlighter):
         self, document, path: str | None = None, colors: dict[str, str] | None = None
     ) -> None:
         super().__init__(document)
+        self._path = path
         self._lexer = self._make_lexer(path)
         self._font: QFont | None = None
         self._colors = dict(colors or TOKEN_COLORS)
+        self._bracket_colors = True
 
     # -- setup ---------------------------------------------------------
+    def set_language(self, alias: str | None) -> None:
+        """Override the lexer with a Pygments alias (None restores path detection)."""
+        if not HAVE_PYGMENTS:
+            return
+        if not alias:
+            self._lexer = self._make_lexer(self._path)
+            self.rehighlight()
+            return
+        try:
+            from pygments.lexers import get_lexer_by_name
+
+            self._lexer = get_lexer_by_name(alias)
+        except Exception:
+            return
+        self.rehighlight()
+
+    def lexer_alias(self) -> str:
+        if self._lexer is None:
+            return ""
+        alias = getattr(self._lexer, "alias", "")
+        if alias:
+            return str(alias)
+        aliases = getattr(self._lexer, "aliases", None)
+        if aliases:
+            return str(aliases[0])
+        return ""
+
     def _make_lexer(self, path: str | None):
         if not HAVE_PYGMENTS:
             return None
@@ -140,6 +170,10 @@ class PygmentsHighlighter(QSyntaxHighlighter):
         self._colors = dict(colors)
         self.rehighlight()
 
+    def set_bracket_colors(self, enabled: bool) -> None:
+        self._bracket_colors = bool(enabled)
+        self.rehighlight()
+
     # -- highlighting --------------------------------------------------
     def highlightBlock(self, text: str) -> None:  # noqa: N802 (Qt API)
         if self._lexer is None:
@@ -148,9 +182,15 @@ class PygmentsHighlighter(QSyntaxHighlighter):
             tokens = self._lexer.get_tokens_unprocessed(text)
         except Exception:
             return
+        bracket_skip: set[int] = set()
         for offset, token, value in tokens:
             if not value:
                 continue
+            short = _short_token_name(token)
+            if "String" in short or short.startswith("Comment"):
+                for idx, char in enumerate(value):
+                    if char in "()[]{}":
+                        bracket_skip.add(offset + idx)
             color = _resolve_color(token, self._colors)
             if color is None:
                 continue
@@ -158,8 +198,23 @@ class PygmentsHighlighter(QSyntaxHighlighter):
             fmt.setForeground(QColor(color))
             if self._font is not None:
                 fmt.setFont(self._font)
-            if _short_token_name(token) in {"Comment", "String.Doc"} or str(token).startswith(
-                "Token.Comment"
-            ):
+            if short in {"Comment", "String.Doc"} or str(token).startswith("Token.Comment"):
                 fmt.setFontItalic(True)
             self.setFormat(offset, len(value), fmt)
+        if not self._bracket_colors:
+            return
+        depth = max(0, self.previousBlockState())
+        for index, char in enumerate(text):
+            if char not in "()[]{}" or index in bracket_skip:
+                continue
+            if char in ")]}":
+                depth = max(0, depth - 1)
+            color = BRACKET_COLORS[depth % len(BRACKET_COLORS)]
+            fmt = QTextCharFormat()
+            fmt.setForeground(QColor(color))
+            if self._font is not None:
+                fmt.setFont(self._font)
+            self.setFormat(index, 1, fmt)
+            if char in "([{":
+                depth += 1
+        self.setCurrentBlockState(depth)

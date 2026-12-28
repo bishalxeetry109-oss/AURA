@@ -75,7 +75,7 @@ def prose_to_html(md: str, tokens: dict[str, str] | None = None) -> str:
     for raw_line in md.splitlines():
         line = raw_line.rstrip()
         if not line.strip():
-            out_lines.append("<div style='height:6px'></div>")
+            out_lines.append("<div style='height:8px'></div>")
             continue
 
         h_match = _HEADING_RE.match(line.strip())
@@ -113,4 +113,4 @@ def prose_to_html(md: str, tokens: dict[str, str] | None = None) -> str:
         body = _format_inline(html_lib.escape(line), code_bg, code_fg)
         out_lines.append(f"<div>{body}</div>")
 
-    return "".join(out_lines)
+    return "<div style='line-height:160%'>" + "".join(out_lines) + "</div>"

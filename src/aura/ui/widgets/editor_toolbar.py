@@ -1,0 +1,210 @@
+"""Workspace context bar above the editor groups (main-section chrome).
+
+The left side identifies the active file — a live beacon, its type icon, the
+file name, its relative folder and a language badge. The right side holds the
+editor actions grouped into quiet glass capsules. Every button maps to an
+existing MainWindow action; the bar adds no new editor behaviour, only a single
+coherent header for the main workbench.
+"""
+from __future__ import annotations
+
+from aura.ui.qt import (
+    QColor,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPainter,
+    QPixmap,
+    QPointF,
+    QSize,
+    Qt,
+    QToolButton,
+    QWidget,
+)
+from aura.ui.theme.tokens import accent_color, muted_color
+from aura.ui.widgets.file_icons import file_icon, ui_icon
+
+
+class _Beacon(QWidget):
+    """Small accent dot with a soft halo marking the live editor surface."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("editorToolbarBeacon")
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setFixedSize(14, 14)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        accent = QColor(accent_color())
+        halo = QColor(accent)
+        halo.setAlpha(48)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(halo)
+        painter.drawEllipse(QPointF(7.0, 7.0), 6.0, 6.0)
+        painter.setBrush(accent)
+        painter.drawEllipse(QPointF(7.0, 7.0), 3.0, 3.0)
+        painter.setBrush(QColor(255, 255, 255, 150))
+        painter.drawEllipse(QPointF(6.2, 6.0), 1.0, 1.0)
+        painter.end()
+
+
+class EditorToolbar(QFrame):
+    """Context bar: active-file identity on the left, grouped tools on the right."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("editorToolbar")
+        self.setFixedHeight(34)
+        self._layout = QHBoxLayout(self)
+        self._layout.setContentsMargins(10, 3, 10, 3)
+        self._layout.setSpacing(8)
+        self._buttons: dict[str, QToolButton] = {}
+        self._button_icons: dict[str, tuple[str, int]] = {}
+        self._groups: list[QFrame] = []
+        self._group_layout: QHBoxLayout | None = None
+        self._context_path = ""
+
+        self._beacon = _Beacon(self)
+        self._layout.addWidget(self._beacon)
+
+        self._icon = QLabel(self)
+        self._icon.setObjectName("editorToolbarIcon")
+        self._icon.setFixedSize(16, 16)
+        self._icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._layout.addWidget(self._icon)
+
+        self.breadcrumb_spacer = QLabel("Editor", self)
+        self.breadcrumb_spacer.setObjectName("editorToolbarLabel")
+        self._layout.addWidget(self.breadcrumb_spacer)
+
+        self._path_label = QLabel("", self)
+        self._path_label.setObjectName("editorToolbarPath")
+        self._path_label.hide()
+        self._layout.addWidget(self._path_label)
+
+        self._badge = QLabel("", self)
+        self._badge.setObjectName("editorToolbarBadge")
+        self._badge.hide()
+        self._layout.addWidget(self._badge)
+
+        self._layout.addStretch(1)
+        self._set_generic_icon("files")
+
+    # -- identity -------------------------------------------------------
+    def _set_generic_icon(self, name: str) -> None:
+        icon = ui_icon(name, muted_color(), size=14)
+        self._icon.setPixmap(QPixmap() if icon.isNull() else icon.pixmap(14, 14))
+
+    def set_context(self, name: str, detail: str = "", badge: str = "", path: str = "") -> None:
+        """Show the active file's identity; pass empty strings for the start state."""
+        self.breadcrumb_spacer.setText(name or "Editor")
+        self._path_label.setText(detail or "")
+        self._path_label.setVisible(bool(detail))
+        self._badge.setText(badge or "")
+        self._badge.setVisible(bool(badge))
+        self._context_path = path or ""
+        if self._context_path:
+            icon = file_icon(self._context_path, 16)
+            self._icon.setPixmap(QPixmap() if icon.isNull() else icon.pixmap(16, 16))
+        else:
+            self._set_generic_icon("files")
+
+    def context_text(self) -> tuple[str, str, str]:
+        return (
+            self.breadcrumb_spacer.text(),
+            self._path_label.text() if not self._path_label.isHidden() else "",
+            self._badge.text() if not self._badge.isHidden() else "",
+        )
+
+    def set_label(self, text: str) -> None:
+        self.breadcrumb_spacer.setText(text)
+
+    # -- action groups --------------------------------------------------
+    def add_group(self) -> QFrame:
+        """Open a capsule that subsequent buttons are laid into."""
+        group = QFrame(self)
+        group.setObjectName("editorToolGroup")
+        group.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        layout = QHBoxLayout(group)
+        layout.setContentsMargins(3, 2, 3, 2)
+        layout.setSpacing(1)
+        self._layout.addWidget(group)
+        self._groups.append(group)
+        self._group_layout = layout
+        return group
+
+    def end_group(self) -> None:
+        self._group_layout = None
+
+    def _target_layout(self) -> QHBoxLayout:
+        return self._group_layout if self._group_layout is not None else self._layout
+
+    def add_button(
+        self,
+        key: str,
+        icon_name: str,
+        tooltip: str,
+        callback,
+        *,
+        checkable: bool = False,
+    ) -> QToolButton:
+        btn = QToolButton(self)
+        btn.setObjectName("editorToolButton")
+        btn.setToolTip(tooltip)
+        btn.setAccessibleName(tooltip)
+        btn.setAutoRaise(True)
+        btn.setCheckable(checkable)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setFixedSize(24, 24)
+        btn.setIconSize(QSize(14, 14))
+        icon = ui_icon(icon_name, muted_color(), size=14)
+        if icon is not None and not icon.isNull():
+            btn.setIcon(icon)
+            self._button_icons[key] = (icon_name, 14)
+        else:
+            btn.setText(key[:1].upper())
+        btn.clicked.connect(callback)
+        target = self._target_layout()
+        target.addWidget(btn)
+        self._buttons[key] = btn
+        return btn
+
+    def add_separator(self) -> None:
+        sep = QFrame(self)
+        sep.setObjectName("editorToolbarSeparator")
+        sep.setFixedSize(1, 14)
+        target = self._target_layout()
+        target.addSpacing(3)
+        target.addWidget(sep)
+        target.addSpacing(3)
+
+    def button(self, key: str) -> QToolButton | None:
+        return self._buttons.get(key)
+
+    def set_button_checked(self, key: str, checked: bool) -> None:
+        btn = self._buttons.get(key)
+        if btn is not None and btn.isCheckable():
+            btn.setChecked(bool(checked))
+
+    def button_checked(self, key: str) -> bool:
+        btn = self._buttons.get(key)
+        return bool(btn is not None and btn.isCheckable() and btn.isChecked())
+
+    def refresh_icons(self) -> None:
+        """Re-tint glyphs after a theme switch (icons bake the palette at build)."""
+        color = muted_color()
+        for key, (icon_name, size) in self._button_icons.items():
+            btn = self._buttons.get(key)
+            if btn is None:
+                continue
+            icon = ui_icon(icon_name, color, size=size)
+            if icon is not None and not icon.isNull():
+                btn.setIcon(icon)
+        if self._context_path:
+            icon = file_icon(self._context_path, 16)
+            self._icon.setPixmap(QPixmap() if icon.isNull() else icon.pixmap(16, 16))
+        else:
+            self._set_generic_icon("files")
+        self._beacon.update()

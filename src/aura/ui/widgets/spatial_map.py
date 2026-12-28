@@ -30,6 +30,7 @@ from aura.ui.qt import (
     Signal,
 )
 from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
+from aura.ui.widgets.page_header import PageHeader
 
 _SKIP_DIRS = {
     ".git",
@@ -709,38 +710,62 @@ class SpatialArchitectureWidget(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        # Controls strip
+        header_wrap = QWidget()
+        header_wrap.setObjectName("pageSurface")
+        header_lay = QVBoxLayout(header_wrap)
+        header_lay.setContentsMargins(20, 16, 20, 6)
+        header_lay.setSpacing(0)
+        self.page_header = PageHeader(
+            "Project Intelligence",
+            "An isometric map of your workspace modules — orbit, zoom and inspect.",
+            icon="sparkles",
+        )
+        header_lay.addWidget(self.page_header)
+        layout.addWidget(header_wrap)
+
+        # Controls card
+        toolbar_wrap = QWidget()
+        toolbar_wrap.setObjectName("pageSurface")
+        toolbar_lay = QVBoxLayout(toolbar_wrap)
+        toolbar_lay.setContentsMargins(20, 4, 20, 8)
+        toolbar_lay.setSpacing(0)
         ctrl_bar = QFrame()
-        ctrl_bar.setObjectName("panelToolbar")
+        ctrl_bar.setObjectName("intelToolbar")
         ctrl = QHBoxLayout(ctrl_bar)
-        ctrl.setContentsMargins(12, 6, 12, 6)
+        ctrl.setContentsMargins(12, 8, 12, 8)
         ctrl.setSpacing(8)
 
-        ctrl.addWidget(QLabel("Finish"))
+        def control_label(text: str) -> QLabel:
+            label = QLabel(text)
+            label.setObjectName("intelControlLabel")
+            return label
+
+        ctrl.addWidget(control_label("Finish"))
         self.finish_combo = QComboBox()
         self.finish_combo.setObjectName("headerPill")
         self.finish_combo.addItems(["Slate", "Platinum", "Blueprint"])
         self.finish_combo.currentTextChanged.connect(self._on_finish_changed)
         ctrl.addWidget(self.finish_combo)
 
-        ctrl.addWidget(QLabel("Explode"))
+        ctrl.addWidget(control_label("Explode"))
         self.explode_slider = QSlider(Qt.Orientation.Horizontal)
+        self.explode_slider.setObjectName("intelSlider")
         self.explode_slider.setRange(0, 100)
         self.explode_slider.setValue(0)
         self.explode_slider.setFixedWidth(90)
         self.explode_slider.valueChanged.connect(lambda v: self.canvas.set_explode(v / 100.0))
         ctrl.addWidget(self.explode_slider)
 
-        ctrl.addWidget(QLabel("View"))
+        ctrl.addWidget(control_label("View"))
         self.view_combo = QComboBox()
         self.view_combo.setObjectName("headerPill")
         self.view_combo.addItems(list(CAMERA_PRESETS))
         self.view_combo.currentTextChanged.connect(self._on_view_changed)
         ctrl.addWidget(self.view_combo)
 
-        ctrl.addWidget(QLabel("Highlight"))
+        ctrl.addWidget(control_label("Highlight"))
         self.filter_edit = QLineEdit()
-        self.filter_edit.setObjectName("kali-input-3d")
+        self.filter_edit.setObjectName("intelFilterInput")
         self.filter_edit.setPlaceholderText("Highlight file...")
         self.filter_edit.setClearButtonEnabled(True)
         self.filter_edit.setFixedWidth(150)
@@ -752,7 +777,8 @@ class SpatialArchitectureWidget(QWidget):
         reset_btn.setProperty("secondary", True)
         reset_btn.clicked.connect(self._reset_view)
         ctrl.addWidget(reset_btn)
-        layout.addWidget(ctrl_bar)
+        toolbar_lay.addWidget(ctrl_bar)
+        layout.addWidget(toolbar_wrap)
 
         self.canvas = _SpatialCanvas(self)
         self.canvas.node_selected.connect(self._on_node_selected)
@@ -761,9 +787,9 @@ class SpatialArchitectureWidget(QWidget):
 
         # Bottom inspector strip
         inspector = QFrame()
-        inspector.setObjectName("panelCard")
+        inspector.setObjectName("intelInspector")
         insp = QHBoxLayout(inspector)
-        insp.setContentsMargins(12, 8, 12, 8)
+        insp.setContentsMargins(14, 10, 14, 10)
         insp.setSpacing(10)
 
         info_col = QVBoxLayout()
@@ -787,7 +813,7 @@ class SpatialArchitectureWidget(QWidget):
 
         box = QWidget()
         box_lay = QVBoxLayout(box)
-        box_lay.setContentsMargins(10, 8, 10, 10)
+        box_lay.setContentsMargins(20, 8, 20, 14)
         box_lay.addWidget(inspector)
         layout.addWidget(box)
 
@@ -796,6 +822,9 @@ class SpatialArchitectureWidget(QWidget):
     def apply_theme(self, tokens: dict[str, Any]) -> None:
         self._tokens = tokens
         self.canvas.set_tokens(tokens)
+        header = getattr(self, "page_header", None)
+        if header is not None and hasattr(header, "apply_tokens"):
+            header.apply_tokens(tokens)
 
     def set_workspace(
         self,

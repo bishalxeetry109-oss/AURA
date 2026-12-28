@@ -300,6 +300,12 @@ class ACPTransport:
                     raise ACPProtocolError("ACP response error has no message")
         else:
             raise ACPProtocolError("ACP message is neither a request nor a response")
+        from aura.integrations.acp_protocol import ACPValidationError, parse_rpc_envelope
+
+        try:
+            parse_rpc_envelope(message)
+        except ACPValidationError as exc:
+            raise ACPProtocolError(str(exc)) from exc
         return message
 
     @staticmethod

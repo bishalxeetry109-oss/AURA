@@ -40,7 +40,7 @@ def build_compatibility_report(base_url: str = "http://127.0.0.1:11434") -> Comp
         report.warnings.append(f"Ollama check failed: {exc}")
 
     try:
-        kilo = KiloCLI().status(timeout=3)
+        kilo = KiloCLI().status(timeout=15)
         report.kilo_installed = kilo.available
         report.kilo_version = kilo.version
         report.kilo_acp_supported = bool(kilo.acp_supported)

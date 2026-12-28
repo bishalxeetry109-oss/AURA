@@ -5,7 +5,8 @@ transport), performs the initialize handshake, discovers tools and proxies
 tool calls. Tools are exposed to the agent under qualified names
 ``mcp_<server>_<tool>`` so they can never collide with built-in tools.
 
-Servers are configured in a JSON file (default: ``<data_dir>/mcp_servers.json``):
+Servers are configured in a JSON file (default: ``<data_dir>/mcp_servers.json``;
+project-scoped settings live in ``<workspace>/.kilocode/mcp_servers.json``):
 
     {"servers": [{"name": "files", "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
@@ -27,6 +28,20 @@ from aura.integrations.acp_transport import ACPTransport
 MCP_PROTOCOL_VERSION = "2024-11-05"
 _DEFAULT_TIMEOUT = 15.0
 _CALL_TIMEOUT = 120.0
+_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+_KILO_TOOL_NAME_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9_-]*_[A-Za-z0-9][A-Za-z0-9_-]*$"
+)
+
+
+def validate_kilo_tool_name(name: str) -> str:
+    """Validate a namespaced Kilo tool name without wildcards or whitespace."""
+    value = str(name or "").strip()
+    if not value or not _KILO_TOOL_NAME_RE.fullmatch(value):
+        raise ValueError(
+            f"Invalid explicit MCP tool name: {name!r}; expected <server>_<tool>"
+        )
+    return value
 
 
 class MCPError(RuntimeError):
@@ -41,6 +56,21 @@ class MCPServerConfig:
     env: dict[str, str] = field(default_factory=dict)
     enabled: bool = True
     trusted: bool = False  # trusted servers auto-approve tool calls
+    read_only_tools: list[str] = field(default_factory=list)
+
+    def kilo_read_only_tool_names(self) -> list[str]:
+        """Namespaced Kilo ACP tool names explicitly allowed for this server."""
+        names: list[str] = []
+        for tool in self.read_only_tools:
+            raw = str(tool).strip()
+            if not raw:
+                continue
+            if not _TOOL_NAME_RE.fullmatch(raw):
+                raise ValueError(
+                    f"Invalid read-only tool name for '{self.name}': {tool!r}"
+                )
+            names.append(validate_kilo_tool_name(f"{_slug(self.name)}_{_slug(raw)}"))
+        return names
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -50,6 +80,7 @@ class MCPServerConfig:
             "env": dict(self.env),
             "enabled": self.enabled,
             "trusted": self.trusted,
+            "read_only_tools": list(self.read_only_tools),
         }
 
     def to_acp_spec(self) -> dict[str, Any]:
@@ -77,6 +108,11 @@ class MCPServerConfig:
             env={str(k): str(v) for k, v in (raw.get("env") or {}).items()},
             enabled=bool(raw.get("enabled", True)),
             trusted=bool(raw.get("trusted", False)),
+            read_only_tools=[
+                str(item).strip()
+                for item in (raw.get("read_only_tools") or [])
+                if str(item).strip()
+            ],
         )
 
 
@@ -171,7 +207,12 @@ class MCPSession:
         if not self.connected:
             raise MCPError(f"MCP server '{self.config.name}' is not connected")
         with self._lock:
-            result = self._transport.request("tools/list", {}, timeout=self._timeout)
+            try:
+                result = self._transport.request("tools/list", {}, timeout=self._timeout)
+            except Exception as exc:
+                raise MCPError(
+                    f"MCP server '{self.config.name}' tools/list failed: {exc}"
+                ) from exc
         tools: list[MCPToolInfo] = []
         for raw in (result or {}).get("tools", []):
             tools.append(
@@ -189,9 +230,14 @@ class MCPSession:
         if not self.connected:
             raise MCPError(f"MCP server '{self.config.name}' is not connected")
         with self._lock:
-            result = self._transport.request(
-                "tools/call", {"name": name, "arguments": arguments}, timeout=_CALL_TIMEOUT
-            )
+            try:
+                result = self._transport.request(
+                    "tools/call", {"name": name, "arguments": arguments}, timeout=_CALL_TIMEOUT
+                )
+            except Exception as exc:
+                raise MCPError(
+                    f"MCP tool '{self.config.name}:{name}' failed: {exc}"
+                ) from exc
         result = result or {}
         return {
             "content": result.get("content", []),
@@ -207,6 +253,34 @@ class MCPSession:
             self._transport = None
 
 
+def project_mcp_config_path(root: Path | str) -> Path:
+    """Project-local MCP settings, isolated from other workspaces."""
+    return Path(root).expanduser().resolve() / ".kilocode" / "mcp_servers.json"
+
+
+def mcp_manager_for_workspace(
+    root: Path | str | None,
+    fallback: MCPManager | None = None,
+) -> MCPManager | None:
+    """Return the settings manager scoped to ``root`` when one is open."""
+    if root is None:
+        return fallback
+    return MCPManager(config_path=project_mcp_config_path(Path(root)))
+
+
+_FAILED_SERVER_CACHE: dict[tuple[str, str], tuple[tuple[object, ...], str]] = {}
+_FAILED_SERVER_LOCK = threading.Lock()
+
+
+def _server_fingerprint(config: MCPServerConfig) -> tuple[object, ...]:
+    return (
+        config.command,
+        tuple(config.args),
+        tuple(sorted(config.env.items())),
+        bool(config.enabled),
+    )
+
+
 class MCPManager:
     """Configures, connects to and aggregates tools from MCP servers."""
 
@@ -216,6 +290,27 @@ class MCPManager:
         self._sessions: dict[str, MCPSession] = {}
         self._lock = threading.Lock()
         self.load()
+
+    def _cache_key(self, name: str) -> tuple[str, str]:
+        return (str(self.config_path.resolve()), name)
+
+    def startup_failure(self, name: str) -> str:
+        cfg = next((c for c in self._configs if c.name == name), None)
+        if cfg is None:
+            return ""
+        with _FAILED_SERVER_LOCK:
+            entry = _FAILED_SERVER_CACHE.get(self._cache_key(name))
+        if entry is None:
+            return ""
+        fingerprint, error = entry
+        if fingerprint != _server_fingerprint(cfg):
+            with _FAILED_SERVER_LOCK:
+                _FAILED_SERVER_CACHE.pop(self._cache_key(name), None)
+            return ""
+        return error
+
+    def is_known_unavailable(self, name: str) -> bool:
+        return bool(self.startup_failure(name))
 
     # -- configuration -----------------------------------------------------
     def load(self) -> None:
@@ -240,15 +335,20 @@ class MCPManager:
         return list(self._configs)
 
     def add_server(self, config: MCPServerConfig) -> None:
+        config.kilo_read_only_tool_names()
         self._configs = [c for c in self._configs if c.name != config.name]
         self._configs.append(config)
         self.save()
+        with _FAILED_SERVER_LOCK:
+            _FAILED_SERVER_CACHE.pop(self._cache_key(config.name), None)
 
     def remove_server(self, name: str) -> bool:
         before = len(self._configs)
         self._configs = [c for c in self._configs if c.name != name]
         if len(self._configs) != before:
             self.save()
+            with _FAILED_SERVER_LOCK:
+                _FAILED_SERVER_CACHE.pop(self._cache_key(name), None)
             return True
         return False
 
@@ -257,6 +357,8 @@ class MCPManager:
             if cfg.name == name:
                 cfg.enabled = enabled
                 self.save()
+                with _FAILED_SERVER_LOCK:
+                    _FAILED_SERVER_CACHE.pop(self._cache_key(name), None)
                 return True
         return False
 
@@ -274,10 +376,17 @@ class MCPManager:
             session.list_tools()
         except Exception as exc:
             session.close()
+            with _FAILED_SERVER_LOCK:
+                _FAILED_SERVER_CACHE[self._cache_key(name)] = (
+                    _server_fingerprint(cfg),
+                    str(exc),
+                )
             return f"{name}: error ({exc})"
         with self._lock:
             old = self._sessions.pop(name, None)
             self._sessions[name] = session
+        with _FAILED_SERVER_LOCK:
+            _FAILED_SERVER_CACHE.pop(self._cache_key(name), None)
         if old is not None:
             old.close()
         return f"{name}: connected ({len(session._tools)} tools)"

@@ -175,6 +175,45 @@ class WorkspaceLSP:
         with self._lock:
             return self._clients.get(lang)
 
+    # -- editor bridge -----------------------------------------------------
+    def client_for_path(self, path: str | Path) -> LSPClient | None:
+        lang = language_id_for_path(path)
+        if lang is None:
+            return None
+        return self._client_for(lang)
+
+    def request(self, method: str, path: str | Path, params: dict | None = None) -> dict:
+        """Forward a Monaco request to the workspace language server."""
+        from aura.core.lsp_bridge import LSPBridge
+
+        client = self.client_for_path(path)
+        if client is None:
+            lang = language_id_for_path(path)
+            command = language_server_command(lang) if lang else None
+            if lang is None or command is None:
+                return {
+                    "ok": False,
+                    "unsupported": True,
+                    "error": "No language server is configured for this language",
+                }
+            self._ensure_client(lang, command)
+            return {
+                "ok": False,
+                "unsupported": True,
+                "error": "Language server is starting; retry in a moment",
+            }
+        return LSPBridge(client).request(method, path, params or {})
+
+    def diagnostics_for(self, path: str | Path) -> list[dict]:
+        """Raw LSP diagnostics for one file from the workspace server."""
+        client = self.client_for_path(path)
+        if client is None:
+            return []
+        try:
+            return list(client.diagnostics_for(path))
+        except Exception:
+            return []
+
     def _ensure_client(self, lang: str, command: list[str]) -> None:
         """Start a server lazily for a language seen via file sync."""
         with self._lock:

@@ -202,7 +202,9 @@ class EmbeddingCache:
             try:
                 import asyncio
 
-                vectors = asyncio.run(self._aembed(texts))
+                vectors = asyncio.run(
+                    asyncio.wait_for(self._aembed(texts), timeout=8.0)
+                )
                 if vectors:
                     return vectors
             except Exception:

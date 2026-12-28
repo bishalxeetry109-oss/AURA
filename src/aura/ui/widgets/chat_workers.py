@@ -16,7 +16,21 @@ from collections.abc import Callable
 
 from aura.ai.providers.ollama import OllamaProvider
 from aura.core.permissions import decide_kilo_permission, is_blocked, kilo_command_text
-from aura.integrations.kilo_acp import ACPEvent, ACPUnsupportedOperation, KiloACPClient, PermissionRequest
+from aura.integrations.kilo_acp import (
+    ACPEvent,
+    AgentMessageDelta,
+    AgentThoughtDelta,
+    KiloACPClient,
+    KiloACPError,
+    KiloACPPromptTimeout,
+    PermissionRequest,
+    PromptTimeoutPolicy,
+    ToolCallComplete,
+    ToolCallStart,
+    ToolCallUpdate,
+    ToolFailure,
+    send_prompt_with_policy,
+)
 from aura.integrations.kilo_cli import KiloCLI, KiloStatus
 from aura.ui.qt import (
     QObject,
@@ -134,6 +148,20 @@ class _BackgroundAgentWorker(QThread):
             self.finished_run.emit(code)
         except Exception as exc:
             self.failed.emit(f"{type(exc).__name__}: {exc}")
+ACTIVE_INDEX_WORKERS: dict[int, str] = {}
+_ACTIVE_INDEX_LOCK = threading.Lock()
+
+
+def _track_index_worker(worker: object, label: str) -> None:
+    with _ACTIVE_INDEX_LOCK:
+        ACTIVE_INDEX_WORKERS[id(worker)] = label
+
+
+def _untrack_index_worker(worker: object) -> None:
+    with _ACTIVE_INDEX_LOCK:
+        ACTIVE_INDEX_WORKERS.pop(id(worker), None)
+
+
 class _SymbolIndexSignals(QObject):
     ready = Signal(object)
 class _SymbolIndexWorker(QRunnable):
@@ -143,9 +171,16 @@ class _SymbolIndexWorker(QRunnable):
         super().__init__()
         self._root = root
         self.signals = _SymbolIndexSignals()
+        self._cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancelled.set()
 
     def run(self) -> None:
+        if self._cancelled.is_set():
+            return
         index = None
+        _track_index_worker(self, f"symbol:{self._root}")
         try:
             from aura.core.config import data_dir
             from aura.core.symbol_index import SymbolIndex
@@ -154,7 +189,13 @@ class _SymbolIndexWorker(QRunnable):
             index.index_merkle(self._root)
         except Exception:
             index = None
-        self.signals.ready.emit(index)
+        finally:
+            _untrack_index_worker(self)
+        if not self._cancelled.is_set():
+            try:
+                self.signals.ready.emit(index)
+            except RuntimeError:
+                pass
 class _EmbeddingIndexSignals(QObject):
     ready = Signal(object)
 class _EmbeddingIndexWorker(QRunnable):
@@ -164,9 +205,16 @@ class _EmbeddingIndexWorker(QRunnable):
         super().__init__()
         self._root = root
         self.signals = _EmbeddingIndexSignals()
+        self._cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancelled.set()
 
     def run(self) -> None:
+        if self._cancelled.is_set():
+            return
         cache = None
+        _track_index_worker(self, f"embedding:{self._root}")
         try:
             from aura.core.config import AppConfig, data_dir
             from aura.core.embedding_cache import get_embedding_cache
@@ -183,10 +231,65 @@ class _EmbeddingIndexWorker(QRunnable):
             cache.index_project(self._root)
         except Exception:
             cache = None
+        finally:
+            _untrack_index_worker(self)
+        if self._cancelled.is_set():
+            return
         try:
-            self.signals.ready.emit(cache)
+            try:
+                self.signals.ready.emit(cache)
+            except RuntimeError:
+                pass
         except RuntimeError:
             pass  # panel (signal source) was deleted while indexing
+class _GitStripWorkerSignals(QObject):
+    done = Signal(object)
+    failed = Signal(object, str)
+
+
+class _GitStripStatusWorker(QRunnable):
+    """Reads Git strip status off the GUI thread without mutating the repo."""
+
+    def __init__(self, root: str, generation: int) -> None:
+        super().__init__()
+        self._root = root
+        self._generation = generation
+        self.signals = _GitStripWorkerSignals()
+
+    def run(self) -> None:  # noqa: D102 (Qt API)
+        payload = {"root": self._root, "generation": self._generation}
+        try:
+            from aura.integrations.git import GitAdapter
+
+            adapter = GitAdapter(self._root)
+            status = adapter.status()
+            if status.branch == "(not a git repository)":
+                payload["is_repo"] = False
+                try:
+                    self.signals.done.emit(payload)
+                except RuntimeError:
+                    pass
+                return
+            payload.update(
+                {
+                    "is_repo": True,
+                    "branch": status.branch or "HEAD",
+                    "dirty": len(status.entries),
+                }
+            )
+            try:
+                self.signals.done.emit(payload)
+            except RuntimeError:
+                pass
+        except Exception as exc:
+            try:
+                self.signals.failed.emit(
+                    payload, f"{type(exc).__name__}: {exc}"
+                )
+            except RuntimeError:
+                pass
+
+
 class KiloWorker(QObject):
     """Runs one Kilo turn without blocking the GUI thread.
 
@@ -207,6 +310,7 @@ class KiloWorker(QObject):
     permission_decided = Signal(object, str)
     finished_ok = Signal(int, str, str)
     failed = Signal(str)
+    phase = Signal(str)
     finished = Signal()
 
     def __init__(
@@ -218,6 +322,7 @@ class KiloWorker(QObject):
         cwd: str,
         session_id: str = "",
         replay_history: bool = False,
+        mode: str = "",
         auto_approve: bool = False,
         approval_mode: str = "",
         approval_auto_tools: tuple[str, ...] = (),
@@ -227,16 +332,22 @@ class KiloWorker(QObject):
         raw_prompt: str = "",
         event_sink: Callable[[ACPEvent], None] | None = None,
         mcp_servers: list[dict] | None = None,
+        coordinator: object | None = None,
+        task_id: str = "",
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self.cli = cli
         self.client = client
+        self.coordinator = coordinator
+        self.task_id = task_id
+        self._phase = "idle" 
         self.prompt = prompt
         self.model = model
         self.cwd = cwd
         self.session_id = session_id
         self.replay_history = replay_history
+        self.mode = mode
         self.auto_approve = auto_approve
         self.approval_mode = approval_mode
         self.approval_auto_tools = tuple(approval_auto_tools or ())
@@ -257,8 +368,30 @@ class KiloWorker(QObject):
         """
         if self._thread is not None and self._thread.is_alive():
             return
+        self._register_with_coordinator()
         self._thread = threading.Thread(target=self.run, daemon=True, name="kilo-worker")
         self._thread.start()
+
+    def _register_with_coordinator(self) -> None:
+        if self.coordinator is None or not self.task_id:
+            return
+        try:
+            self.coordinator.register_task(
+                self.task_id,
+                session_id=self.session_id,
+                cwd=self.cwd,
+                model=self.model,
+            )
+        except Exception:
+            pass
+
+    def _release_coordinator(self, *, state: str = "completed") -> None:
+        if self.coordinator is None or not self.task_id:
+            return
+        try:
+            self.coordinator.unregister_task(self.task_id, state=state)
+        except Exception:
+            pass
 
     def isRunning(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
@@ -270,6 +403,11 @@ class KiloWorker(QObject):
 
     def cancel(self) -> None:
         self._cancelled = True
+        if self.coordinator is not None and self.task_id:
+            try:
+                self.coordinator.set_task_state(self.task_id, "cancelling")
+            except Exception:
+                pass
         if self.legacy:
             self.cli.cancel_current()
         elif self.client is not None:
@@ -280,9 +418,23 @@ class KiloWorker(QObject):
             raise RuntimeError("Kilo ACP client is not available for the permission response")
         self.client.resolve_permission(request_id, option_id)
 
+    def _set_phase(self, phase: str) -> None:
+        self._phase = phase
+        try:
+            self.phase.emit(phase)
+        except RuntimeError:
+            pass
+
     def _forward_event(self, event: ACPEvent) -> None:
-        if not isinstance(event, PermissionRequest):
-            self.event.emit(event)
+        if isinstance(event, PermissionRequest):
+            self._set_phase("waiting_for_permission")
+            return
+        if isinstance(event, AgentThoughtDelta) or isinstance(event, AgentMessageDelta):
+            if self._phase != "generating":
+                self._set_phase("generating")
+        elif isinstance(event, (ToolCallStart, ToolCallUpdate, ToolCallComplete, ToolFailure)):
+            self._set_phase("executing_tool")
+        self.event.emit(event)
 
     def _request_permission(self, request: PermissionRequest) -> None:
         # Per-command policy first (config approval mode), then the legacy
@@ -321,6 +473,8 @@ class KiloWorker(QObject):
         self.permission_decided.emit(request, selected or "")
 
     def run(self) -> None:
+        self._register_with_coordinator()
+        task_outcome = "failed"
         try:
             if self.legacy:
                 code = self.cli.run_stream(
@@ -331,6 +485,7 @@ class KiloWorker(QObject):
                     on_line=self.line.emit,
                     cancelled=lambda: self._cancelled,
                 )
+                task_outcome = "cancelled" if self._cancelled else "completed"
                 self.finished_ok.emit(code, "", f"legacy CLI exit code {code}")
                 return
             client = self.client or KiloACPClient()
@@ -338,7 +493,10 @@ class KiloWorker(QObject):
             client.on_event = self.event_sink or self._forward_event
             client.on_permission = self._request_permission
             if not client.connected:
+                self._set_phase("connecting")
                 client.connect(self.cwd)
+            if not client.initialized:
+                self._set_phase("initializing")
             capabilities = client.get_capabilities() if client.initialized else client.initialize()
             auth_result = client.get_auth_status() if capabilities.auth_status else None
             auth_status = client.auth_status
@@ -354,30 +512,71 @@ class KiloWorker(QObject):
             )
             self.client_ready.emit(client)
             if self._cancelled:
+                task_outcome = "cancelled"
                 self.finished_ok.emit(1, self.session_id, "cancelled")
                 return
+            self._set_phase("preparing_session")
+            if self.model.startswith("ollama/"):
+                self._prepare_local_model(self.model)
             if self.session_id:
-                session = client.load_session(
-                    self.session_id,
-                    self.cwd,
-                    replay_events=self.replay_history,
-                    mcp_servers=self.mcp_servers,
-                )
-                active_session_id = self.session_id
+                requested_session_id = self.session_id
+                try:
+                    session = client.ensure_session(
+                        self.session_id,
+                        self.cwd,
+                        replay_events=self.replay_history,
+                        mcp_servers=self.mcp_servers,
+                    )
+                except Exception as exc:
+                    raise KiloACPError(
+                        f"Could not restore Kilo session {self.session_id}: {type(exc).__name__}: {exc}"
+                    ) from exc
+                active_session_id = str(session.get("sessionId", "")) or self.session_id
+                if active_session_id != requested_session_id:
+                    self.status.emit(
+                        f"Session recovery: {requested_session_id} could not be restored; "
+                        f"started a replacement session {active_session_id}."
+                    )
             else:
                 session = client.create_session(self.cwd, mcp_servers=self.mcp_servers)
                 active_session_id = str(session.get("sessionId", ""))
             if self.model:
+                self._set_phase("selecting_model")
                 try:
                     session = client.set_model(active_session_id, self.model)
-                except ACPUnsupportedOperation as exc:
-                    self.status.emit(str(exc))
+                except Exception as exc:
+                    raise KiloACPError(
+                        f"Could not select model {self.model}: {exc}. Pick an available "
+                        "model in the model selector or verify the local Ollama model is installed."
+                    ) from exc
+                selected_getter = getattr(client, "selected_model", None)
+                selected = (
+                    str(selected_getter(active_session_id) or "")
+                    if callable(selected_getter)
+                    else ""
+                )
+                if selected and selected != self.model:
+                    raise KiloACPError(
+                        f"Kilo kept model {selected} instead of the selected model "
+                        f"{self.model}; refusing to run with the wrong model."
+                    )
+            if self.mode:
+                _modes, current_mode, _models, _cm = KiloACPClient.extract_session_options(
+                    session if isinstance(session, dict) else {}
+                )
+                if self.mode != current_mode:
+                    self._set_phase("selecting_mode")
+                    try:
+                        session = client.set_mode(active_session_id, self.mode)
+                    except Exception as exc:
+                        self.status.emit(f"Kilo mode '{self.mode}' was not applied: {exc}")
             self.session_ready.emit(
                 active_session_id,
                 capabilities.runtime_version,
                 session,
             )
             if self._cancelled:
+                task_outcome = "cancelled"
                 self.finished_ok.emit(1, active_session_id, "cancelled")
                 return
             if self.deferred is not None:
@@ -385,17 +584,72 @@ class KiloWorker(QObject):
                 # raw prompt tail for the rewrite before dispatching (bounded
                 # wait, falls back to the raw prompt on timeout/failure).
                 self.prompt = self.deferred.apply_to(self.prompt, self.raw_prompt)
+            self._set_phase("preparing_context")
             self.prompt_started.emit()
-            result = client.send_prompt(active_session_id, self.prompt)
+            self._set_phase("waiting_for_first_response")
+            result = send_prompt_with_policy(
+                client,
+                active_session_id,
+                self.prompt,
+                policy=(
+                    PromptTimeoutPolicy.local_agent()
+                    if str(self.model or "").startswith("ollama/")
+                    else PromptTimeoutPolicy.agent()
+                ),
+            )
+            self._set_phase("cancelled" if result.stop_reason == "cancelled" else "completed")
+            task_outcome = (
+                "cancelled"
+                if (self._cancelled or result.stop_reason == "cancelled")
+                else "completed"
+            )
             self.finished_ok.emit(result.exit_code, result.session_id, result.stop_reason)
         except Exception as exc:
+            if isinstance(exc, KiloACPPromptTimeout):
+                task_outcome = "timeout"
+                self._set_phase("timed_out")
+            elif self._cancelled:
+                task_outcome = "cancelled"
+                self._set_phase("cancelled")
+            else:
+                task_outcome = "failed"
+                self._set_phase("failed")
             self.failed.emit(f"{type(exc).__name__}: {exc}")
         finally:
             if self.client is not None:
                 # on_event stays owned by the panel: control calls such as
                 # session replay must stream their events through the same sink.
                 self.client.on_permission = None
+            self._release_coordinator(state=task_outcome)
             self.finished.emit()
+
+    def _prepare_local_model(self, model: str) -> None:
+        try:
+            from aura.integrations.ollama_runtime import OllamaRuntimeManager
+
+            target = model.removeprefix("ollama/")
+            manager = OllamaRuntimeManager()
+            active_models: set[str] = set()
+            if self.coordinator is not None:
+                try:
+                    active_models = self.coordinator.active_models()
+                except Exception:
+                    active_models = set()
+            plan = manager.release_idle_models(target, active_models=active_models, unload=True)
+            if self.client is not None:
+                self.client.note_resource_plan(plan)
+            if plan.get("conflict_models"):
+                self.status.emit(
+                    "Model resource conflict: "
+                    + ", ".join(plan["conflict_models"])
+                    + " is in active inference and was not unloaded."
+                )
+            if plan.get("unloaded"):
+                self.status.emit(
+                    "Unloaded idle local model(s) to free memory: " + ", ".join(plan["unloaded"])
+                )
+        except Exception as exc:
+            self.status.emit(f"Local model inspection skipped: {type(exc).__name__}: {exc}")
 class KiloDiscoveryWorker(QThread):
     """Runs Kilo availability/model probes outside the Qt GUI thread."""
 
@@ -409,7 +663,7 @@ class KiloDiscoveryWorker(QThread):
 
     def run(self) -> None:
         try:
-            status = self.cli.status(timeout=5)
+            status = self.cli.status(timeout=15)
             models = self.cli.free_models(timeout=10) if status.available else []
             self.extra_models = []
             if status.available and self.include_all_models:

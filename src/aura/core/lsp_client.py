@@ -99,16 +99,54 @@ class LSPClient:
             "rootPath": self.cwd,
             "capabilities": {
                 "textDocument": {
-                    "hover": {"dynamicRegistration": False},
-                    "definition": {"dynamicRegistration": False},
-                    "references": {"dynamicRegistration": False},
-                    "publishDiagnostics": {"relatedInformation": True},
                     "synchronization": {
+                        "dynamicRegistration": False,
                         "didSave": True,
                         "willSave": True,
                         "willSaveWaitUntil": False,
                     },
-                }
+                    "completion": {
+                        "dynamicRegistration": False,
+                        "completionItem": {
+                            "snippetSupport": True,
+                            "documentationFormat": ["markdown", "plaintext"],
+                        },
+                    },
+                    "hover": {
+                        "dynamicRegistration": False,
+                        "contentFormat": ["markdown", "plaintext"],
+                    },
+                    "definition": {"dynamicRegistration": False},
+                    "references": {"dynamicRegistration": False},
+                    "rename": {
+                        "dynamicRegistration": False,
+                        "prepareSupport": True,
+                    },
+                    "documentSymbol": {
+                        "dynamicRegistration": False,
+                        "hierarchicalDocumentSymbolSupport": True,
+                    },
+                    "formatting": {"dynamicRegistration": False},
+                    "codeAction": {
+                        "dynamicRegistration": False,
+                        "codeActionLiteralSupport": {
+                            "codeActionKind": {
+                                "valueSet": [
+                                    "quickfix",
+                                    "refactor",
+                                    "refactor.extract",
+                                    "refactor.inline",
+                                    "source",
+                                ]
+                            }
+                        },
+                    },
+                    "publishDiagnostics": {"relatedInformation": True},
+                },
+                "workspace": {
+                    "symbol": {"dynamicRegistration": False},
+                    "applyEdit": True,
+                },
             },
             "initializationOptions": {},
         }
@@ -198,6 +236,13 @@ class LSPClient:
         params = {"textDocument": {"uri": uri}, "position": {"line": line, "character": column}}
         return self._send_request("textDocument/definition", params, timeout=timeout) or []
 
+    def implementation(
+        self, path: str | Path, line: int, column: int, timeout: float = 10.0
+    ) -> list[dict]:
+        uri = _path_to_uri(path)
+        params = {"textDocument": {"uri": uri}, "position": {"line": line, "character": column}}
+        return self._send_request("textDocument/implementation", params, timeout=timeout) or []
+
     def hover(
         self, path: str | Path, line: int, column: int, timeout: float = 10.0
     ) -> dict | None:
@@ -215,6 +260,90 @@ class LSPClient:
             "context": {"includeDeclaration": False},
         }
         return self._send_request("textDocument/references", params, timeout=timeout) or []
+
+    def completion(
+        self, path: str | Path, line: int, column: int, timeout: float = 10.0
+    ) -> dict | list | None:
+        uri = _path_to_uri(path)
+        params = {"textDocument": {"uri": uri}, "position": {"line": line, "character": column}}
+        return self._send_request("textDocument/completion", params, timeout=timeout)
+
+    def document_symbols(self, path: str | Path, timeout: float = 10.0) -> list[dict]:
+        uri = _path_to_uri(path)
+        params = {"textDocument": {"uri": uri}}
+        return self._send_request("textDocument/documentSymbol", params, timeout=timeout) or []
+
+    def formatting(
+        self,
+        path: str | Path,
+        *,
+        tab_size: int = 4,
+        insert_spaces: bool = True,
+        timeout: float = 10.0,
+    ) -> list[dict]:
+        uri = _path_to_uri(path)
+        params = {
+            "textDocument": {"uri": uri},
+            "options": {"tabSize": tab_size, "insertSpaces": insert_spaces},
+        }
+        return self._send_request("textDocument/formatting", params, timeout=timeout) or []
+
+    def rename(
+        self,
+        path: str | Path,
+        line: int,
+        column: int,
+        new_name: str,
+        timeout: float = 10.0,
+    ) -> dict | None:
+        uri = _path_to_uri(path)
+        params = {
+            "textDocument": {"uri": uri},
+            "position": {"line": line, "character": column},
+            "newName": new_name,
+        }
+        return self._send_request("textDocument/rename", params, timeout=timeout)
+
+    def code_actions(
+        self,
+        path: str | Path,
+        line: int,
+        column: int,
+        *,
+        diagnostics: list[dict] | None = None,
+        timeout: float = 10.0,
+    ) -> list[dict]:
+        uri = _path_to_uri(path)
+        end_col = column + 1
+        params = {
+            "textDocument": {"uri": uri},
+            "range": {
+                "start": {"line": max(0, line), "character": max(0, column)},
+                "end": {"line": max(0, line), "character": max(0, end_col)},
+            },
+            "context": {"diagnostics": list(diagnostics or [])},
+        }
+        return self._send_request("textDocument/codeAction", params, timeout=timeout) or []
+
+    def did_save(self, path: str | Path, text: str | None = None) -> None:
+        uri = _path_to_uri(path)
+        params: dict = {"textDocument": {"uri": uri}}
+        if text is not None:
+            params["text"] = text
+        self._send_notification("textDocument/didSave", params)
+
+    @property
+    def server_capabilities(self) -> dict:
+        """Capabilities advertised by the server during initialize."""
+        return dict(self._server_capabilities)
+
+    def supports(self, capability: str) -> bool:
+        """True when the server advertised a top-level or textDocument capability."""
+        caps = self._server_capabilities or {}
+        td = caps.get("textDocument") if isinstance(caps, dict) else None
+        if isinstance(td, dict) and capability in td:
+            return True
+        return isinstance(caps, dict) and capability in caps
 
     # -- internal --------------------------------------------------------
 

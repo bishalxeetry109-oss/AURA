@@ -15,8 +15,10 @@ The root defaults to ``AURA_IDE_ROOT`` or the process working directory.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -29,6 +31,27 @@ from aura.integrations.kilo_process import process_group_options, terminate_proc
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 CHECK_RESULTS_FILENAME = "check_results.json"
+CHECK_CANCEL_FILENAME = "check_cancel.flag"
+
+
+def check_cancel_path(results_path: Path | str) -> Path:
+    return Path(results_path).with_name(CHECK_CANCEL_FILENAME)
+
+
+def check_results_path(
+    base_dir: Path | str, workspace_root: Path | str, scope: str = ""
+) -> Path:
+    """Return a workspace/task-scoped snapshot path for check results."""
+    root = Path(workspace_root).resolve()
+    root_hash = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:12]
+    target = Path(base_dir) / "checks" / root_hash
+    raw_scope = str(scope or "").strip()
+    if raw_scope:
+        key = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_scope).strip(".-")[:64]
+        digest = hashlib.sha256(raw_scope.encode("utf-8")).hexdigest()[:12]
+        if key:
+            target = target / f"{key}-{digest}"
+    return target / CHECK_RESULTS_FILENAME
 _MAX_SEARCH_FILES = 400
 _MAX_SEARCH_HITS = 50
 _MAX_OUTPUT_CHARS = 60_000
@@ -81,9 +104,15 @@ class IdeContext:
         self._overlay_key: tuple[str, int, int] | None = None
         self._overlay_cache: dict[str, Any] = {"files": {}}
         self._results_path: Path | None = Path(results_path) if results_path else None
+        self._cancel_path: Path | None = (
+            check_cancel_path(results_path) if results_path else None
+        )
         self._check_lock = threading.Lock()
         self._active_check: subprocess.Popen[str] | None = None
         self._check_cancelled = False
+        self._lsp_clients: dict[str, object] = {}
+        self._lsp_lock = threading.Lock()
+        self._lsp_opened: set[tuple[int, str]] = set()
 
     # -- unsaved editor buffer overlay ---------------------------------
     def _snapshot(self) -> dict[str, Any]:
@@ -249,7 +278,12 @@ class IdeContext:
             return file_result if newer else snapshot_dict
         return file_result or snapshot_dict
 
-    def _check_command(self, target: str = "") -> tuple[list[str] | None, str]:
+    def _check_command(
+        self, target: str = "", kind: str = "test"
+    ) -> tuple[list[str] | None, str]:
+        kind = str(kind or "test").strip().lower()
+        if kind not in {"test", "lint", "typecheck", "build"}:
+            return None, f"Unsupported check kind {kind!r}; use test, lint, typecheck, or build."
         root = self.root
         target_rel = ""
         if str(target or "").strip():
@@ -278,38 +312,87 @@ class IdeContext:
                 text = ""
             if "[tool.pytest" in text or "pytest" in text:
                 is_python = True
+        scripts: dict[str, str] = {}
+        package = root / "package.json"
+        if package.is_file():
+            try:
+                data = json.loads(package.read_text(encoding="utf-8"))
+                raw_scripts = (data or {}).get("scripts") or {}
+                if isinstance(raw_scripts, dict):
+                    scripts = {str(key): str(value) for key, value in raw_scripts.items()}
+            except (OSError, ValueError, AttributeError):
+                scripts = {}
+        import shutil
+
+        npm = shutil.which("npm")
+        if kind == "lint":
+            if is_python:
+                import importlib.util
+
+                if importlib.util.find_spec("ruff") is not None:
+                    command = [sys.executable, "-m", "ruff", "check"]
+                    if target_rel:
+                        command.append(target_rel)
+                    return command, "ruff" + (f" {target_rel}" if target_rel else "")
+            if npm and scripts.get("lint"):
+                return [npm, "run", "lint", "--silent"], "npm run lint"
+            return None, "No supported lint command detected (ruff or package.json lint script)."
+        if kind in {"typecheck", "build"}:
+            if npm:
+                candidates = (
+                    ("typecheck", "type-check", "tsc")
+                    if kind == "typecheck"
+                    else ("build",)
+                )
+                for script_name in candidates:
+                    if scripts.get(script_name):
+                        return [npm, "run", script_name, "--silent"], f"npm run {script_name}"
+            if kind == "typecheck" and is_python:
+                import importlib.util
+
+                if importlib.util.find_spec("mypy") is not None:
+                    command = [sys.executable, "-m", "mypy"]
+                    if target_rel:
+                        command.append(target_rel)
+                    return command, "mypy" + (f" {target_rel}" if target_rel else "")
+            hint = (
+                " (package.json typecheck/tsc script or mypy)."
+                if kind == "typecheck"
+                else " (package.json build script)."
+            )
+            return None, f"No supported {kind} command detected{hint}"
         if is_python:
             command = [sys.executable, "-m", "pytest", "-q", "-x"]
             if target_rel:
                 command.append(target_rel)
             return command, "pytest" + (f" {target_rel}" if target_rel else "")
-        package = root / "package.json"
-        if package.is_file():
-            try:
-                data = json.loads(package.read_text(encoding="utf-8"))
-                script = str(((data or {}).get("scripts") or {}).get("test") or "")
-            except (OSError, ValueError, AttributeError):
-                script = ""
-            if script and "no test specified" not in script.lower():
-                import shutil
-
-                npm = shutil.which("npm")
-                if npm:
-                    return [npm, "test", "--silent"], "npm test"
+        if npm and scripts.get("test") and "no test specified" not in scripts["test"].lower():
+            return [npm, "test", "--silent"], "npm test"
         return (
             None,
             "No supported test command detected (looked for pytest config/tests and a package.json test script).",
         )
 
-    def run_checks(self, target: str = "") -> str:
-        """Run the project's detected test command (fixed command, no shell)."""
-        command, label = self._check_command(target)
+    def _clear_cancel_file(self) -> None:
+        if self._cancel_path is None:
+            return
+        try:
+            self._cancel_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
+    def run_checks(self, target: str = "", kind: str = "test") -> str:
+        """Run a detected project command (fixed allowlist, no shell)."""
+        command, label = self._check_command(target, kind)
         if command is None:
             return f"Error: {label}"
         timeout = 180
         with self._check_lock:
             if self._active_check is not None and self._active_check.poll() is None:
                 return "Error: a check is already running in this workspace."
+        self._clear_cancel_file()
         try:
             proc = subprocess.Popen(
                 command,
@@ -326,6 +409,22 @@ class IdeContext:
         with self._check_lock:
             self._active_check = proc
             self._check_cancelled = False
+        cancel_watch = threading.Event()
+        watchdog: threading.Thread | None = None
+        if self._cancel_path is not None:
+
+            def _watch_cancel() -> None:
+                while not cancel_watch.wait(0.1):
+                    if self._cancel_path is not None and self._cancel_path.exists():
+                        self.cancel_checks()
+                        return
+
+            watchdog = threading.Thread(
+                target=_watch_cancel,
+                name="kali-check-cancel",
+                daemon=True,
+            )
+            watchdog.start()
         output = ""
         try:
             try:
@@ -344,10 +443,14 @@ class IdeContext:
                 exit_code = 124
                 output = ((partial or "") + f"\n[timed out after {timeout}s]").strip()
         finally:
+            cancel_watch.set()
+            if watchdog is not None:
+                watchdog.join(timeout=1)
             with self._check_lock:
                 if self._active_check is proc:
                     self._active_check = None
                 self._check_cancelled = False
+            self._clear_cancel_file()
         output = output.strip()
         ok = exit_code == 0
         self._store_check_result(command_label=label, exit_code=exit_code, ok=ok, output=output)
@@ -539,6 +642,224 @@ class IdeContext:
         except ValueError:
             return None, f"Error: path {value!r} is outside the workspace."
         return resolved, ""
+
+    # -- on-demand language server evidence -------------------------------
+    def _lsp_client_for(self, target: Path) -> tuple[Any | None, str]:
+        from aura.core.lsp_client import (
+            LSPClient,
+            _path_to_uri,
+            language_id_for_path,
+            language_server_command,
+        )
+        from aura.core.project_index import _is_secret
+
+        if _is_secret(target.name):
+            return None, "Error: refusing to inspect a secret-like file."
+        lang = language_id_for_path(target.name)
+        if not lang:
+            return None, f"Error: no language-server mapping for {target.name}."
+        command = language_server_command(lang)
+        if not command:
+            return None, f"Error: no language server is configured for {lang}."
+        with self._lsp_lock:
+            client = self._lsp_clients.get(lang)
+        if client is not None and not client.is_running():
+            try:
+                client.shutdown(timeout=1.0)
+            except Exception:
+                pass
+            with self._lsp_lock:
+                self._lsp_clients.pop(lang, None)
+            client = None
+        if client is None:
+            try:
+                client = LSPClient(command, cwd=str(self.root))
+                client.start(timeout=8.0)
+            except Exception as exc:
+                return None, (
+                    f"Error: could not start the {lang} language server: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+            with self._lsp_lock:
+                self._lsp_clients[lang] = client
+        try:
+            text = self._overlay_text(target) or target.read_text(
+                encoding="utf-8", errors="replace"
+            )
+        except OSError as exc:
+            return None, f"Error: could not read {target.name}: {exc}"
+        uri = _path_to_uri(target)
+        key = (id(client), uri)
+        try:
+            if key in self._lsp_opened:
+                client.change_document(target, text)
+            else:
+                client.open_document(target, lang, text)
+                self._lsp_opened.add(key)
+        except Exception:
+            pass
+        return client, ""
+
+    def _lsp_position(self, raw_line: Any, raw_column: Any) -> tuple[int, int] | None:
+        try:
+            line = int(raw_line)
+            column = int(raw_column)
+        except (TypeError, ValueError):
+            return None
+        if line < 1 or column < 1:
+            return None
+        return line - 1, column - 1
+
+    @staticmethod
+    def _lsp_location_rows(
+        items: object, root: Path, *, limit: int = 20
+    ) -> list[str]:
+        from aura.core.lsp_client import _uri_to_path
+
+        raw_items = items if isinstance(items, list) else [items] if items else []
+        rows: list[str] = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            uri = str(item.get("uri") or item.get("targetUri") or "")
+            if not uri:
+                continue
+            try:
+                path = Path(_uri_to_path(uri)).resolve()
+                rel = path.relative_to(root).as_posix()
+            except (OSError, ValueError):
+                rel = Path(_uri_to_path(uri)).name
+            start = ((item.get("range") or item.get("targetSelectionRange") or {}) or {}).get(
+                "start"
+            ) or {}
+            try:
+                line = int(start.get("line", 0)) + 1
+                column = int(start.get("character", 0)) + 1
+            except (TypeError, ValueError):
+                line, column = 1, 1
+            rows.append(f"{rel}:{line}:{column}")
+            if len(rows) >= limit:
+                break
+        return rows
+
+    def _lsp_request_result(
+        self,
+        path: str,
+        line: Any,
+        column: Any,
+        method: str,
+        *,
+        limit: int = 20,
+    ) -> tuple[object | None, str, Path | None]:
+        target, error = self._inside(path)
+        if target is None:
+            return None, error, None
+        position = self._lsp_position(line, column)
+        if position is None:
+            return None, "Error: line and column must be positive integers.", target
+        client, error = self._lsp_client_for(target)
+        if client is None:
+            return None, error, target
+        try:
+            if method == "hover":
+                value = client.hover(target, position[0], position[1])
+            elif method == "definition":
+                value = client.definition(target, position[0], position[1])
+            else:
+                value = client.references(target, position[0], position[1])
+        except Exception as exc:
+            return None, f"Error: language-server request failed: {type(exc).__name__}: {exc}", target
+        return value, "", target
+
+    def lsp_diagnostics(self, path: str, limit: int = 40) -> str:
+        target, error = self._inside(path)
+        if target is None:
+            return error
+        client, error = self._lsp_client_for(target)
+        if client is None:
+            return error
+        deadline = time.monotonic() + 1.0
+        diags: list[dict] = []
+        try:
+            while True:
+                diags = list(client.diagnostics_for(target))
+                if diags or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
+        except Exception:
+            diags = []
+        if not diags:
+            return f"No diagnostics reported yet for {path} (the language server may still be indexing)."
+        try:
+            rel = target.relative_to(self.root).as_posix()
+        except ValueError:
+            rel = target.name
+        severity_names = {1: "error", 2: "warning", 3: "info", 4: "hint"}
+        rows: list[str] = []
+        for diag in diags[: max(1, min(int(limit or 40), 100))]:
+            start = (diag.get("range") or {}).get("start") or {}
+            try:
+                line = int(start.get("line", 0)) + 1
+                column = int(start.get("character", 0)) + 1
+                severity = int(diag.get("severity", 1) or 1)
+            except (TypeError, ValueError):
+                line, column, severity = 1, 1, 1
+            source = str(diag.get("source") or "lsp")
+            rows.append(
+                f"{rel}:{line}:{column} {severity_names.get(severity, 'info')}: "
+                f"{str(diag.get('message') or '')[:300]} [{source}]"
+            )
+        return "\n".join(rows)
+
+    def lsp_definition(self, path: str, line: Any, column: Any, limit: int = 20) -> str:
+        value, error, _target = self._lsp_request_result(
+            path, line, column, "definition"
+        )
+        if error:
+            return error
+        rows = self._lsp_location_rows(value, self.root, limit=limit)
+        return "\n".join(rows) if rows else "No definitions found."
+
+    def lsp_references(self, path: str, line: Any, column: Any, limit: int = 20) -> str:
+        value, error, _target = self._lsp_request_result(
+            path, line, column, "references"
+        )
+        if error:
+            return error
+        rows = self._lsp_location_rows(value, self.root, limit=limit)
+        return "\n".join(rows) if rows else "No references found."
+
+    def lsp_hover(self, path: str, line: Any, column: Any) -> str:
+        value, error, _target = self._lsp_request_result(path, line, column, "hover")
+        if error:
+            return error
+        if not value:
+            return "No hover information."
+        contents = value.get("contents") if isinstance(value, dict) else value
+        parts: list[str] = []
+        if isinstance(contents, list):
+            for item in contents:
+                if isinstance(item, dict):
+                    parts.append(str(item.get("value") or ""))
+                else:
+                    parts.append(str(item))
+        elif isinstance(contents, dict):
+            parts.append(str(contents.get("value") or ""))
+        else:
+            parts.append(str(contents or ""))
+        text = "\n".join(part for part in parts if part.strip()).strip()
+        return text[:8000] if text else "No hover information."
+
+    def close(self) -> None:
+        with self._lsp_lock:
+            clients = list(self._lsp_clients.values())
+            self._lsp_clients.clear()
+            self._lsp_opened.clear()
+        for client in clients:
+            try:
+                client.shutdown(timeout=2.0)
+            except Exception:
+                pass
 
     def read_file(
         self,
@@ -1020,6 +1341,78 @@ class IdeContext:
 
         return truncate_output(diff, max_lines=400, max_chars=_MAX_DIFF_CHARS)
 
+    def git_log(self, path: str = "", limit: int = 20) -> str:
+        """Recent commit history for the repository or one workspace file."""
+        try:
+            from aura.integrations.git import GitAdapter
+        except Exception as exc:
+            return f"Error: git integration unavailable ({exc})"
+        adapter = GitAdapter(self.root)
+        try:
+            if not adapter.is_repo():
+                return f"{self.root} is not a git repository."
+            try:
+                cap = max(1, min(int(limit or 20), 50))
+            except (TypeError, ValueError):
+                cap = 20
+            if str(path or "").strip():
+                target, error = self._inside(path)
+                if error:
+                    return error
+                assert target is not None
+                rel = target.relative_to(self.root).as_posix()
+                entries = adapter.file_log(rel, n=cap)
+            else:
+                entries = adapter.log(n=cap)
+        except Exception as exc:
+            return f"Error: {exc}"
+        if not entries:
+            return "No commits found."
+        lines = []
+        for entry in entries[:cap]:
+            short = str(entry.get("hash") or "")[:10]
+            lines.append(
+                f"{short} {entry.get('date') or ''} {entry.get('author') or ''}: "
+                f"{entry.get('subject') or ''}".rstrip()
+            )
+        return "\n".join(lines)
+
+    def git_blame(self, path: str, line: int = 1) -> str:
+        """Blame metadata for one line of a workspace file."""
+        try:
+            from aura.integrations.git import GitAdapter
+        except Exception as exc:
+            return f"Error: git integration unavailable ({exc})"
+        target, error = self._inside(path)
+        if error:
+            return error
+        assert target is not None
+        if not target.is_file():
+            return f"Error: file not found: {path}"
+        if line is None or line == "":
+            number = 1
+        else:
+            try:
+                number = int(line)
+            except (TypeError, ValueError):
+                return "Error: 'line' must be an integer."
+        if number < 1:
+            return "Error: 'line' must be 1 or greater."
+        adapter = GitAdapter(self.root)
+        try:
+            if not adapter.is_repo():
+                return f"{self.root} is not a git repository."
+            rel = target.relative_to(self.root).as_posix()
+            info = adapter.blame_line(rel, number)
+        except Exception as exc:
+            return f"Error: {exc}"
+        if not info:
+            return f"Error: no blame information for {rel}:{number}."
+        return (
+            f"{rel}:{number} — {str(info.get('hash') or '')[:10]} "
+            f"{info.get('author') or 'unknown'}: {info.get('summary') or ''}".rstrip()
+        )
+
     def checkpoints(self) -> str:
         try:
             from aura.storage.checkpoints import CheckpointManager
@@ -1111,6 +1504,32 @@ _TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "ide_git_log",
+        "description": (
+            "Recent commit history (newest first) for the repository or one "
+            "workspace file."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "limit": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "ide_git_blame",
+        "description": "Blame metadata (commit, author, summary) for one line of a file.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "line": {"type": "integer"},
+            },
+            "required": ["path", "line"],
+        },
+    },
+    {
         "name": "ide_symbol_search",
         "description": "Search classes, functions, and methods by name.",
         "inputSchema": {
@@ -1186,17 +1605,76 @@ _TOOLS: list[dict[str, Any]] = [
     {
         "name": "ide_run_checks",
         "description": (
-            "Run the project's detected test command (pytest or npm test) in the workspace "
-            "and return a compact pass/fail result. No free-form command can be supplied."
+            "Run a detected project check (tests, lint, typecheck, or build) in the "
+            "workspace and return a compact pass/fail result. No free-form command can "
+            "be supplied."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "target": {
                     "type": "string",
-                    "description": "Optional workspace-relative test path.",
-                }
+                    "description": "Optional workspace-relative target path.",
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["test", "lint", "typecheck", "build"],
+                    "description": "Which detected check to run. Defaults to test.",
+                },
             },
+        },
+    },
+    {
+        "name": "ide_lsp_diagnostics",
+        "description": "Read fresh language-server diagnostics for one workspace file.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Workspace-relative file path."},
+                "limit": {"type": "integer", "description": "Maximum diagnostics (default 40)."},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "ide_lsp_definition",
+        "description": "Resolve the definition location for a 1-based file position.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Workspace-relative file path."},
+                "line": {"type": "integer", "description": "1-based line number."},
+                "column": {"type": "integer", "description": "1-based column number."},
+                "limit": {"type": "integer", "description": "Maximum locations (default 20)."},
+            },
+            "required": ["path", "line", "column"],
+        },
+    },
+    {
+        "name": "ide_lsp_references",
+        "description": "Find references for a symbol at a 1-based file position.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Workspace-relative file path."},
+                "line": {"type": "integer", "description": "1-based line number."},
+                "column": {"type": "integer", "description": "1-based column number."},
+                "limit": {"type": "integer", "description": "Maximum locations (default 20)."},
+            },
+            "required": ["path", "line", "column"],
+        },
+    },
+    {
+        "name": "ide_lsp_hover",
+        "description": "Read the language-server hover/type information for a 1-based file position.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Workspace-relative file path."},
+                "line": {"type": "integer", "description": "1-based line number."},
+                "column": {"type": "integer", "description": "1-based column number."},
+            },
+            "required": ["path", "line", "column"],
         },
     },
 ]
@@ -1252,6 +1730,14 @@ def _call_tool(ctx: IdeContext, name: str, arguments: dict[str, Any]) -> str:
         return ctx.git_diff(
             str(arguments.get("path") or ""), bool(arguments.get("staged", False))
         )
+    if name == "ide_git_log":
+        return ctx.git_log(
+            str(arguments.get("path") or ""), arguments.get("limit", 20)
+        )
+    if name == "ide_git_blame":
+        return ctx.git_blame(
+            str(arguments.get("path") or ""), arguments.get("line", 1)
+        )
     if name == "ide_symbol_search":
         return ctx.symbol_search(str(arguments.get("query") or ""), arguments.get("limit", 25))
     if name == "ide_repo_map":
@@ -1279,7 +1765,35 @@ def _call_tool(ctx: IdeContext, name: str, arguments: dict[str, Any]) -> str:
     if name == "ide_open_files":
         return ctx.open_editors()
     if name == "ide_run_checks":
-        return ctx.run_checks(str(arguments.get("target") or ""))
+        return ctx.run_checks(
+            str(arguments.get("target") or ""),
+            str(arguments.get("kind") or "test"),
+        )
+    if name == "ide_lsp_diagnostics":
+        return ctx.lsp_diagnostics(
+            str(arguments.get("path") or ""),
+            arguments.get("limit", 40),
+        )
+    if name == "ide_lsp_definition":
+        return ctx.lsp_definition(
+            str(arguments.get("path") or ""),
+            arguments.get("line"),
+            arguments.get("column"),
+            arguments.get("limit", 20),
+        )
+    if name == "ide_lsp_references":
+        return ctx.lsp_references(
+            str(arguments.get("path") or ""),
+            arguments.get("line"),
+            arguments.get("column"),
+            arguments.get("limit", 20),
+        )
+    if name == "ide_lsp_hover":
+        return ctx.lsp_hover(
+            str(arguments.get("path") or ""),
+            arguments.get("line"),
+            arguments.get("column"),
+        )
     return f"Error: unknown tool {name!r}"
 
 
@@ -1365,24 +1879,27 @@ def main(argv: list[str] | None = None) -> int:
     results = args.results or os.environ.get("AURA_IDE_RESULTS", "")
     ctx = IdeContext(root, overlay_path=overlay, results_path=results)
     _log(f"serving context for {ctx.root}")
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            message = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(message, dict):
-            continue
-        try:
-            response = _dispatch(ctx, message)
-        except Exception as exc:  # keep the server alive on any bug
-            _log(f"dispatch failed: {exc}")
-            response = _error(message.get("id"), -32603, f"Internal error: {exc}")
-        if response is not None:
-            sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                message = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(message, dict):
+                continue
+            try:
+                response = _dispatch(ctx, message)
+            except Exception as exc:  # keep the server alive on any bug
+                _log(f"dispatch failed: {exc}")
+                response = _error(message.get("id"), -32603, f"Internal error: {exc}")
+            if response is not None:
+                sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+                sys.stdout.flush()
+    finally:
+        ctx.close()
     return 0
 
 

@@ -49,6 +49,7 @@ from aura.ui.qt import (
     QApplication,
     QDesktopServices,
     QEvent,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
@@ -97,7 +98,10 @@ from aura.ui.widgets.chat_panel_git import ChatPanelGitMixin
 from aura.ui.widgets.chat_panel_kilo import ChatPanelKiloMixin
 from aura.ui.widgets.chat_panel_kilo_background import ChatPanelKiloBackgroundMixin
 from aura.ui.widgets.chat_panel_kilo_completion import ChatPanelKiloCompletionMixin
+from aura.ui.widgets.chat_panel_kilo_memory import ChatPanelKiloMemoryMixin
+from aura.ui.widgets.chat_panel_kilo_session import ChatPanelKiloSessionMixin
 from aura.ui.widgets.chat_panel_kilo_task import ChatPanelKiloTaskMixin
+from aura.ui.widgets.chat_panel_kilo_verify import ChatPanelKiloVerifyMixin
 from aura.ui.widgets.chat_panel_mention import ChatPanelMentionMixin
 from aura.ui.widgets.chat_panel_model import ChatPanelModelMixin
 from aura.ui.widgets.chat_panel_ollama import ChatPanelOllamaMixin
@@ -152,6 +156,9 @@ class ChatPanel(
     ChatPanelKiloTaskMixin,
     ChatPanelKiloCompletionMixin,
     ChatPanelKiloBackgroundMixin,
+    ChatPanelKiloSessionMixin,
+    ChatPanelKiloVerifyMixin,
+    ChatPanelKiloMemoryMixin,
     QWidget,
 ):
     # Emitted after a run completes so the shell can refresh token/cost totals.
@@ -343,6 +350,12 @@ class ChatPanel(
         self._apply_responsive_layout()
 
     def eventFilter(self, obj, event) -> bool:
+        if (
+            obj is getattr(self, "header_title", None)
+            and event.type() == QEvent.Type.MouseButtonDblClick
+        ):
+            self.rename_current_session()
+            return True
         if (
             event.type() == QEvent.Type.KeyPress
             and event.key() == Qt.Key.Key_A
@@ -779,6 +792,42 @@ class ChatPanel(
         except Exception:
             return ""
 
+    def _proposal_drafts_store_path(self) -> Path:
+        from aura.core.config import data_dir
+        from aura.core.proposal_drafts import DRAFTS_FILENAME, proposal_drafts_path
+
+        task_id = str(getattr(self, "_kilo_task_id", "") or "")
+        if not task_id:
+            return Path(data_dir()) / DRAFTS_FILENAME
+        return proposal_drafts_path(data_dir(), task_id)
+
+    def _check_results_store_path(self, workspace: Path) -> Path:
+        from aura.core.config import data_dir
+        from aura.integrations.ide_context_server import check_results_path
+
+        return check_results_path(
+            data_dir(),
+            workspace,
+            scope=str(getattr(self, "_kilo_task_id", "") or ""),
+        )
+
+    def _request_active_check_cancel(self) -> bool:
+        """Signal the task-scoped MCP check runner to stop its active process."""
+        try:
+            root = getattr(self, "_kilo_task_cwd", "") or self.state.workspace.root
+            if not root:
+                return False
+            from aura.integrations.ide_context_server import CHECK_CANCEL_FILENAME
+
+            target = self._check_results_store_path(Path(root)).with_name(
+                CHECK_CANCEL_FILENAME
+            )
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("cancel", encoding="utf-8")
+            return True
+        except OSError:
+            return False
+
     def _kilo_mcp_specs(self, root: Path | None = None) -> list[dict]:
         """MCP servers for ``session/new``: the IDE context server first, then user servers."""
         specs: list[dict] = []
@@ -790,15 +839,11 @@ class ChatPanel(
                 "--root",
                 str(workspace),
             ]
-            from aura.core.config import data_dir
-            from aura.core.proposal_drafts import DRAFTS_FILENAME
-            from aura.integrations.ide_context_server import CHECK_RESULTS_FILENAME
-
             overlay_path = self._write_unsaved_overlay_snapshot(workspace)
             if overlay_path:
                 server_args.extend(["--overlay", overlay_path])
             server_args.extend(
-                ["--results", str(Path(data_dir()) / CHECK_RESULTS_FILENAME)]
+                ["--results", str(self._check_results_store_path(workspace))]
             )
             specs.append(
                 {
@@ -815,7 +860,7 @@ class ChatPanel(
                 "--root",
                 str(workspace),
                 "--drafts",
-                str(Path(data_dir()) / DRAFTS_FILENAME),
+                str(self._proposal_drafts_store_path()),
                 "--session",
                 str(getattr(self, "_kilo_session_id", "") or getattr(self, "_kilo_task_id", "") or ""),
             ]
@@ -967,6 +1012,7 @@ class ChatPanel(
         )
 
     def _rebuild_kilo_session_menu_items(self, records: list[KiloSessionRecord], selected_id: str) -> None:
+        self._kilo_saved_records = list(records)
         for act in self._kilo_saved_actions:
             self._agent_menu.removeAction(act)
         self._kilo_saved_actions.clear()
@@ -1043,6 +1089,16 @@ class ChatPanel(
             self._kilo_resume_selected = False
             self._refresh_kilo_session_choices("")
             self._set_status("Closed Kilo session")
+        elif action == "close_all":
+            closed_id = str(result or "")
+            if closed_id and self.state.storage is not None:
+                self.state.storage.update_kilo_session_status(closed_id, "closed")
+            if closed_id and closed_id == self._kilo_session_id:
+                self._kilo_session_id = ""
+                self._kilo_resume_selected = False
+            if not getattr(self, "_kilo_close_queue", None):
+                self._refresh_kilo_session_choices("")
+                self._set_status("Closed all Kilo sessions")
         elif action == "set_mode":
             self._set_status(f"Kilo mode: {self.kilo_mode_combo.currentText()}")
         self._sync_kilo_session_actions()
@@ -2241,6 +2297,7 @@ class ChatPanel(
         raw_text = self.input.toPlainText().strip()
         if not raw_text:
             return
+        self._chat_follow_tail = True
         # A user-initiated send starts a fresh auto-verify budget.
         self._verify_retries = 0
         self._verify_last_signature = ""
@@ -2259,7 +2316,11 @@ class ChatPanel(
         self._attachment_sources.clear()
         self._attachment_digests.clear()
         self._rebuild_context_bar()
-        if self._kilo_worker is not None or self._kilo_pending_prompt:
+        if (
+            self._kilo_worker is not None
+            or self._kilo_connect_worker is not None
+            or self._kilo_pending_prompt
+        ):
             # Queue the message; it will run after the current task finishes.
             self._kilo_queue.append(
                 {"text": raw_text, "full_prompt": full_prompt, "deferred": None}
@@ -2305,6 +2366,7 @@ class ChatPanel(
     def cancel(self) -> None:
         self._cancel_requested = True
         self._set_agent_phase("cancelling")
+        self._request_active_check_cancel()
         task_id = str(getattr(self, "_kilo_task_id", "") or "")
         if task_id:
             try:
@@ -2477,12 +2539,53 @@ class ChatPanel(
                     self.sidebar_visibility_changed.emit(True)
         self.fullscreen_toggled.emit(self._fullscreen)
 
+    def rename_current_session(self) -> None:
+        """Rename the saved chat behind the header title (double-click)."""
+        session_id = str(getattr(self, "_ide_session_id", "") or "")
+        storage = getattr(self.state, "storage", None)
+        if not session_id or storage is None:
+            self._set_status("Send a message first to name this chat")
+            return
+        try:
+            record = storage.load_session(session_id)
+        except Exception:
+            record = None
+        if record is None:
+            self._set_status("This chat is not saved yet")
+            return
+        name, ok = QInputDialog.getText(
+            self, "Rename Chat", "Chat title:", text=record.title or ""
+        )
+        if not ok or not name.strip():
+            return
+        try:
+            storage.rename_session(session_id, name.strip())
+        except Exception:
+            self._set_status("Could not rename chat")
+            return
+        self._kilo_task_title = name.strip()
+        self._update_strip()
+        self.session_updated.emit(session_id)
+        self._set_status("Renamed chat")
+
     def _update_strip(self) -> None:
         """Compose the chat header: title left, route · model · status right."""
         title = getattr(self, "header_title", None)
         if title is not None:
             task_title = str(getattr(self, "_kilo_task_title", "") or "").strip()
             title.setText((task_title or "New chat")[:60])
+        dot = getattr(self, "header_status_dot", None)
+        if dot is not None:
+            busy = bool(self.is_running())
+            state = "busy" if busy else "idle"
+            if dot.property("state") != state:
+                dot.setProperty("state", state)
+                style = dot.style()
+                if style is not None:
+                    style.unpolish(dot)
+                    style.polish(dot)
+                dot.update()
+            dot.setToolTip("Agent working…" if busy else "Agent idle")
         label = getattr(self, "strip_label", None)
         if label is None:
             return

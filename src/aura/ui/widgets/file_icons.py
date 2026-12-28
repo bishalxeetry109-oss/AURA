@@ -115,6 +115,15 @@ _UI_BODIES: dict[str, str] = {
     ),
     "open_folder": _BODY_FOLDER_CLOSED,
     "terminal": _BODY_TERM,
+    "plus": '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
+    "stop": '<rect x="6" y="6" width="12" height="12" rx="2"/>',
+    "play": '<polygon points="5 3 19 12 5 21 5 3"/>',
+    "extensions": (
+        '<rect x="3" y="3" width="7" height="7" rx="1"/>'
+        '<rect x="14" y="3" width="7" height="7" rx="1"/>'
+        '<rect x="14" y="14" width="7" height="7" rx="1"/>'
+        '<rect x="3" y="14" width="7" height="7" rx="1"/>'
+    ),
     "close": (
         '<line x1="18" y1="6" x2="6" y2="18"/>'
         '<line x1="6" y1="6" x2="18" y2="18"/>'
@@ -183,6 +192,20 @@ _UI_BODIES: dict[str, str] = {
         '<path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 '
         '8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 '
         '8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>'
+    ),
+    # Agent chat (speech bubble with typing dots) for the dock rail.
+    "agent": (
+        '<path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 '
+        '8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 '
+        '8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>'
+        '<line x1="8.5" y1="11.5" x2="8.51" y2="11.5"/>'
+        '<line x1="12" y1="11.5" x2="12.01" y2="11.5"/>'
+        '<line x1="15.5" y1="11.5" x2="15.51" y2="11.5"/>'
+    ),
+    # Explorer sidebar (panel-left) for the dock rail.
+    "explorer": (
+        '<rect x="3" y="3" width="18" height="18" rx="2"/>'
+        '<line x1="9" y1="3" x2="9" y2="21"/>'
     ),
     "models": (
         '<rect x="4" y="4" width="16" height="16" rx="2"/>'

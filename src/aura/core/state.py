@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 from aura.ai.model_manager import ModelManager
 from aura.ai.usage_tracker import UsageTracker
@@ -23,8 +24,14 @@ class AppState:
     model_manager: ModelManager | None = None
     usage_tracker: UsageTracker | None = None
     project_memory: ProjectMemoryService | None = None
+    agent_coordinator: Any = None
+    controller: Any = None
 
     def initialize(self) -> None:
+        if self.agent_coordinator is None:
+            from aura.services.agent_coordinator import AgentCoordinator
+
+            self.agent_coordinator = AgentCoordinator()
         cfg = self.config_service.load()
         self.model_manager = ModelManager(cfg)
         self.usage_tracker = UsageTracker(

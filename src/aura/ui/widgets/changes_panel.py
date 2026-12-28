@@ -27,10 +27,10 @@ from aura.ui.widgets.file_icons import ui_icon
 from aura.ui.widgets.primitives import SectionHeader
 
 _CHANGE_ICONS = {
-    "pending": ("activity", "#8b8e96"),
-    "accepted": ("check", "#3fb950"),
-    "rejected": ("close", "#f85149"),
-    "conflicted": ("alert", "#d29922"),
+    "pending": ("activity", "text_muted"),
+    "accepted": ("check", "success"),
+    "rejected": ("close", "error"),
+    "conflicted": ("alert", "warning"),
 }
 
 
@@ -167,7 +167,8 @@ class ChangesPanel(QWidget):
         self._records = self.tracker.list_changes(task_id=task_id) if task_id else []
         self.change_list.clear()
         for record in self._records:
-            icon_name, icon_color = _CHANGE_ICONS.get(record.status, ("info", "#8b8e96"))
+            icon_name, color_key = _CHANGE_ICONS.get(record.status, ("info", "text_muted"))
+            icon_color = str(self._tokens.get(color_key) or DEFAULT_TOKENS.get(color_key) or "#96989f")
             item = QListWidgetItem(f"{record.change_type}  {record.file_path}")
             status_icon = ui_icon(icon_name, icon_color, size=14)
             if not status_icon.isNull():

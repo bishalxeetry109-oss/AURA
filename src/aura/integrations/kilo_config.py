@@ -14,7 +14,27 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from aura.ai.thinking_control import THINK_PARAMETER, normalize_thinking_option
+from aura.integrations.mcp_client import validate_kilo_tool_name
+
 DEFAULT_OLLAMA_V1 = "http://127.0.0.1:11434/v1"
+LOCAL_AGENT_NAME = "kali-local"
+LOCAL_AGENT_PROMPT = (
+    "You are the KALI coding agent. Work only inside the current workspace. "
+    "Inspect real files with the available read-only tools before making claims. "
+    "To change code, create reviewable drafts only through the proposal tools: "
+    "`kali-ide-proposals_ide_propose_edit` for existing files, "
+    "`kali-ide-proposals_ide_propose_file` for new files, and "
+    "`kali-ide-proposals_ide_propose_delete` for deletions, and "
+    "`kali-ide-proposals_ide_propose_rename` to move a file to a new path. These tools create drafts; "
+    "never claim a draft is applied. The user reviews and applies changes in KALI. "
+    "Use `kali-ide-proposals_ide_list_proposals` to confirm pending drafts, and "
+    "`kali-ide-context_ide_run_checks` only when a bounded check is useful. "
+    "Never request or use direct file-write, shell, or Git-mutating tools. "
+    "For answers: cite inspected files and line numbers, distinguish confirmed bugs "
+    "from possible issues, and describe verification. Never invent files, APIs, "
+    "architecture, or tool results, and never print raw JSON tool calls as ordinary text."
+)
 
 
 def default_global_config_path() -> Path:
@@ -90,6 +110,8 @@ class KiloConfigManager:
             "has_ollama_provider": False,
             "base_url": "",
             "model": "",
+            "default_agent": "",
+            "has_local_agent": False,
             "error": "",
         }
         try:
@@ -119,6 +141,12 @@ class KiloConfigManager:
         model = data.get("model")
         if isinstance(model, str):
             result["model"] = model
+        default_agent = data.get("default_agent")
+        if isinstance(default_agent, str):
+            result["default_agent"] = default_agent
+        agents = data.get("agent")
+        if isinstance(agents, dict):
+            result["has_local_agent"] = LOCAL_AGENT_NAME in agents
         return result
 
 
@@ -153,6 +181,9 @@ class KiloConfigManager:
         output: int | None = None,
         tool_call: bool | None = None,
         keep_alive: str | None = None,
+        thinking: bool | str | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
         small_model: str = "",
         allow_sidecar_for_jsonc: bool = False,
     ) -> KiloConfigChange:
@@ -181,7 +212,15 @@ class KiloConfigManager:
             small_id = small_model.strip().removeprefix("ollama/")
             data["small_model"] = f"ollama/{small_id}"
 
-        if context is not None or output is not None or tool_call is not None or keep_alive is not None:
+        if (
+            context is not None
+            or output is not None
+            or tool_call is not None
+            or keep_alive is not None
+            or thinking is not None
+            or temperature is not None
+            or top_p is not None
+        ):
             models = ollama.setdefault("models", {})
             if not isinstance(models, dict):
                 raise ValueError("Kilo config 'provider.ollama.models' must be an object")
@@ -200,11 +239,88 @@ class KiloConfigManager:
                 limit["output"] = int(output)
             if keep_alive is not None:
                 limit["keep_alive"] = keep_alive
+            if thinking is not None:
+                model_options = entry.setdefault("options", {})
+                if not isinstance(model_options, dict):
+                    raise ValueError(f"Kilo config model options must be an object: {model_id}")
+                model_options[THINK_PARAMETER] = normalize_thinking_option(thinking)
+            if temperature is not None:
+                model_options = entry.setdefault("options", {})
+                if not isinstance(model_options, dict):
+                    raise ValueError(f"Kilo config model options must be an object: {model_id}")
+                model_options["temperature"] = round(float(temperature), 3)
+            if top_p is not None:
+                model_options = entry.setdefault("options", {})
+                if not isinstance(model_options, dict):
+                    raise ValueError(f"Kilo config model options must be an object: {model_id}")
+                model_options["top_p"] = round(float(top_p), 3)
 
         changed = json.dumps(data, sort_keys=True) != before
         if not changed:
             return KiloConfigChange(path=self.path, changed=False)
         return self.save(data, allow_sidecar_for_jsonc=allow_sidecar_for_jsonc)
+
+    def ensure_local_agent(
+        self,
+        *,
+        agent_name: str = LOCAL_AGENT_NAME,
+        output: int | None = None,
+        mcp_read_only_tools: list[str] | None = None,
+        allow_sidecar_for_jsonc: bool = False,
+    ) -> KiloConfigChange:
+        """Write a compact read-only Kilo agent for local Ollama models.
+
+        Kilo's default agent prompt plus its full built-in tool catalogue is
+        far larger than a small local model can prefill promptly. This keeps a
+        compact prompt and a minimal tool set while preserving the user's
+        other agents and ACP approval routing.
+        """
+        data = self.load()
+        before = json.dumps(data, sort_keys=True)
+        agents = data.setdefault("agent", {})
+        if not isinstance(agents, dict):
+            raise ValueError("Kilo config 'agent' must be an object")
+        tools: dict[str, bool] = {"*": False, "read": False}
+        permission: dict[str, str] = {"*": "deny", "read": "deny"}
+        for tool_name in mcp_read_only_tools or []:
+            name = validate_kilo_tool_name(tool_name)
+            tools[name] = True
+            permission[name] = "allow"
+        agents[agent_name] = {
+            "mode": "primary",
+            "description": "Compact read-only local Ollama agent used by KALI",
+            "prompt": LOCAL_AGENT_PROMPT,
+            "permission": permission,
+            "tools": tools,
+            **({"options": {"maxOutputTokens": int(output)}} if output is not None else {}),
+        }
+        data["default_agent"] = agent_name
+        if json.dumps(data, sort_keys=True) == before:
+            return KiloConfigChange(path=self.path, changed=False)
+        return self.save(data, allow_sidecar_for_jsonc=allow_sidecar_for_jsonc)
+
+    def inspect_local_agent(
+        self, agent_name: str = LOCAL_AGENT_NAME
+    ) -> dict[str, Any]:
+        """Return the compact agent's configured tool and permission maps."""
+        try:
+            data = self.load()
+        except Exception:
+            return {"tools": {}, "permission": {}}
+        agents = data.get("agent")
+        agent = agents.get(agent_name) if isinstance(agents, dict) else None
+        if not isinstance(agent, dict):
+            return {"tools": {}, "permission": {}}
+        tools = agent.get("tools")
+        permission = agent.get("permission")
+        return {
+            "tools": {str(k): bool(v) for k, v in tools.items()} if isinstance(tools, dict) else {},
+            "permission": (
+                {str(k): str(v) for k, v in permission.items()}
+                if isinstance(permission, dict)
+                else {}
+            ),
+        }
 
     def list_mcp_servers(self) -> dict[str, Any]:
         """Return configured MCP servers from Kilo config."""

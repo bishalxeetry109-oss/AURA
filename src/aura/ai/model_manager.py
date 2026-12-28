@@ -11,11 +11,20 @@ from urllib.parse import urlparse
 import httpx
 
 from aura.ai.base import ChatMessage, ModelInfo, StreamChunk
+from aura.ai.model_catalog import (
+    CATALOG,
+    default_context_for,
+    fits_hardware,
+    is_installed,
+    parse_model_memory_gb,
+    recommend_profiles,
+)
 from aura.ai.providers.anthropic import AnthropicProvider
 from aura.ai.providers.ollama import OllamaProvider
 from aura.ai.providers.ollama_openai import OllamaOpenAICompatProvider
 from aura.ai.providers.openai_compat import OpenAICompatibleProvider
 from aura.core.config import AppConfig
+from aura.core.hardware import HardwareSnapshot
 
 
 @dataclass
@@ -24,6 +33,22 @@ class ProviderConfig:
     base_url: str
     api_key: str
     model: str
+
+
+@dataclass
+class ModelState:
+    """Availability + loading state for a local model on this machine."""
+
+    model_id: str
+    installed: bool = False
+    availability: str = "unknown"  # installed/missing/unknown
+    loading: bool = False
+    loaded: bool = False
+    fit_status: str = "unknown"
+    estimated_memory_gb: float | None = None
+    context_length: int = 16384
+    tool_calling_validated: bool = False
+    notes: list[str] | None = None
 
 
 class ModelConnectionError(RuntimeError):
@@ -129,26 +154,124 @@ class ModelManager:
                 return value
         return self._provider_config().model
 
-    def suggest_ollama_model(self, installed: list[str]) -> str:
-        """Pick a conservative default from installed Ollama models."""
+    def suggest_ollama_model(
+        self,
+        installed: list[str],
+        hardware: HardwareSnapshot | None = None,
+    ) -> str:
+        """Pick a conservative default from installed Ollama models.
+
+        Installed models always win over downloads. When hardware is supplied,
+        models that do not fit comfortably alongside Windows/KALI are skipped.
+        """
         if not installed:
             return ""
+        lower = {m.lower().removeprefix("ollama/"): m for m in installed}
+        unique_installed = list(dict.fromkeys(installed))
+        if hardware is not None:
+            candidates = [
+                item
+                for item in recommend_profiles(
+                    hardware,
+                    config=self.config,
+                    installed_models=unique_installed,
+                )
+                if item.get("installed")
+            ]
+            compatible = [c for c in candidates if c["fit_status"] == "compatible"]
+            for item in compatible:
+                model_id = item["id"].lower()
+                if model_id in lower:
+                    return lower[model_id]
+                for key, original in lower.items():
+                    if ":" not in key and key == model_id.split(":")[0]:
+                        return original
+            if compatible:
+                return str(compatible[0]["id"])
         preferred = [
             "qwen2.5-coder:7b",
             "qwen2.5-coder:3b",
+            "qwen2.5-coder:1.5b",
             "qwen3-coder:30b",
             "devstral:24b",
             "llama3.2:3b",
         ]
-        lower = {m.lower(): m for m in installed}
         for candidate in preferred:
             if candidate.lower() in lower:
                 return lower[candidate.lower()]
-        for name in installed:
+        for name in unique_installed:
             n = name.lower()
             if "coder" in n or "code" in n:
                 return name
-        return installed[0]
+        return unique_installed[0]
+
+    def recommend_models(
+        self,
+        hardware: HardwareSnapshot,
+        installed: list[str] | None = None,
+        *,
+        config: AppConfig | None = None,
+    ) -> list[dict[str, Any]]:
+        """Hardware-aware model recommendations; installed models rank first."""
+        return recommend_profiles(
+            hardware,
+            config=config or self.config,
+            installed_models=installed or [],
+        )
+
+    def model_memory_estimate(self, model_id: str) -> float | None:
+        for profile in CATALOG:
+            if profile.id == model_id.strip().removeprefix("ollama/").lower():
+                return profile.estimated_memory_gb
+        return parse_model_memory_gb(model_id)
+
+    def model_state(
+        self,
+        model_id: str,
+        *,
+        installed: list[str] | None = None,
+        running_models: list[dict[str, Any]] | None = None,
+        hardware: HardwareSnapshot | None = None,
+    ) -> ModelState:
+        """Combine catalog fit, installed availability and running/loading state."""
+        clean = model_id.strip().removeprefix("ollama/")
+        has_installed = is_installed(clean, installed) if installed is not None else False
+        running_names: set[str] = set()
+        for item in running_models or []:
+            if isinstance(item, dict):
+                name = str(item.get("name") or item.get("model") or "")
+                if name:
+                    running_names.add(name.lower().removeprefix("ollama/"))
+        loaded = any(
+            name == clean.lower()
+            or (":" not in name and name == clean.lower().split(":")[0])
+            for name in running_names
+        )
+        profile = next((p for p in CATALOG if p.id == clean.lower()), None)
+        fit_status = "unknown"
+        notes: list[str] = []
+        if hardware is not None and profile is not None:
+            fit_status, notes = fits_hardware(profile, hardware, config=self.config)
+        return ModelState(
+            model_id=clean,
+            installed=has_installed if installed is not None else bool(running_names),
+            availability=(
+                "installed"
+                if (has_installed or loaded)
+                else ("missing" if installed is not None else "unknown")
+            ),
+            loading=loaded and not any(
+                bool(item.get("size_vram")) for item in (running_models or []) if isinstance(item, dict)
+            ),
+            loaded=loaded,
+            fit_status=fit_status,
+            estimated_memory_gb=(
+                profile.estimated_memory_gb if profile is not None else parse_model_memory_gb(clean)
+            ),
+            context_length=default_context_for(clean),
+            tool_calling_validated=False,
+            notes=notes,
+        )
 
     def set_api_key(self, provider: str, api_key: str) -> bool:
         """Store an API key for a provider in the keyring.

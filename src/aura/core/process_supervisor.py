@@ -225,6 +225,13 @@ class ProcessSupervisor:
 
             stdout_thread.join(timeout=2)
             stderr_thread.join(timeout=2)
+            writer.join(timeout=1)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except (OSError, ValueError):
+                        pass
             session.exit_code = proc.returncode
             session.finished_at = time.time()
         except Exception as exc:

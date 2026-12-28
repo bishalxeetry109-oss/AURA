@@ -476,6 +476,12 @@ class AutomationEngine:
             model = f"ollama/{model}"
         if not base_url.rstrip("/").endswith("/v1"):
             base_url = base_url.rstrip("/") + "/v1"
+        try:
+            from aura.integrations.ollama_tool_bridge import ensure_tool_bridge
+
+            base_url = ensure_tool_bridge(base_url)
+        except Exception:
+            pass
 
         # Write the project Kilo config so ACP can reach the local model. Kilo
         # reads provider.ollama.options.baseURL; a flat baseURL is ignored and
@@ -493,7 +499,6 @@ class AutomationEngine:
         auth_errors: list[str] = []
 
         def _on_event(event) -> None:
-            from aura.integrations.kilo_acp import ToolFailure
 
             if isinstance(event, AgentMessageDelta):
                 chunks.append(event.text)

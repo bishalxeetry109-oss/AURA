@@ -12,12 +12,20 @@ class GitError(Exception):
     pass
 
 
+CONFLICT_STATUSES = frozenset({"DD", "AU", "UD", "UA", "DU", "AA", "UU"})
+
+
 @dataclass
 class GitStatusEntry:
     path: str
     index_status: str
     worktree_status: str
     renamed_from: str = ""
+
+    @property
+    def is_conflict(self) -> bool:
+        """True when the porcelain status pair denotes an unmerged path."""
+        return f"{self.index_status}{self.worktree_status}" in CONFLICT_STATUSES
 
 
 @dataclass
@@ -26,6 +34,10 @@ class GitStatus:
     ahead: int = 0
     behind: int = 0
     entries: list[GitStatusEntry] = field(default_factory=list)
+
+    @property
+    def conflicts(self) -> list[GitStatusEntry]:
+        return [entry for entry in self.entries if entry.is_conflict]
 
 
 @dataclass
@@ -169,12 +181,17 @@ class GitAdapter:
         finally:
             Path(patch_path).unlink(missing_ok=True)
 
-    def commit(self, message: str) -> str:
+    def commit(self, message: str, *, amend: bool = False, signoff: bool = False) -> str:
         """Commit the staged index; returns the new commit's short hash."""
         if not message.strip():
             raise GitError("commit message is required")
         self._ensure_repo()
-        self._run(["commit", "-m", message])
+        args = ["commit", "-m", message]
+        if amend:
+            args.append("--amend")
+        if signoff:
+            args.append("--signoff")
+        self._run(args)
         proc = self._run(["rev-parse", "--short", "HEAD"])
         return proc.stdout.strip()
 
@@ -221,6 +238,66 @@ class GitAdapter:
             })
         return out
 
+    def repo_root(self) -> str:
+        """Absolute top-level directory of the repository (empty if none)."""
+        proc = self._run(["rev-parse", "--show-toplevel"], check=False)
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+
+    def file_log(self, path: str, n: int = 25) -> list[dict[str, Any]]:
+        """Commits touching one path (newest first, follows renames)."""
+        fmt = "%H%x1f%an%x1f%aI%x1f%s"
+        proc = self._run(
+            ["log", "--follow", f"--pretty=format:{fmt}", f"-n{n}", "--", str(path)],
+            check=False,
+        )
+        if proc.returncode != 0:
+            return []
+        out = []
+        for line in proc.stdout.splitlines():
+            parts = line.split("\x1f")
+            if len(parts) < 4:
+                continue
+            out.append(
+                {
+                    "hash": parts[0],
+                    "author": parts[1],
+                    "date": parts[2],
+                    "subject": parts[3],
+                }
+            )
+        return out
+
+    def blame_line(self, path: str, line: int) -> dict[str, Any] | None:
+        """Blame metadata (hash/author/timestamp/summary) for one line."""
+        proc = self._run(
+            ["blame", "--porcelain", "-L", f"{int(line)},{int(line)}", "--", str(path)],
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        info: dict[str, Any] = {}
+        for raw in proc.stdout.splitlines():
+            if raw.startswith("\t"):
+                break
+            parts = raw.split()
+            if len(parts) >= 1 and len(parts[0]) == 40 and (len(raw) == 40 or raw[40] == " "):
+                info["hash"] = parts[0]
+            elif raw.startswith("author "):
+                info["author"] = raw[len("author ") :]
+            elif raw.startswith("author-time "):
+                try:
+                    info["timestamp"] = int(raw[len("author-time ") :])
+                except ValueError:
+                    pass
+            elif raw.startswith("summary "):
+                info["summary"] = raw[len("summary ") :]
+        return info if info.get("hash") else None
+
+    def file_at_rev(self, path: str, rev: str) -> str:
+        """Contents of ``path`` at commit ``rev`` (empty when unavailable)."""
+        proc = self._run(["show", f"{rev}:{path}"], check=False)
+        return proc.stdout if proc.returncode == 0 else ""
+
     def branches(self) -> list[str]:
         proc = self._run(["branch", "--format=%(refname:short)"])
         return [b for b in proc.stdout.splitlines() if b]
@@ -255,6 +332,12 @@ class GitAdapter:
         self._ensure_repo()
         self._run(["branch", "-m", old, new])
 
+    def rename_current_branch(self, new: str) -> None:
+        if not new:
+            raise GitError("branch name is required")
+        self._ensure_repo()
+        self._run(["branch", "-m", new])
+
     def delete_branch(self, name: str) -> None:
         if not name:
             raise GitError("branch name is required")
@@ -285,6 +368,37 @@ class GitAdapter:
         self._ensure_repo()
         args = ["push"] if not remote else ["push", remote]
         self._run(args)
+
+    def stash_push(self, message: str | None = None) -> None:
+        self._ensure_repo()
+        args = ["stash", "push"]
+        if message:
+            args += ["-m", message]
+        self._run(args)
+
+    def stash_pop(self, index: int | None = None) -> None:
+        self._ensure_repo()
+        args = ["stash", "pop"]
+        if index is not None:
+            args.append(f"stash@{{{int(index)}}}")
+        self._run(args)
+
+    def stash_list(self) -> list[str]:
+        self._ensure_repo()
+        proc = self._run(["stash", "list"])
+        return [line for line in proc.stdout.splitlines() if line.strip()]
+
+    def discard_changes(self, path: str) -> None:
+        self._ensure_repo()
+        tracked = self._run(["ls-files", "--error-unmatch", "--", path], check=False)
+        if tracked.returncode == 0:
+            self._run(["restore", "--staged", "--worktree", "--", path])
+            return
+        target = Path(path)
+        if not target.is_absolute():
+            target = self.cwd / target
+        if target.is_file():
+            target.unlink(missing_ok=True)
 
     # -- worktrees (parallel per-task checkouts) -------------------------
     def worktrees(self) -> list[GitWorktree]:

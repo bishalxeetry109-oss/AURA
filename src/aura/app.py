@@ -9,8 +9,8 @@ from aura.branding import APP_DISPLAY_NAME, APP_NAME
 from aura.core.env import load_dotenv
 from aura.core.state import AppState
 from aura.ui.main_window import MainWindow
-from aura.ui.qt import QApplication, QIcon
-from aura.ui.theme.tokens import build_qss, load_fonts, resolve_theme
+from aura.ui.qt import QApplication, QIcon, QTimer
+from aura.ui.theme.tokens import apply_app_font, build_qss, load_fonts, resolve_theme
 
 
 def app_icon() -> QIcon:
@@ -38,6 +38,20 @@ def _write_crash(detail: str) -> None:
             handle.write(detail + "\n")
     except OSError:
         pass
+
+
+def resolve_workspace_arg(argv: list[str]) -> str:
+    """Return the first existing folder passed on the command line, if any."""
+    for arg in argv:
+        if not arg or arg.startswith("-"):
+            continue
+        try:
+            path = Path(arg).expanduser().resolve()
+        except OSError:
+            continue
+        if path.is_dir():
+            return str(path)
+    return ""
 
 
 def _install_excepthook(app: QApplication) -> None:
@@ -72,11 +86,32 @@ def main() -> int:
 
     state = AppState()
     state.initialize()
+    try:
+        from aura.integrations.ollama_tool_bridge import ensure_tool_bridge, stop_tool_bridge
+
+        ai_cfg = getattr(getattr(state.config_service.config, "ai", None), "base_url", "")
+        ensure_tool_bridge(str(ai_cfg or "http://127.0.0.1:11434"))
+        app.aboutToQuit.connect(stop_tool_bridge)
+    except Exception:
+        pass
     load_fonts()
-    app.setStyleSheet(build_qss(resolve_theme(state.config_service.config.theme)))
+    apply_app_font(app)
+    theme = resolve_theme(state.config_service.config.theme)
+    app.setStyleSheet(build_qss(theme))
     icon = app_icon()
     if not icon.isNull():
         app.setWindowIcon(icon)
+
+    splash = None
+    try:
+        from aura.ui.motion import motion_allowed
+        from aura.ui.widgets.splash import SplashScreen
+
+        splash = SplashScreen(theme=theme, animated=motion_allowed(state.config_service))
+        splash.show()
+        app.processEvents()
+    except Exception:
+        splash = None
 
     try:
         window = MainWindow(state)
@@ -92,7 +127,23 @@ def main() -> int:
             + detail.strip().splitlines()[-1],
         )
         return 1
-    window.show()
+    workspace_arg = resolve_workspace_arg(sys.argv[1:])
+    if workspace_arg:
+        try:
+            window.open_workspace(workspace_arg)
+        except Exception:
+            _write_crash(traceback.format_exc())
+
+    def _reveal() -> None:
+        window.show()
+        if splash is not None:
+            splash.dismiss()
+
+    if splash is not None and getattr(splash, "_animated", False):
+        # Let the launch card animate for a beat before handing over to the shell.
+        QTimer.singleShot(420, _reveal)
+    else:
+        _reveal()
     return app.exec()
 
 

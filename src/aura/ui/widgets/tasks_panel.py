@@ -123,12 +123,32 @@ class TasksPanel(QWidget):
         self.tests_tree.customContextMenuRequested.connect(self._on_tests_context_menu)
         left_layout.addWidget(self.tests_tree, 2)
 
-        self.output = QPlainTextEdit(splitter)
+        out_box = QWidget(splitter)
+        out_layout = QVBoxLayout(out_box)
+        out_layout.setContentsMargins(0, 0, 0, 0)
+        out_layout.setSpacing(0)
+        self.output = QPlainTextEdit(out_box)
         self.output.setObjectName("tasksOutput")
         self.output.setReadOnly(True)
-        self.output.setPlaceholderText("Task and test output appears here.")
+        self.output_empty = DepthEmptyState(
+            "terminal",
+            "No output yet",
+            "Run a task or test to see its output here.",
+            parent=out_box,
+            emblem_size=44,
+        )
+        self.output_empty_page = QWidget(out_box)
+        empty_layout = QVBoxLayout(self.output_empty_page)
+        empty_layout.setContentsMargins(0, 0, 0, 0)
+        empty_layout.addStretch(1)
+        empty_layout.addWidget(self.output_empty, 0, Qt.AlignmentFlag.AlignHCenter)
+        empty_layout.addStretch(1)
+        out_layout.addWidget(self.output_empty_page)
+        out_layout.addWidget(self.output)
+        self.output.setVisible(False)
+        self.output.document().contentsChanged.connect(self._sync_output_empty)
         splitter.addWidget(left)
-        splitter.addWidget(self.output)
+        splitter.addWidget(out_box)
         splitter.setSizes([320, 680])
         layout.addWidget(splitter, 1)
 
@@ -273,6 +293,11 @@ class TasksPanel(QWidget):
         ):
             self._sync_empty_states()
         return super().eventFilter(obj, event)
+
+    def _sync_output_empty(self) -> None:
+        has_text = bool(self.output.toPlainText().strip())
+        self.output.setVisible(has_text)
+        self.output_empty_page.setVisible(not has_text)
 
     def run_selected_task(self) -> None:
         item = self.tasks_list.currentItem()

@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -18,6 +19,20 @@ from typing import Any
 MAX_DRAFT_FILES = 20
 MAX_DRAFT_CONTENT_BYTES = 512_000
 DRAFTS_FILENAME = "proposal_drafts.json"
+
+
+def proposal_drafts_path(base_dir: Path | str, task_id: str = "") -> Path:
+    """Return a draft store path scoped to one coding task.
+
+    Without a task id the historical workspace-wide path is kept for
+    standalone callers; active agent turns always supply their task id.
+    """
+    base = Path(base_dir)
+    key = re.sub(r"[^A-Za-z0-9._-]+", "-", str(task_id or "").strip()).strip(".-")[:64]
+    if not key:
+        return base / DRAFTS_FILENAME
+    digest = hashlib.sha256(str(task_id).encode("utf-8")).hexdigest()[:12]
+    return base / "proposal_drafts" / f"{key}-{digest}.json"
 
 
 class ProposalDraftError(ValueError):
@@ -326,6 +341,72 @@ def propose_delete(
     return draft
 
 
+def propose_rename(
+    path: Path | str,
+    workspace_root: Path | str,
+    file_path: str,
+    new_path: str,
+    *,
+    summary: str = "",
+    session: str = "",
+) -> tuple[ProposalDraft, ProposalDraft]:
+    """Draft a rename as a new-file create plus a delete of the old path."""
+    root = Path(workspace_root).resolve()
+    source, source_rel = resolve_workspace_path(root, file_path)
+    if not source.is_file():
+        raise ProposalDraftError(f"file does not exist in the workspace: {source_rel}")
+    destination, dest_rel = resolve_workspace_path(root, new_path)
+    if dest_rel == source_rel:
+        raise ProposalDraftError("rename source and destination are the same path")
+    if destination.exists():
+        raise ProposalDraftError(f"file already exists in the workspace: {dest_rel}")
+    try:
+        raw = source.read_bytes()
+    except OSError as exc:
+        raise ProposalDraftError(f"could not read {source_rel}: {exc}") from exc
+    if b"\x00" in raw[:8192]:
+        raise ProposalDraftError(f"binary files are not supported: {source_rel}")
+    try:
+        original = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ProposalDraftError(f"only UTF-8 text files are supported: {source_rel}") from exc
+    if len(raw) > MAX_DRAFT_CONTENT_BYTES:
+        raise ProposalDraftError(
+            f"file exceeds the draft size limit ({MAX_DRAFT_CONTENT_BYTES} bytes): {source_rel}"
+        )
+    original_hash = sha256_text(original)
+    label = summary.strip() or f"Rename {source_rel} to {dest_rel}"
+    created = ProposalDraft(
+        file_path=dest_rel,
+        operation="create",
+        summary=label,
+        original_content="",
+        proposed_content=original,
+        original_hash=sha256_text(""),
+        proposed_hash=original_hash,
+        updated_at=time.time(),
+    )
+    removed = ProposalDraft(
+        file_path=source_rel,
+        operation="delete",
+        summary=label,
+        original_content=original,
+        proposed_content="",
+        original_hash=original_hash,
+        proposed_hash=sha256_text(""),
+        updated_at=time.time(),
+    )
+    drafts = load_drafts(path, workspace_root=root)
+    merged = [d for d in drafts if d.file_path not in {source_rel, dest_rel}]
+    merged.extend([created, removed])
+    if len(merged) > MAX_DRAFT_FILES:
+        raise ProposalDraftError(
+            f"too many drafted files ({MAX_DRAFT_FILES}); keep one task focused"
+        )
+    _write_store(path, root, sorted(merged, key=lambda d: d.file_path), session=session)
+    return created, removed
+
+
 def clear_drafts(path: Path | str) -> None:
     try:
         Path(path).unlink()
@@ -347,14 +428,76 @@ def summarize_drafts(drafts: list[ProposalDraft]) -> str:
     return "\n".join(lines)
 
 
+def _normalized_rel(value: object) -> str:
+    text = str(value or "").replace("\\", "/").strip()
+    while text.startswith("./"):
+        text = text[2:]
+    return text
+
+
 def build_proposal_envelope(
     drafts: list[ProposalDraft],
     *,
     task_id: str = "",
     rationale: str = "Proposed through the KALI proposal tools.",
+    plan: Any | None = None,
+    inspected_files: list[str] | tuple[str, ...] | None = None,
 ) -> str:
-    """Render drafts as the existing ``kali_change_proposal`` envelope."""
-    payload = {
+    """Render drafts as the existing ``kali_change_proposal`` envelope.
+
+    When an accepted plan exists, attach the plan revision, step mapping and
+    inspection evidence the scope validator requires. The model only has to
+    operate the proposal tools; the host supplies this provenance.
+    """
+    plan_id = str(getattr(plan, "plan_id", "") or "")
+    try:
+        plan_revision = int(getattr(plan, "revision", 0) or 0)
+    except (TypeError, ValueError):
+        plan_revision = 0
+    steps = list(getattr(plan, "steps", []) or []) if plan is not None else []
+    inspected = [_normalized_rel(item) for item in (inspected_files or []) if str(item).strip()]
+    if not inspected and plan is not None:
+        inspected = [
+            _normalized_rel(item)
+            for item in (getattr(plan, "files_to_inspect", []) or [])
+            if str(item).strip()
+        ]
+    inspected_set = set(inspected)
+    fallback_steps = (
+        [str(getattr(steps[0], "step_id", "") or "")]
+        if steps and getattr(steps[0], "step_id", "")
+        else []
+    )
+    files: list[dict[str, Any]] = []
+    for draft in drafts:
+        rel = _normalized_rel(draft.file_path)
+        entry: dict[str, Any] = {
+            "path": draft.file_path,
+            "explanation": draft.summary,
+            "operation": draft.operation,
+            "proposed_content": draft.proposed_content,
+        }
+        if plan_id:
+            mapped_steps: list[str] = []
+            for step in steps:
+                expected = {
+                    _normalized_rel(item)
+                    for item in (getattr(step, "expected_files", []) or [])
+                }
+                step_id = str(getattr(step, "step_id", "") or "")
+                if step_id and rel in expected:
+                    mapped_steps.append(step_id)
+            evidence = [draft.file_path] if rel in inspected_set else list(inspected[:1])
+            entry.update(
+                {
+                    "plan_id": plan_id,
+                    "plan_revision": plan_revision,
+                    "step_ids": mapped_steps or fallback_steps,
+                    "evidence": evidence,
+                }
+            )
+        files.append(entry)
+    payload: dict[str, Any] = {
         "type": "kali_change_proposal",
         "version": 1,
         "summary": (
@@ -364,14 +507,9 @@ def build_proposal_envelope(
         ),
         "rationale": rationale,
         "task_id": str(task_id or ""),
-        "files": [
-            {
-                "path": draft.file_path,
-                "explanation": draft.summary,
-                "operation": draft.operation,
-                "proposed_content": draft.proposed_content,
-            }
-            for draft in drafts
-        ],
+        "files": files,
     }
+    if plan_id:
+        payload["plan_id"] = plan_id
+        payload["plan_revision"] = plan_revision
     return json.dumps(payload, ensure_ascii=False)

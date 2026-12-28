@@ -1,10 +1,12 @@
 """Multi-tab editor container."""
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 from aura.ui.qt import (
     QApplication,
+    QBrush,
     QColor,
     QEasingCurve,
     QEvent,
@@ -28,6 +30,7 @@ from aura.ui.qt import (
     QTabBar,
     QTabWidget,
     QTextBrowser,
+    QTimer,
     QToolButton,
     QVariantAnimation,
     QVBoxLayout,
@@ -272,6 +275,32 @@ class _DepthTabBar(QTabBar):
         painter.drawEllipse(QPointF(x, y_top), 2.6, 2.6)
         painter.drawEllipse(QPointF(x, y_bottom), 2.6, 2.6)
 
+    def _paint_active_glow(self, painter: QPainter, accent: QColor, rect) -> None:
+        """Rest-state accent underglow for the selected tab."""
+        body = QRectF(rect).adjusted(1.5, 1.5, -1.5, -2.0)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for width, alpha in ((7.0, 10), (3.5, 22), (1.2, 58)):
+            halo = QColor(accent)
+            halo.setAlpha(alpha)
+            painter.setPen(QPen(halo, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.drawRoundedRect(body, 10.0, 10.0)
+
+        left = float(rect.left()) + 10.0
+        right = float(rect.right()) - 10.0
+        if right <= left:
+            return
+        grad = QLinearGradient(left, 0.0, right, 0.0)
+        clear = QColor(accent)
+        clear.setAlpha(0)
+        mid = QColor(accent)
+        mid.setAlpha(220)
+        grad.setColorAt(0.0, clear)
+        grad.setColorAt(0.5, mid)
+        grad.setColorAt(1.0, clear)
+        painter.setPen(QPen(QBrush(grad), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        y = float(rect.bottom()) - 1.0
+        painter.drawLine(QPointF(left, y), QPointF(right, y))
+
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
         super().paintEvent(event)
         tokens = active_tokens()
@@ -280,15 +309,16 @@ class _DepthTabBar(QTabBar):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if self._drag_active:
             self._paint_drop_rail(painter, accent)
-        if not self._motion_enabled or self._lift >= 0.999:
-            painter.end()
-            return
         index = self.currentIndex()
         if index < 0:
             painter.end()
             return
         rect = self.tabRect(index)
         if rect.isEmpty():
+            painter.end()
+            return
+        self._paint_active_glow(painter, accent, rect)
+        if not self._motion_enabled or self._lift >= 0.999:
             painter.end()
             return
         progress = max(0.0, min(1.0, self._lift))
@@ -435,7 +465,7 @@ class _FocusScrim(QWidget):
 
 
 class _DepthRim(QWidget):
-    """Transient accent rim around an editor group receiving a split handoff."""
+    """Accent rim around an editor group: pulses on handoff, breathes on focus."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -443,6 +473,9 @@ class _DepthRim(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._level = 0.0
         self._rest_level = 0.0
+        self._pulsing = False
+        self._breath = False
+        self._phase = 0.0
         self._anim = QVariantAnimation(self)
         self._anim.setDuration(420)
         self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -450,24 +483,18 @@ class _DepthRim(QWidget):
         self._anim.setEndValue(0.0)
         self._anim.valueChanged.connect(self._on_level)
         self._anim.finished.connect(self._on_finished)
+        self._timer = QTimer(self)
+        self._timer.setInterval(90)
+        self._timer.timeout.connect(self._tick)
         self.hide()
 
-    def _on_level(self, value) -> None:
-        self._level = max(0.0, min(1.0, float(value)))
-        self.update()
+    def _breath_level(self) -> float:
+        if not self._breath:
+            return 0.0
+        return 0.18 + 0.13 * (0.5 + 0.5 * math.sin(self._phase))
 
-    def _on_finished(self) -> None:
-        self._level = self._rest_level
-        if self._level > 0.0:
-            self.update()
-        else:
-            self.hide()
-
-    def set_rest_level(self, level: float) -> None:
-        """Hold a steady rim (used for the active Zen plane) or return to rest."""
-        self._anim.stop()
-        self._rest_level = max(0.0, min(1.0, float(level)))
-        self._level = self._rest_level
+    def _apply_level(self) -> None:
+        self._level = max(self._rest_level, self._breath_level())
         if self._level > 0.0:
             self.show()
             self.raise_()
@@ -475,8 +502,45 @@ class _DepthRim(QWidget):
         else:
             self.hide()
 
+    def _tick(self) -> None:
+        if self._pulsing:
+            return
+        self._phase += 0.17
+        self._apply_level()
+
+    def _on_level(self, value) -> None:
+        self._level = max(0.0, min(1.0, float(value)))
+        self.update()
+
+    def _on_finished(self) -> None:
+        self._pulsing = False
+        self._apply_level()
+
+    def set_rest_level(self, level: float) -> None:
+        """Hold a steady rim (used for the active Zen plane) or return to rest."""
+        self._anim.stop()
+        self._pulsing = False
+        self._rest_level = max(0.0, min(1.0, float(level)))
+        self._apply_level()
+
+    def set_active_breath(self, on: bool) -> None:
+        """Slowly breathe the rim while this group owns keyboard focus."""
+        on = bool(on)
+        if on == self._breath:
+            return
+        self._breath = on
+        if on:
+            self._timer.start()
+            if not self._pulsing:
+                self._apply_level()
+        else:
+            self._timer.stop()
+            if not self._pulsing:
+                self._apply_level()
+
     def pulse(self) -> None:
         self._anim.stop()
+        self._pulsing = True
         self._level = 1.0
         self._anim.setStartValue(1.0)
         self._anim.setEndValue(self._rest_level)
@@ -623,6 +687,16 @@ class EditorTabs(QTabWidget):
         welcome = getattr(self, "_welcome", None)
         if welcome is not None:
             welcome.set_animated(self._motion_enabled)
+        rim = getattr(self, "_depth_rim", None)
+        if rim is not None:
+            rim.set_active_breath(self._motion_enabled and bool(getattr(self, "_active_focus", False)))
+
+    def set_active_focus(self, focused: bool) -> None:
+        """Breathe the focus rim gently while this group owns keyboard focus."""
+        self._active_focus = bool(focused)
+        rim = getattr(self, "_depth_rim", None)
+        if rim is not None:
+            rim.set_active_breath(self._motion_enabled and self._active_focus)
 
     def set_ambient_enabled(self, enabled: bool) -> None:
         """Mirror the ambient-background setting on the hero stage."""

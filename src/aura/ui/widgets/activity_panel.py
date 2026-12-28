@@ -18,20 +18,23 @@ from aura.ui.qt import (
     QVBoxLayout,
     QWidget,
 )
+from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
 from aura.ui.widgets.file_icons import ui_icon
 from aura.ui.widgets.primitives import EmptyState, SectionHeader
 
 _STATE_ICONS = {
-    "run": ("activity", "#d29922"),
-    "done": ("check", "#3fb950"),
-    "fail": ("close", "#f85149"),
-    "wait": ("history", "#8b8e96"),
-    "info": ("info", "#8b8e96"),
+    "run": ("activity", "warning"),
+    "done": ("check", "success"),
+    "fail": ("close", "error"),
+    "wait": ("history", "text_muted"),
+    "info": ("info", "text_muted"),
 }
 
 
-def _state_icon(state: str):
-    name, color = _STATE_ICONS.get(state, ("info", "#8b8e96"))
+def _state_icon(state: str, tokens: dict | None = None):
+    name, key = _STATE_ICONS.get(state, ("info", "text_muted"))
+    palette = tokens or {}
+    color = str(palette.get(key) or DEFAULT_TOKENS.get(key) or "#96989f")
     return ui_icon(name, color, size=14)
 
 
@@ -117,7 +120,7 @@ class ActivityPanel(QWidget):
             label.setVisible(True)
         glyph = row.findChild(QLabel, "activityGlyph")
         if glyph is not None:
-            icon = _state_icon(state)
+            icon = _state_icon(state, self._tokens)
             if not icon.isNull():
                 glyph.setPixmap(icon.pixmap(14, 14))
         self._rows[-1] = (row, state)
@@ -146,7 +149,7 @@ class ActivityPanel(QWidget):
         glyph.setObjectName("activityGlyph")
         glyph.setFixedSize(18, 18)
         glyph.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon = _state_icon(state)
+        icon = _state_icon(state, self._tokens)
         if not icon.isNull():
             glyph.setPixmap(icon.pixmap(14, 14))
         layout.addWidget(glyph, 0, Qt.AlignmentFlag.AlignTop)

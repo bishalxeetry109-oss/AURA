@@ -17,6 +17,7 @@ from aura.ui.qt import (
     QWidget,
     Signal,
 )
+from aura.ui.theme.tokens import muted_color as _muted_color
 from aura.ui.widgets.file_icons import ui_icon
 from aura.ui.widgets.primitives import SectionHeader
 
@@ -114,7 +115,7 @@ class ContextSidebar(QWidget):
         self._key = key
         self.header.set_title(title)
         icon_name = _WORKSPACE_ICONS.get(key, "info")
-        badge_icon = ui_icon(icon_name, "#8b8e96", size=14)
+        badge_icon = ui_icon(icon_name, _muted_color(), size=14)
         if not badge_icon.isNull():
             self.icon_badge.setPixmap(badge_icon.pixmap(14, 14))
         self.subtitle.setText(subtitle)

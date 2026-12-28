@@ -15,6 +15,7 @@ from aura.ui.qt import (
     QLineEdit,
     QPushButton,
     QStackedWidget,
+    Qt,
     QUrl,
     QVBoxLayout,
     QWidget,
@@ -86,22 +87,44 @@ class PreviewPanel(QWidget):
         self.url_edit = QLineEdit()
         self.url_edit.setObjectName("searchBar")
         self.url_edit.setPlaceholderText("http://127.0.0.1:3000")
+        self.url_edit.setClearButtonEnabled(True)
         self.url_edit.returnPressed.connect(self.open_external)
+        self.url_edit.installEventFilter(self)
         card_layout.addWidget(self.url_edit, 1)
-        open_btn = QPushButton("Open in browser")
-        open_btn.setProperty("primary", True)
-        open_btn.clicked.connect(self.open_external)
-        card_layout.addWidget(open_btn)
+        self.open_button = QPushButton("Open in browser")
+        self.open_button.setProperty("primary", True)
+        self.open_button.setEnabled(False)
+        self.open_button.clicked.connect(self.open_external)
+        self.url_edit.textChanged.connect(
+            lambda text: self.open_button.setEnabled(bool(text.strip()))
+        )
+        card_layout.addWidget(self.open_button)
         body_layout.addWidget(card)
 
         body_layout.addStretch(1)
         self.stack.addWidget(web_body)
         layout.addWidget(self.stack, 1)
 
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 (Qt API)
+        url_edit = getattr(self, "url_edit", None)
+        if (
+            url_edit is not None
+            and obj is url_edit
+            and event.type() == event.Type.KeyPress
+            and event.key() == Qt.Key.Key_Escape
+        ):
+            if url_edit.text():
+                url_edit.clear()
+            return True
+        return super().eventFilter(obj, event)
+
     def _switch_mode(self, index: int) -> None:
         self.stack.setCurrentIndex(index)
         self.btn_spatial.setChecked(index == 0)
         self.btn_web.setChecked(index == 1)
+        if index == 1:
+            self.url_edit.setFocus()
+            self.url_edit.selectAll()
 
     def apply_theme(self, tokens: dict[str, Any]) -> None:
         self.spatial_map.apply_theme(tokens)
