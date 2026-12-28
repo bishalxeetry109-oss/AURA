@@ -6,14 +6,18 @@ it can sit over a table or tree viewport without disturbing selection.
 """
 from __future__ import annotations
 
+import math
 from typing import Any
 
+from aura.ui.motion import motion_allowed
 from aura.ui.qt import (
     QBrush,
     QColor,
+    QElapsedTimer,
     QLabel,
     QLinearGradient,
     QPainter,
+    QPainterPath,
     QPen,
     QPointF,
     QPolygonF,
@@ -22,10 +26,12 @@ from aura.ui.qt import (
     QSize,
     QSizePolicy,
     Qt,
+    QTimer,
     QVBoxLayout,
     QWidget,
 )
 from aura.ui.theme.tokens import active_tokens
+from aura.ui.widgets.art_assets import CRYSTAL_PRISM, art_pixmap, paint_centered_pixmap
 from aura.ui.widgets.file_icons import ui_icon
 
 _DEFAULT_AURORA = ("#4d6bff", "#8b5cf6", "#22d3ee")
@@ -58,9 +64,37 @@ class DepthEmblem(QWidget):
         self.setFixedSize(size, size)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._animated = motion_allowed()
+        self._phase = 0.0
+        self._clock = QElapsedTimer()
+        self._clock.start()
+        self._timer = QTimer(self)
+        self._timer.setInterval(45)
+        self._timer.timeout.connect(self._tick)
 
     def set_tokens(self, tokens: dict[str, Any] | None) -> None:
         self._tokens = dict(tokens or active_tokens())
+        self.update()
+
+    def set_animated(self, on: bool) -> None:
+        self._animated = bool(on)
+        if self._animated and self.isVisible():
+            self._timer.start()
+        else:
+            self._timer.stop()
+        self.update()
+
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().showEvent(event)
+        if self._animated:
+            self._timer.start()
+
+    def hideEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().hideEvent(event)
+        self._timer.stop()
+
+    def _tick(self) -> None:
+        self._phase = self._clock.elapsed() / 1000.0
         self.update()
 
     def set_icon_name(self, icon_name: str) -> None:
@@ -77,6 +111,9 @@ class DepthEmblem(QWidget):
         aurora = _aurora(self._tokens)
         r = min(w, h) * 0.335
         thickness = r * 0.28
+        phase = self._phase if self._animated else 0.0
+        bob = math.sin(phase * 1.15) * r * 0.06
+        painter.translate(0.0, bob)
 
         halo = QRadialGradient(QPointF(cx, cy), r * 2.3)
         c0 = QColor(aurora[1])
@@ -125,6 +162,24 @@ class DepthEmblem(QWidget):
         painter.setPen(QPen(QColor(255, 255, 255, 118 if not light else 180), 1.0))
         painter.drawPolygon(front)
 
+        prism = art_pixmap(CRYSTAL_PRISM)
+        if not prism.isNull():
+            painter.save()
+            clip = QPainterPath()
+            clip.addPolygon(front)
+            clip.closeSubpath()
+            painter.setClipPath(clip)
+            paint_centered_pixmap(
+                painter,
+                cx,
+                cy,
+                r * 2.6,
+                prism,
+                rotation=-8.0,
+                opacity=0.58 if not light else 0.48,
+            )
+            painter.restore()
+
         # Top-left facet catches the room light.
         facet = QPolygonF([top, left, QPointF(cx, cy)])
         facet_fill = QLinearGradient(top, QPointF(cx, cy))
@@ -133,6 +188,29 @@ class DepthEmblem(QWidget):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QBrush(facet_fill))
         painter.drawPolygon(facet)
+
+        # Slow specular glint crossing the crystal facets.
+        if self._animated:
+            glint_t = (phase * 0.22) % 1.0
+            gx = cx - r * 1.4 + glint_t * r * 2.8
+            band = QPolygonF(
+                [
+                    QPointF(gx, cy - r * 1.15),
+                    QPointF(gx + r * 0.22, cy - r * 1.15),
+                    QPointF(gx - r * 0.12, cy + r * 1.15),
+                    QPointF(gx - r * 0.34, cy + r * 1.15),
+                ]
+            )
+            sheet = QLinearGradient(QPointF(gx - r * 0.34, 0.0), QPointF(gx + r * 0.22, 0.0))
+            sheet.setColorAt(0.0, QColor(255, 255, 255, 0))
+            sheet.setColorAt(0.5, QColor(255, 255, 255, 54))
+            sheet.setColorAt(1.0, QColor(255, 255, 255, 0))
+            painter.save()
+            painter.setClipPath(clip)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(sheet))
+            painter.drawPolygon(band)
+            painter.restore()
 
         inset = r * 0.66
         icon_box = QRectF(cx - inset, cy - inset, inset * 2.0, inset * 2.0)
@@ -184,6 +262,9 @@ class DepthEmptyState(QWidget):
     def set_tokens(self, tokens: dict[str, Any] | None) -> None:
         self._tokens = dict(tokens or active_tokens())
         self.emblem.set_tokens(self._tokens)
+
+    def set_animated(self, on: bool) -> None:
+        self.emblem.set_animated(on)
 
     def set_content(self, title: str, subtitle: str = "", icon_name: str = "") -> None:
         if self.title.text() != title:

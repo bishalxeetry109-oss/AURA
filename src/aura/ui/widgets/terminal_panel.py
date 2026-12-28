@@ -184,6 +184,9 @@ class _TerminalSessionWidget(QWidget):
         self.output.setFont(font)
         self.output.setObjectName("terminalOutput")
         layout.addWidget(self.output, 1)
+        from aura.ui.widgets.scroll_edge_shade import ScrollEdgeShade
+
+        self._output_shade = ScrollEdgeShade(self.output)
         self.empty_state = DepthEmptyState(
             "terminal",
             "Terminal ready",
@@ -526,6 +529,12 @@ class TerminalPanel(QWidget):
         layout.addWidget(self._splitter, 1)
         self.new_terminal(target=self.tabs)
 
+    def set_motion_enabled(self, enabled: bool) -> None:
+        for widget in (self.tabs, self.tabs_b):
+            bar = widget.tabBar()
+            if hasattr(bar, "set_motion_enabled"):
+                bar.set_motion_enabled(enabled)
+
     def _make_tab_widget(self, object_name: str) -> QTabWidget:
         from aura.ui.widgets.editor_tabs import _DepthTabBar
 
@@ -759,6 +768,9 @@ class TerminalPanel(QWidget):
         session = tabs.widget(index)
         if not isinstance(session, _TerminalSessionWidget):
             return
+        bar = tabs.tabBar()
+        if hasattr(bar, "play_tab_close") and 0 <= index < bar.count():
+            bar.play_tab_close(bar.tabRect(index))
         session.kill_process()
         tabs.removeTab(index)
         session.deleteLater()

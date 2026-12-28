@@ -42,7 +42,8 @@ from aura.ui.qt import (
     QVBoxLayout,
     QWidget,
 )
-from aura.ui.theme.tokens import active_tokens
+from aura.ui.theme.tokens import active_theme_name, active_tokens
+from aura.ui.widgets.art_assets import room_art_for
 from aura.ui.widgets.file_icons import ui_icon
 from aura.ui.widgets.sidebar_3d import (
     is_light_tokens,
@@ -272,6 +273,11 @@ class GradientTextLabel(QLabel):
         self._tokens = dict(tokens or {})
         self._align = align
         self._glow = QColor(255, 255, 255, 0)
+        self._animated = False
+        self._phase = 0.0
+        self._shimmer_timer = QTimer(self)
+        self._shimmer_timer.setInterval(80)
+        self._shimmer_timer.timeout.connect(self._tick_shimmer)
         font = QFont("Plus Jakarta Sans")
         font.setPixelSize(pixel_size)
         font.setWeight(QFont.Weight.DemiBold)
@@ -287,6 +293,29 @@ class GradientTextLabel(QLabel):
     def set_glow(self, color: QColor | None) -> None:
         self._glow = QColor(color) if color is not None else QColor(255, 255, 255, 0)
         self.update()
+
+    def set_animated(self, on: bool) -> None:
+        """Let a slow specular highlight drift across the gradient fill."""
+        self._animated = bool(on)
+        if self._animated and self.isVisible():
+            self._shimmer_timer.start()
+        else:
+            self._shimmer_timer.stop()
+            self._phase = 0.0
+        self.update()
+
+    def _tick_shimmer(self) -> None:
+        self._phase += 0.09
+        self.update()
+
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().showEvent(event)
+        if self._animated:
+            self._shimmer_timer.start()
+
+    def hideEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().hideEvent(event)
+        self._shimmer_timer.stop()
 
     def setText(self, text: str) -> None:  # noqa: N802 (Qt API)
         super().setText(text)
@@ -390,6 +419,9 @@ class GradientTextLabel(QLabel):
                 gradient.setColorAt(0.0, QColor("#ffffff"))
                 gradient.setColorAt(0.52, mix(base, accent_soft, 0.55))
                 gradient.setColorAt(1.0, mix(accent_soft, qcolor(aurora[2]), 0.62))
+            if self._animated:
+                spot = 0.5 + 0.34 * math.sin(self._phase)
+                gradient.setColorAt(spot, QColor("#ffffff") if not light else mix(accent_soft, QColor("#ffffff"), 0.55))
             painter.setPen(QPen(QBrush(gradient), 1.0))
             baseline = top + index * line_h + metrics.ascent()
             painter.drawText(QPointF(start_x, baseline), line)
@@ -419,6 +451,11 @@ class DepthButton(QPushButton):
         self._hover = 0.0
         self._press = 0.0
         self._sheen: float | None = None
+        self._pulse = False
+        self._phase = 0.0
+        self._pulse_timer = QTimer(self)
+        self._pulse_timer.setInterval(66)
+        self._pulse_timer.timeout.connect(self._tick_pulse)
         self._hover_anim = QVariantAnimation(self)
         self._hover_anim.setDuration(160)
         self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -441,6 +478,32 @@ class DepthButton(QPushButton):
         self._variant = "primary" if variant == "primary" else "secondary"
         self.update()
 
+    def set_pulse(self, on: bool) -> None:
+        """Slowly glow the button to invite the primary action."""
+        on = bool(on)
+        if on == self._pulse:
+            return
+        self._pulse = on
+        if on and self._animated and self.isVisible():
+            self._pulse_timer.start()
+        else:
+            self._pulse_timer.stop()
+            self._phase = 0.0
+        self.update()
+
+    def _tick_pulse(self) -> None:
+        self._phase += 0.12
+        self.update()
+
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().showEvent(event)
+        if self._pulse and self._animated:
+            self._pulse_timer.start()
+
+    def hideEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().hideEvent(event)
+        self._pulse_timer.stop()
+
     def set_tokens(self, tokens: dict[str, Any] | None) -> None:
         self._tokens = dict(tokens or {})
         self.update()
@@ -451,10 +514,13 @@ class DepthButton(QPushButton):
             self._hover_anim.stop()
             self._press_anim.stop()
             self._sheen_anim.stop()
+            self._pulse_timer.stop()
             self._hover = 0.0
             self._press = 0.0
             self._sheen = None
             self.update()
+        elif self._pulse and self.isVisible():
+            self._pulse_timer.start()
 
     def _on_hover(self, value) -> None:
         self._hover = max(0.0, min(1.0, float(value)))
@@ -541,6 +607,17 @@ class DepthButton(QPushButton):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(with_alpha(shadow, alpha))
             painter.drawRoundedRect(body.translated(0.0, spread + lift * 0.4), radius, radius)
+        if self._pulse and enabled and primary:
+            beat = 0.5 + 0.5 * math.sin(self._phase * 1.9)
+            glow = QColor(accent_soft)
+            glow.setAlphaF(0.16 + 0.20 * beat)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(glow, 1.8 + 1.4 * beat))
+            painter.drawRoundedRect(
+                body.adjusted(-1.5 - beat * 2.0, -1.5 - beat * 2.0, 1.5 + beat * 2.0, 1.5 + beat * 2.0),
+                radius + 2.0,
+                radius + 2.0,
+            )
 
         if primary:
             top = mix(accent_soft, QColor("#ffffff"), 0.16 if not light else 0.05)
@@ -774,6 +851,33 @@ class PageHeader(QWidget):
         path = rounded_path(body, 18.0)
         painter.setClipPath(path)
 
+        # Cinematic room plate: generated 3D artwork drifting inside the
+        # clipped header glass, following the pointer on a shallow parallax.
+        plate = room_art_for(active_theme_name())
+        if not plate.isNull():
+            span_w = body.width() * 1.10
+            span_h = body.height() * 1.16
+            plate_ratio = plate.width() / max(1.0, plate.height())
+            box_ratio = span_w / max(1.0, span_h)
+            if plate_ratio > box_ratio:
+                draw_h = span_h
+                draw_w = draw_h * plate_ratio
+            else:
+                draw_w = span_w
+                draw_h = draw_w / plate_ratio
+            drift_x = math.sin(phase * 0.12) * body.width() * 0.012 + self._px * body.width() * 0.016
+            drift_y = math.cos(phase * 0.09) * body.height() * 0.06 + self._py * body.height() * 0.10
+            dx = body.left() + (body.width() - draw_w) / 2.0 + drift_x
+            dy = body.top() + (body.height() - draw_h) / 2.0 + drift_y
+            painter.save()
+            painter.setOpacity(0.40 if not light else 0.34)
+            painter.drawPixmap(
+                QRectF(dx, dy, draw_w, draw_h),
+                plate,
+                QRectF(plate.rect()),
+            )
+            painter.restore()
+
         # Aurora wash: violet behind the emblem, cyan veil on the right.
         glow_c = QPointF(body.left() + body.height() * 0.62, body.center().y())
         wash = QRadialGradient(glow_c, body.height() * 1.5)
@@ -874,6 +978,7 @@ class GlassSection(QFrame):
         self._motion = True
         self._hover = 0.0
         self._sheen: float | None = None
+        self._spot = (0.5, 0.25)
         self._hover_anim = QVariantAnimation(self)
         self._hover_anim.setDuration(170)
         self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -956,6 +1061,15 @@ class GlassSection(QFrame):
         et = event.type()
         if et == QEvent.Type.Enter:
             self._set_hover(True)
+        elif et == QEvent.Type.MouseMove:
+            try:
+                pos = self.mapFromGlobal(event.globalPosition().toPoint())
+                w = max(1, self.width())
+                h = max(1, self.height())
+                self._spot = (max(0.0, min(1.0, pos.x() / w)), max(0.0, min(1.0, pos.y() / h)))
+                self.update()
+            except Exception:
+                pass
         elif et == QEvent.Type.Leave:
             if not self.rect().contains(self.mapFromGlobal(QCursor.pos())):
                 self._set_hover(False)
@@ -1011,6 +1125,25 @@ class GlassSection(QFrame):
         shine.setColorAt(0.0, _tint(aurora[1], int((30 if not light else 18) + 26 * self._hover)))
         shine.setColorAt(1.0, _tint(aurora[1], 0))
         painter.fillRect(body, QBrush(shine))
+
+        # Cursor-tracked specular: a soft glass highlight that follows hover.
+        if self._hover > 0.01:
+            sx = body.left() + self._spot[0] * body.width()
+            sy = body.top() + self._spot[1] * body.height()
+            spot_r = max(120.0, min(body.width(), body.height()) * 0.85)
+            spot = QRadialGradient(QPointF(sx, sy), spot_r)
+            core = 255 if light else 236
+            tint_c = QColor(aurora[2] if not light else aurora[1])
+            mix_c = QColor(
+                int(tint_c.red() * 0.45 + core * 0.55),
+                int(tint_c.green() * 0.45 + core * 0.55),
+                int(tint_c.blue() * 0.45 + core * 0.55),
+            )
+            mix_c.setAlpha(int((34 if light else 46) * self._hover))
+            spot.setColorAt(0.0, mix_c)
+            spot.setColorAt(0.45, _tint(aurora[2], int(18 * self._hover)))
+            spot.setColorAt(1.0, _tint(aurora[2], 0))
+            painter.fillRect(body, QBrush(spot))
         painter.restore()
         painter.end()
 
@@ -1326,6 +1459,54 @@ class GlassListDelegate(QStyledItemDelegate):
             elided,
         )
         painter.restore()
+
+
+class HistoryShelf(QFrame):
+    """Lit glass tray that holds the session cards as a physical shelf."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("historyShelf")
+        self._tokens: dict = {}
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+    def set_tokens(self, tokens: dict | None) -> None:
+        self._tokens = dict(tokens or {})
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        tokens = self._tokens or active_tokens()
+        rect = QRectF(self.rect()).adjusted(2.0, 2.0, -2.0, -2.0)
+        if rect.width() <= 8.0 or rect.height() <= 8.0:
+            painter.end()
+            return
+        body = paint_glass_slab(
+            painter,
+            rect,
+            tokens,
+            radius=18.0,
+            lift=0.0,
+            active=False,
+            glow=0.06,
+        )
+        aurora = _aurora(tokens)
+        accent = qcolor(tokens.get("accent"), aurora[1])
+        light = is_light_tokens(tokens)
+        # Reflective shelf lip: a quiet accent wash along the front edge.
+        grad = QLinearGradient(body.left(), body.bottom() - 18.0, body.left(), body.bottom())
+        grad.setColorAt(0.0, QColor(accent.red(), accent.green(), accent.blue(), 0))
+        grad.setColorAt(1.0, QColor(accent.red(), accent.green(), accent.blue(), 24 if light else 32))
+        painter.save()
+        clip = QPainterPath()
+        clip.addRoundedRect(body, 18.0, 18.0)
+        painter.setClipPath(clip)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(grad)
+        painter.drawRect(QRectF(body.left(), body.bottom() - 18.0, body.width(), 18.0))
+        painter.restore()
+        painter.end()
 
 
 class SessionCardDelegate(QStyledItemDelegate):

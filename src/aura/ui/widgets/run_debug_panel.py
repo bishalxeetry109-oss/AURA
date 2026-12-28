@@ -21,6 +21,7 @@ from aura.ui.qt import (
     Signal,
 )
 from aura.ui.widgets.file_icons import ui_icon
+from aura.ui.widgets.sidebar_3d import CompactRowDelegate
 
 
 class _DebugSection(QWidget):
@@ -261,6 +262,8 @@ class RunDebugPanel(QWidget):
         widget = QListWidget(self)
         widget.setObjectName(object_name)
         widget.setIconSize(QSize(14, 14))
+        widget.setMouseTracking(True)
+        widget.setItemDelegate(CompactRowDelegate(widget))
         widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         widget.setMaximumHeight(96)

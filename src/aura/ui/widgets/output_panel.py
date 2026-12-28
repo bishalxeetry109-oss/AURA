@@ -63,6 +63,9 @@ class OutputPanel(QWidget):
         font.setStyleHint(QFont.StyleHint.Monospace)
         self.output.setFont(font)
         self.output.setObjectName("outputLog")
+        from aura.ui.widgets.scroll_edge_shade import ScrollEdgeShade
+
+        self._output_shade = ScrollEdgeShade(self.output)
         self.tabs.addTab(self.output, "Output")
         self._channel_lines["Output"] = []
         self._channel_widgets["Output"] = self.output

@@ -15,6 +15,7 @@ from aura.ui.qt import (
     QWidget,
     Signal,
 )
+from aura.ui.widgets.sidebar_3d import CompactRowDelegate
 
 
 class ShortcutCaptureEdit(QLineEdit):
@@ -90,6 +91,8 @@ class KeybindingsDialog(QDialog):
 
         self.tree = QTreeWidget(self)
         self.tree.setObjectName("keybindingsTree")
+        self.tree.setMouseTracking(True)
+        self.tree.setItemDelegate(CompactRowDelegate(self.tree))
         self.tree.setColumnCount(2)
         self.tree.setHeaderLabels(["Command", "Keybinding"])
         self.tree.setRootIsDecorated(False)

@@ -5,21 +5,27 @@ from aura.ui.motion import animate_property, fade_in, fade_window, motion_allowe
 from aura.ui.qt import (
     QColor,
     QDialog,
+    QEasingCurve,
     QFrame,
     QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
+    QPainter,
     QPushButton,
+    QRectF,
     QScrollArea,
     Qt,
     QTimer,
     QToolButton,
+    QVariantAnimation,
     QVBoxLayout,
     QWidget,
     Signal,
 )
 from aura.ui.theme.tokens import active_tokens
+from aura.ui.widgets.depth_empty import DepthEmptyState
 from aura.ui.widgets.file_icons import ui_icon
+from aura.ui.widgets.sidebar_3d import paint_glass_slab
 
 _KIND_ICONS = {
     "info": ("info", "accent"),
@@ -51,6 +57,14 @@ class NotificationToast(QFrame):
         elev.setOffset(0, 8)
         elev.setColor(QColor(0, 0, 0, 140))
         self.setGraphicsEffect(elev)
+        self._elev = elev
+        self._timeout_ms = int(timeout_ms)
+        self._closing = False
+        self._hover = 0.0
+        self._hover_anim = QVariantAnimation(self)
+        self._hover_anim.setDuration(150)
+        self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._hover_anim.valueChanged.connect(self._on_hover_value)
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(10, 8, 6, 8)
@@ -96,10 +110,122 @@ class NotificationToast(QFrame):
             self._timer.timeout.connect(self.dismiss)
             self._timer.start(timeout_ms)
 
-    def dismiss(self) -> None:
+    def _on_hover_value(self, value) -> None:
+        hover = max(0.0, min(1.0, float(value)))
+        self._hover = hover
+        self._elev.setBlurRadius(28.0 + 10.0 * hover)
+        self._elev.setOffset(0.0, 8.0 + 3.0 * hover)
+
+    def _animate_hover(self, target: float) -> None:
+        self._hover_anim.stop()
+        if not motion_allowed():
+            self._on_hover_value(target)
+            return
+        self._hover_anim.setStartValue(self._hover)
+        self._hover_anim.setEndValue(target)
+        self._hover_anim.start()
+
+    def pause_for_hover(self) -> None:
         self._timer.stop()
+        self._animate_hover(1.0)
+
+    def resume_after_hover(self) -> None:
+        self._animate_hover(0.0)
+        if self._timeout_ms > 0 and not self._closing:
+            self._timer.start(self._timeout_ms)
+
+    def enterEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        self.pause_for_hover()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        self.resume_after_hover()
+        super().leaveEvent(event)
+
+    def dismiss(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        self._timer.stop()
+        self._hover_anim.stop()
+        start = int(self.height())
+        if motion_allowed() and self.isVisible() and start > 8:
+            self.setMinimumHeight(0)
+            self.setMaximumHeight(start)
+            anim = QVariantAnimation(self)
+            anim.setDuration(170)
+            anim.setStartValue(float(start))
+            anim.setEndValue(0.0)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            anim.valueChanged.connect(self._on_close_step)
+            anim.finished.connect(self._finish_dismiss)
+            self._close_anim = anim
+            anim.start()
+            return
+        self._finish_dismiss()
+
+    def _on_close_step(self, value) -> None:
+        try:
+            self.setMaximumHeight(max(0, int(round(float(value)))))
+        except RuntimeError:
+            pass
+
+    def _finish_dismiss(self) -> None:
         self.closed.emit(self)
         self.deleteLater()
+
+
+class _NotificationCard(QFrame):
+    """Notification item painted as a raised glass slab with hover lift."""
+
+    def __init__(self, kind: str = "info", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._kind = kind
+        self._hovered = False
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
+
+    def enterEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        tokens = active_tokens()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(self.rect()).adjusted(2.0, 2.0, -2.0, -3.0)
+        if rect.width() <= 8.0 or rect.height() <= 8.0:
+            painter.end()
+            return
+        _, tone = _KIND_ICONS.get(self._kind, _KIND_ICONS["info"])
+        accent = str(tokens.get(tone) or tokens.get("accent") or tokens.get("accent_soft") or "")
+        body = paint_glass_slab(
+            painter,
+            rect,
+            tokens,
+            radius=13.0,
+            lift=0.8 if self._hovered else 0.0,
+            active=False,
+            sheen=0.42 if self._hovered else None,
+            accent=accent,
+        )
+        if accent and body.width() > 12.0:
+            pillar = QColor(accent)
+            pillar.setAlphaF(0.95 if self._hovered else 0.72)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(pillar)
+            painter.drawRoundedRect(
+                QRectF(body.left() + 1.5, body.top() + 8.0, 2.4, max(4.0, body.height() - 16.0)),
+                1.2,
+                1.2,
+            )
+        painter.end()
 
 
 class NotificationCenter(QDialog):
@@ -142,7 +268,15 @@ class NotificationCenter(QDialog):
         self._list_layout = QVBoxLayout(self._host)
         self._list_layout.setContentsMargins(0, 0, 0, 0)
         self._list_layout.setSpacing(6)
+        self._empty_state = DepthEmptyState(
+            "bell",
+            "All clear",
+            "New agent and workspace notifications will appear here.",
+            parent=self._host,
+        )
+        self._list_layout.addWidget(self._empty_state)
         self._list_layout.addStretch(1)
+        self._row_widgets: list[QWidget] = []
         self._scroll.setWidget(self._host)
         outer.addWidget(self._scroll, 1)
 
@@ -162,9 +296,16 @@ class NotificationCenter(QDialog):
         outer.addWidget(footer_bar)
 
         self.set_entries(entries or [])
+        from aura.ui.widgets.living_chrome import attach_pointer_light
+
+        self.pointer_light = attach_pointer_light(self, active_tokens())
+        self.pointer_light.raise_()
 
     def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
         super().showEvent(event)
+        self.pointer_light.set_tokens(active_tokens())
+        self.pointer_light.follow_host()
+        self.pointer_light.raise_()
         parent = self.parentWidget()
         config_service = getattr(getattr(parent, "state", None), "config_service", None)
         if motion_allowed(config_service):
@@ -172,24 +313,24 @@ class NotificationCenter(QDialog):
 
     def set_entries(self, entries: list[dict]) -> None:
         self._entries = list(entries)
-        while self._list_layout.count() > 1:
-            item = self._list_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.deleteLater()
+        for widget in self._row_widgets:
+            self._list_layout.removeWidget(widget)
+            widget.deleteLater()
+        self._row_widgets.clear()
         for entry in self._entries:
-            self._list_layout.insertWidget(
-                self._list_layout.count() - 1, self._build_row(entry)
-            )
+            row = self._build_row(entry)
+            self._list_layout.insertWidget(self._list_layout.count() - 1, row)
+            self._row_widgets.append(row)
         count = len(self._entries)
+        self._empty_state.setVisible(count == 0)
         self.count_label.setText(f"{count} item{'s' if count != 1 else ''}" if count else "")
         self.empty_label.setVisible(count == 0)
         self.clear_button.setEnabled(count > 0)
 
     def _build_row(self, entry: dict) -> QWidget:
-        card = QFrame(self._host)
-        card.setObjectName("notificationCenterItem")
         kind = str(entry.get("kind") or "info")
+        card = _NotificationCard(kind, self._host)
+        card.setObjectName("notificationCenterItem")
         card.setProperty("kind", kind)
         lay = QHBoxLayout(card)
         lay.setContentsMargins(8, 6, 6, 6)
@@ -247,6 +388,13 @@ class NotificationCenter(QDialog):
 class ToastStack(QWidget):
     """Bottom-right stack of up to four active toasts."""
 
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().showEvent(event)
+        light = getattr(self, "pointer_light", None)
+        if light is not None:
+            light.set_tokens(active_tokens())
+            light.follow_host()
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("toastStack")
@@ -254,6 +402,9 @@ class ToastStack(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(8)
+        from aura.ui.widgets.living_chrome import attach_pointer_light
+
+        self.pointer_light = attach_pointer_light(self)
         self.hide()
 
     def push(
@@ -274,6 +425,10 @@ class ToastStack(QWidget):
         self._toasts.append(toast)
         self.show()
         self.raise_()
+        light = getattr(self, "pointer_light", None)
+        if light is not None:
+            light.set_tokens(active_tokens())
+            light.follow_host()
         self.reposition()
         parent = self.parentWidget()
         config_service = getattr(getattr(parent, "state", None), "config_service", None)

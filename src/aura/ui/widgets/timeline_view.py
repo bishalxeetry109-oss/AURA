@@ -19,6 +19,10 @@ from aura.ui.qt import (
     Signal,
 )
 from aura.ui.widgets.diff_view import DiffView
+from aura.ui.widgets.living_chrome import attach_pointer_light
+from aura.ui.widgets.sidebar_3d import CompactRowDelegate
+
+_TimelineItemDelegate = CompactRowDelegate
 
 
 def _format_when(timestamp: float) -> str:
@@ -68,13 +72,20 @@ class TimelineView(QWidget):
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.list.setIconSize(QSize(14, 14))
+        self.list.setMouseTracking(True)
+        self.list.setItemDelegate(_TimelineItemDelegate(self.list))
         self.list.itemClicked.connect(self._on_item_clicked)
         self.list.itemActivated.connect(self._on_item_clicked)
         lay.addWidget(self.list)
         self.setVisible(False)
 
     def _toggle_collapsed(self) -> None:
-        self._collapsed = not self._collapsed
+        collapsed = not self._collapsed
+        if collapsed:
+            from aura.ui.widgets.section_motion import play_collapse_ghost
+
+            play_collapse_ghost(self.parentWidget() or self.window(), self.list)
+        self._collapsed = collapsed
         self.list.setVisible(not self._collapsed)
         self._refresh_header()
 
@@ -153,6 +164,7 @@ class VersionDiffDialog(QDialog):
         labels.setObjectName("timelineDiffLabels")
         header_lay.addWidget(labels)
         layout.addWidget(header_card)
+        self._header_light = attach_pointer_light(header_card)
 
         diff = DiffView(self)
         diff.setObjectName("timelineDiffView")

@@ -30,8 +30,10 @@ DEPTH_MATERIALS: dict[str, DepthMaterial] = {
     "aurora": DepthMaterial(10, 14, 1.00, "#33e1ff", 0.44, 0.92),
     "kali": DepthMaterial(8, 13, 1.00, "#26d9c8", 0.42, 0.88),
     "nord": DepthMaterial(9, 12, 0.94, "#88c0d0", 0.36, 0.82),
+    "obsidian": DepthMaterial(8, 13, 0.96, "#e5b567", 0.42, 0.94),
     "light": DepthMaterial(9, 12, 0.86, "#2d3a66", 0.10, 0.94),
     "solar": DepthMaterial(9, 12, 0.84, "#b98a4a", 0.12, 0.92),
+    "sakura": DepthMaterial(9, 12, 0.85, "#d98aa4", 0.11, 0.93),
 }
 
 
@@ -82,6 +84,14 @@ MOTION_MATERIALS: dict[str, dict[str, float]] = {
         "shadow": 0.58,
         "motion_scale": 0.92,
     },
+    "sakura": {
+        "sweep_period": 13.0,
+        "sweep_share": 0.33,
+        "hairline_period": 8.8,
+        "specular": 0.90,
+        "shadow": 0.56,
+        "motion_scale": 0.93,
+    },
     "cyber": {
         "sweep_period": 6.5,
         "sweep_share": 0.45,
@@ -114,6 +124,14 @@ MOTION_MATERIALS: dict[str, dict[str, float]] = {
         "shadow": 0.88,
         "motion_scale": 0.92,
     },
+    "obsidian": {
+        "sweep_period": 12.0,
+        "sweep_share": 0.34,
+        "hairline_period": 8.0,
+        "specular": 1.05,
+        "shadow": 1.02,
+        "motion_scale": 0.94,
+    },
 }
 
 
@@ -139,8 +157,10 @@ VOLUMETRIC_MATERIALS: dict[str, dict[str, float]] = {
     "aurora": {"pane_alpha": 1.15, "pane_speed": 1.05, "pane_count": 7},
     "kali": {"pane_alpha": 1.00, "pane_speed": 1.10, "pane_count": 6},
     "nord": {"pane_alpha": 0.86, "pane_speed": 0.90, "pane_count": 6},
+    "obsidian": {"pane_alpha": 0.95, "pane_speed": 0.92, "pane_count": 6},
     "light": {"pane_alpha": 0.86, "pane_speed": 0.85, "pane_count": 6},
     "solar": {"pane_alpha": 0.86, "pane_speed": 0.90, "pane_count": 5},
+    "sakura": {"pane_alpha": 0.86, "pane_speed": 0.88, "pane_count": 5},
 }
 
 
@@ -148,6 +168,37 @@ def volumetric_for(theme: str | None) -> dict[str, float]:
     """Return the volumetric pane pack for a theme, merged over the defaults."""
     material = dict(DEFAULT_VOLUMETRIC)
     override = VOLUMETRIC_MATERIALS.get(str(theme or "").lower())
+    if override:
+        material.update(override)
+    return material
+
+
+DEFAULT_FOREGROUND: dict[str, float] = {
+    "mote_alpha": 1.0,  # multiplier on the near-camera bokeh strength
+    "glint_rate": 1.0,  # multiplier on glint twinkle + drift cadence
+    "shaft_alpha": 1.0,  # multiplier on foreground light shafts
+    "shaft_angle": 1.0,  # multiplier on shaft angle + pointer lean
+    "parallax": 1.0,  # multiplier on the foreground parallax travel
+}
+
+FOREGROUND_MATERIALS: dict[str, dict[str, float]] = {
+    "dark": {"mote_alpha": 1.00, "glint_rate": 1.00, "shaft_alpha": 1.00, "shaft_angle": 1.00, "parallax": 1.00},
+    "aurora": {"mote_alpha": 1.10, "glint_rate": 1.05, "shaft_alpha": 1.10, "shaft_angle": 1.05, "parallax": 1.05},
+    "cyber": {"mote_alpha": 1.20, "glint_rate": 1.90, "shaft_alpha": 1.35, "shaft_angle": 1.30, "parallax": 1.15},
+    "kali": {"mote_alpha": 1.05, "glint_rate": 1.10, "shaft_alpha": 1.05, "shaft_angle": 1.05, "parallax": 1.05},
+    "obsidian": {"mote_alpha": 0.95, "glint_rate": 0.80, "shaft_alpha": 0.95, "shaft_angle": 0.95, "parallax": 0.95},
+    "nord": {"mote_alpha": 0.85, "glint_rate": 0.75, "shaft_alpha": 0.80, "shaft_angle": 0.90, "parallax": 0.90},
+    "cursor": {"mote_alpha": 0.70, "glint_rate": 0.45, "shaft_alpha": 0.65, "shaft_angle": 0.70, "parallax": 0.85},
+    "light": {"mote_alpha": 0.90, "glint_rate": 0.85, "shaft_alpha": 0.85, "shaft_angle": 0.85, "parallax": 0.92},
+    "solar": {"mote_alpha": 0.88, "glint_rate": 0.80, "shaft_alpha": 0.82, "shaft_angle": 0.85, "parallax": 0.90},
+    "sakura": {"mote_alpha": 0.90, "glint_rate": 0.85, "shaft_alpha": 0.84, "shaft_angle": 0.86, "parallax": 0.90},
+}
+
+
+def foreground_for(theme: str | None) -> dict[str, float]:
+    """Return the foreground atmosphere pack for a theme, merged over defaults."""
+    material = dict(DEFAULT_FOREGROUND)
+    override = FOREGROUND_MATERIALS.get(str(theme or "").lower())
     if override:
         material.update(override)
     return material

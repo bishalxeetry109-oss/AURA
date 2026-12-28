@@ -29,6 +29,7 @@ from aura.ui.qt import (
 )
 from aura.ui.widgets.depth_empty import DepthEmptyState
 from aura.ui.widgets.primitives import SectionHeader
+from aura.ui.widgets.sidebar_3d import CompactRowDelegate
 
 
 class AutomationPanel(QWidget):
@@ -82,6 +83,8 @@ class AutomationPanel(QWidget):
         left_layout.setSpacing(10)
         left_layout.addWidget(SectionHeader("Workflows"))
         self.workflow_list = QListWidget()
+        self.workflow_list.setMouseTracking(True)
+        self.workflow_list.setItemDelegate(CompactRowDelegate(self.workflow_list))
         self.workflow_list.currentItemChanged.connect(self._on_select)
         left_layout.addWidget(self.workflow_list, 1)
         self.workflow_empty = DepthEmptyState(

@@ -99,4 +99,41 @@ QListWidget#historyList::item:selected {{
 QPushButton#historyToolButton:hover {{
     border-color: {t["accent"]};
 }}
+QTableWidget#historyShelf {{
+    background: transparent;
+    border: none;
+    outline: none;
+    padding: 0;
+    selection-background-color: transparent;
+    alternate-background-color: transparent;
+}}
+QTableWidget#historyShelf::item {{
+    background: transparent;
+    border: none;
+    padding: 0 14px;
+    color: {t["text"]};
+    font-size: 10pt;
+}}
+QTableWidget#historyShelf::item:hover,
+QTableWidget#historyShelf::item:selected {{
+    background: transparent;
+    color: {t["text"]};
+}}
+QTableWidget#historyShelf QHeaderView {{
+    background: transparent;
+    border: none;
+}}
+QTableWidget#historyShelf QHeaderView::section {{
+    background: transparent;
+    color: {t["text_muted"]};
+    border: none;
+    border-bottom: 1px solid {t["border"]};
+    padding: 8px 14px;
+    font-size: 9pt;
+    font-weight: 600;
+}}
+QTableWidget#historyShelf QTableCornerButton::section {{
+    background: transparent;
+    border: none;
+}}
 """

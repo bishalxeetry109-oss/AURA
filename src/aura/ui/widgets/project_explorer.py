@@ -454,6 +454,9 @@ class ProjectExplorer(QWidget):
         self.tree.clicked.connect(self._on_clicked)
         self.tree.setExpandsOnDoubleClick(True)
         layout.addWidget(self.tree, 1)
+        from aura.ui.widgets.scroll_edge_shade import ScrollEdgeShade
+
+        self._scroll_shade = ScrollEdgeShade(self.tree)
         self.filter_empty = DepthEmptyState(
             "search",
             "No matching files",
@@ -482,6 +485,7 @@ class ProjectExplorer(QWidget):
             align=Qt.AlignmentFlag.AlignHCenter,
         )
         empty_title.setObjectName("explorerEmptyTitle")
+        self.empty_title = empty_title
         empty_layout.addWidget(empty_title, 0, Qt.AlignmentFlag.AlignHCenter)
         empty_hint = QLabel("Open a folder or create a new project to browse its files here.")
         empty_hint.setObjectName("explorerEmptyHint")
@@ -491,6 +495,7 @@ class ProjectExplorer(QWidget):
         open_btn = DepthButton("Open Project…", variant="primary")
         open_btn.setObjectName("explorerEmptyButton")
         open_btn.setProperty("primary", True)
+        open_btn.set_pulse(True)
         open_btn.clicked.connect(self.project_open_requested.emit)
         empty_layout.addWidget(open_btn, 0, Qt.AlignmentFlag.AlignHCenter)
         create_btn = DepthButton("New Project…", variant="secondary")
@@ -651,6 +656,9 @@ class ProjectExplorer(QWidget):
             emblem.set_animated(bool(enabled))
         for button in getattr(self, "_empty_buttons", ()):
             button.set_animated(bool(enabled))
+        title = getattr(self, "empty_title", None)
+        if title is not None:
+            title.set_animated(bool(enabled))
 
     def reveal_path(self, path: str) -> None:
         """Expand and select a workspace path in the tree (e.g. active editor file)."""

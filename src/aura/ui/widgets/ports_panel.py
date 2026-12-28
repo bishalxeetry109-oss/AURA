@@ -18,6 +18,7 @@ from aura.ui.qt import (
     QWidget,
 )
 from aura.ui.widgets.depth_empty import DepthEmptyState
+from aura.ui.widgets.sidebar_3d import CompactRowDelegate
 
 
 class PortsPanel(QWidget):
@@ -45,6 +46,8 @@ class PortsPanel(QWidget):
 
         self.tree = QTreeWidget(self)
         self.tree.setObjectName("portsTree")
+        self.tree.setMouseTracking(True)
+        self.tree.setItemDelegate(CompactRowDelegate(self.tree))
         self.tree.setColumnCount(4)
         self.tree.setHeaderLabels(["Port", "Process", "Address", "PID"])
         self.tree.setRootIsDecorated(False)

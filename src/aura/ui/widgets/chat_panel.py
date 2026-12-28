@@ -48,9 +48,10 @@ from aura.ui.qt import (
     QApplication,
     QDesktopServices,
     QEvent,
-    QInputDialog,
+    QInputDialog,  # noqa: F401 - patch point for callers
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSize,
@@ -109,6 +110,7 @@ from aura.ui.widgets.chat_panel_plans import ChatPanelPlanMixin
 from aura.ui.widgets.chat_panel_proposals import ChatPanelProposalMixin
 from aura.ui.widgets.chat_panel_recovery import ChatPanelRecoveryMixin
 from aura.ui.widgets.chat_panel_selection import ChatPanelSelectionMixin
+from aura.ui.widgets.chat_panel_session_store import ChatPanelSessionStoreMixin
 from aura.ui.widgets.chat_panel_sessions import ChatPanelSessionRegistryMixin
 from aura.ui.widgets.chat_panel_ui import (
     SLASH_COMMANDS,  # noqa: F401 - re-exported for callers
@@ -149,6 +151,7 @@ class ChatPanel(
     ChatPanelCoordinationMixin,
     ChatPanelRecoveryMixin,
     ChatPanelSessionRegistryMixin,
+    ChatPanelSessionStoreMixin,
     ChatPanelPlanMixin,
     ChatPanelProposalMixin,
     ChatPanelChangeSetMixin,
@@ -383,6 +386,14 @@ class ChatPanel(
                 and not isinstance(obj, (QTextEdit, QPlainTextEdit, QLineEdit))
             ):
                 self.exit_message_selection()
+                return True
+            if (
+                inside_panel
+                and event.key() == Qt.Key.Key_Escape
+                and self.is_running()
+                and not isinstance(obj, (QTextEdit, QPlainTextEdit, QLineEdit))
+            ):
+                self.cancel()
                 return True
             if inside_panel and ctrl_only and event.key() == Qt.Key.Key_F:
                 self.show_chat_find()
@@ -851,54 +862,6 @@ class ChatPanel(
         self._rebuild_kilo_session_menu_items(records, selected_id)
         self._sync_kilo_session_actions()
 
-    @Slot(int)
-    def _draft_key(self) -> str:
-        return str(
-            getattr(self, "_ide_session_id", "") or getattr(self, "_kilo_session_id", "") or ""
-        )
-
-    def _stash_composer_draft(self) -> None:
-        """Keep unsent composer text for the current chat before switching."""
-        key = self._draft_key()
-        if not key or not hasattr(self, "input"):
-            return
-        drafts = getattr(self, "_composer_drafts", None)
-        if drafts is None:
-            drafts = {}
-            self._composer_drafts = drafts
-        text = self.input.toPlainText()
-        if text.strip():
-            drafts[key] = text
-        else:
-            drafts.pop(key, None)
-
-    def _restore_composer_draft(self) -> None:
-        """Restore an unsent draft when returning to a chat."""
-        key = self._draft_key()
-        drafts = getattr(self, "_composer_drafts", {})
-        if key and key in drafts and hasattr(self, "input"):
-            self.input.setPlainText(drafts[key])
-
-    def _on_kilo_session_selected(self, index: int) -> None:
-        if index < 0:
-            return
-        session_id = str(self.kilo_session_combo.itemData(index) or "")
-        root = self.state.workspace.root
-        self._stash_composer_draft()
-        if not session_id or root is None:
-            self._kilo_session_id = ""
-            self._kilo_session_cwd = ""
-            self._kilo_resume_selected = False
-            self._restore_composer_draft()
-            self._sync_kilo_session_actions()
-            return
-        self._kilo_session_id = session_id
-        self._kilo_session_cwd = str(root)
-        self._kilo_resume_selected = True
-        self._restore_composer_draft()
-        self._sync_kilo_session_actions()
-        self._set_status("Kilo session selected")
-
     @Slot(object)
     def _on_kilo_client_ready(self, client: KiloACPClient) -> None:
         self._kilo_acp_client = client
@@ -1151,7 +1114,12 @@ class ChatPanel(
         if self._kilo_task_belongs_to_other_workspace():
             return
         if isinstance(event, UsageUpdate):
-            self._kilo_context_usage = (int(event.used or 0), int(event.size or 0))
+            used = int(event.used or 0)
+            size = int(event.size or 0)
+            self._kilo_context_usage = (used, size)
+            active = self._active_assistant
+            if active is not None and hasattr(active, "set_context_usage"):
+                active.set_context_usage(used, size)
             self._update_strip()
             return
         self._record_kilo_inspected_paths(event)
@@ -1312,8 +1280,7 @@ class ChatPanel(
             self._set_status(f"Kilo: {title}")
             return
         if isinstance(event, PlanUpdate):
-            self.plan_card.set_steps(event.steps)
-            self.update_plan_sidebar(event.steps)
+            self._apply_plan_steps(list(event.steps))
             plan = "; ".join(
                 str(item.get("content", ""))
                 for item in event.steps
@@ -1556,6 +1523,24 @@ class ChatPanel(
             return
         self._flush_stream_buffer(final=True)
         self._render_kilo_prompt_without_agent()
+        active = self._active_assistant
+        if active is not None and getattr(active, "kind", "") == "assistant":
+            model_id = self._kilo_model_id()
+            ai_cfg = getattr(
+                getattr(getattr(self.state, "model_manager", None), "config", None),
+                "ai",
+                None,
+            )
+            is_local = bool(getattr(ai_cfg, "local_only", False)) or "ollama" in model_id.lower()
+            set_header = getattr(active, "set_header", None)
+            if callable(set_header):
+                set_header(
+                    "Kilo",
+                    "Kilo CLI",
+                    model_id,
+                    is_local,
+                    time.strftime("%H:%M"),
+                )
         if self._kilo_files_inspected:
             refs = ", ".join(self._kilo_files_inspected[:20])
             if len(self._kilo_files_inspected) > 20:
@@ -1696,17 +1681,6 @@ class ChatPanel(
             shown_title=self._kilo_task_title or getattr(self, "_last_prompt", ""),
         )
         self.run_finished.emit()
-
-    def _apply_session_title(self, session_id: str, title: str) -> None:
-        if not title:
-            return
-        try:
-            self.state.storage.rename_session(session_id, title)
-        except Exception:
-            return
-        self._refresh_kilo_session_choices()
-        if getattr(self, "header_title", None) is not None and self._kilo_session_id == session_id:
-            self.header_title.setText(title)
 
     @Slot(str)
     def _on_kilo_failed(self, err: str) -> None:
@@ -1863,18 +1837,6 @@ class ChatPanel(
         else:
             self.task_queue_label.setVisible(False)
 
-    def _set_saved_kilo_session_status(self, session_id: str, status: str) -> None:
-        storage = self.state.storage
-        if storage is None or not session_id:
-            return
-        try:
-            storage.update_kilo_session_status(session_id, status)
-            self._refresh_kilo_session_choices(session_id)
-        except (OSError, sqlite3.Error) as exc:
-            self._append_html(
-                f"<pre>[Kilo session storage error] {_esc(str(exc))}</pre>"
-            )
-
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt API)
         self._kilo_shutting_down = True
         self._shutdown_git_refresh()
@@ -1961,6 +1923,17 @@ class ChatPanel(
                 f"<pre style='white-space:pre-wrap'>{_esc(report)}</pre>"
             )
             return True
+        if cmd == "/enhance":
+            if not arg:
+                self.input.clear()
+                self._set_status("Usage: /enhance <request>")
+                return True
+            self.input.setPlainText(
+                "Rewrite and clarify this request so a coding agent can execute it "
+                "precisely, keeping the original intent and constraints:\n\n" + arg
+            )
+            self.input.setFocus()
+            return False
         if cmd == "/forget":
             self.input.clear()
             self._forget_project_memory(arg)
@@ -1974,7 +1947,7 @@ class ChatPanel(
             self._add_bubble(
                 "System",
                 "Slash commands: /kilo, /code, /plan, /ask, /debug, /review, /diff, "
-                "/context, /memory, /forget, /mcp, /new, /fork, /clear. "
+                "/context, /memory, /forget, /mcp, /diagnostics, /enhance, /new, /fork, /clear. "
                 "Type / in the composer for autocomplete.",
                 kind="tool",
             )
@@ -2038,6 +2011,18 @@ class ChatPanel(
             lines.append(f"... and {len(rows) - 20} more")
         self._add_bubble("System", "\n".join(lines), kind="tool")
 
+    def _prefill_for_edit(self, text: str, source: object | None = None) -> None:
+        value = str(text or "")
+        if not value:
+            return
+        self.input.setPlainText(value)
+        cursor = self.input.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        self.input.setTextCursor(cursor)
+        self.input.setFocus()
+        self._edit_source_bubble = source
+        self._set_status("Editing message · send to replace this turn and later replies")
+
     def _navigate_prompt_history(self, direction: int) -> None:
         """Recall previously sent prompts with Up/Down at the composer edges."""
         history = getattr(self, "_prompt_history", [])
@@ -2092,6 +2077,12 @@ class ChatPanel(
         ):
             self._run_prompt_in_background(isolated=True)
             return
+        edit_source = getattr(self, "_edit_source_bubble", None)
+        if edit_source is not None:
+            self._edit_source_bubble = None
+            self._truncate_session_from_widget(edit_source)
+            self._remove_feed_from(edit_source)
+            self._rebuild_transcript()
         full_prompt = self._compose_prompt_with_attachments(raw_text)
         if self._autonomous_enabled():
             full_prompt = _AUTONOMOUS_PREAMBLE + full_prompt
@@ -2165,102 +2156,6 @@ class ChatPanel(
         self._set_status("Cancelling...")
         self.activity.emit("wait", "Cancel requested", "Waiting for Kilo to stop")
 
-    def _append_session_message(self, role: str, content: str, *, meta: dict | None = None) -> None:
-        """Persist one conversation turn to the active agent SessionRecord."""
-        text = str(content or "").strip()
-        if not text:
-            return
-        storage = getattr(self.state, "storage", None)
-        root = getattr(getattr(self.state, "workspace", None), "root", None)
-        if storage is None or root is None:
-            return
-        session_id = self._ensure_ide_session(root, title=text if role == "user" else "")
-        if not session_id:
-            return
-        try:
-            record = storage.load_session(session_id)
-        except Exception:
-            return
-        if record is None:
-            return
-        messages = list(record.messages or [])
-        entry = {"role": role, "content": text}
-        if meta:
-            entry.update(meta)
-        messages.append(entry)
-        record.messages = messages
-        record.mode = "kilo"
-        if role == "user" and (not record.title or record.title == "Kilo chat"):
-            record.title = " ".join(text.split())[:80]
-        try:
-            storage.save_session(record)
-        except Exception:
-            pass
-        self.session_updated.emit(session_id)
-
-    def load_session(self, session_id: str) -> bool:
-        """Restore a saved agent session back into the chat feed."""
-        if not session_id or self._kilo_worker is not None:
-            return False
-        storage = getattr(self.state, "storage", None)
-        if storage is None:
-            return False
-        try:
-            record = storage.load_session(session_id)
-        except Exception:
-            return False
-        if record is None:
-            return False
-        messages = [m for m in (record.messages or []) if isinstance(m, dict)]
-        if not messages:
-            return False
-        renderable = any(
-            str(message.get("role", "")).lower() in {"user", "human", "assistant", "ai", "tool"}
-            and bool(self._content_text(message.get("content")).strip())
-            for message in messages
-        )
-        if not renderable:
-            return False
-        self.clear_chat()
-        self._ide_session_id = session_id
-        self._restore_composer_draft()
-        self._ide_session_root = str(record.workspace_root or "")
-        self._kilo_task_title = str(record.title or "Saved chat")
-        self._kilo_prompt_rendered = True
-        self._dismiss_empty_state()
-        rendered = 0
-        for message in messages:
-            role = str(message.get("role", "")).lower()
-            content = self._content_text(message.get("content"))
-            if not content.strip():
-                continue
-            if role in {"user", "human"}:
-                self._add_bubble("You", content, kind="user")
-            elif role in {"assistant", "ai"}:
-                self._add_bubble("Kilo", content, kind="assistant")
-            elif role == "tool":
-                title = str(message.get("title") or "").strip()
-                detail = str(message.get("detail") or "").strip()
-                if title:
-                    self._add_tool_row(
-                        title,
-                        detail,
-                        ok=bool(message.get("ok", True)),
-                        persist=False,
-                    )
-                else:
-                    self._add_bubble("Tool", content, kind="tool")
-            else:
-                continue
-            rendered += 1
-        if rendered == 0:
-            return False
-        self._update_strip()
-        self._set_status("Session loaded")
-        self.session_updated.emit(session_id)
-        single_shot(self, 0, self._scroll_chat_to_bottom)
-        return True
-
     def _set_status(self, text: str) -> None:
         tip = self._active_model_tooltip()
         shown = text
@@ -2323,35 +2218,6 @@ class ChatPanel(
                     self.sidebar_visibility_changed.emit(True)
         self.fullscreen_toggled.emit(self._fullscreen)
 
-    def rename_current_session(self) -> None:
-        """Rename the saved chat behind the header title (double-click)."""
-        session_id = str(getattr(self, "_ide_session_id", "") or "")
-        storage = getattr(self.state, "storage", None)
-        if not session_id or storage is None:
-            self._set_status("Send a message first to name this chat")
-            return
-        try:
-            record = storage.load_session(session_id)
-        except Exception:
-            record = None
-        if record is None:
-            self._set_status("This chat is not saved yet")
-            return
-        name, ok = QInputDialog.getText(
-            self, "Rename Chat", "Chat title:", text=record.title or ""
-        )
-        if not ok or not name.strip():
-            return
-        try:
-            storage.rename_session(session_id, name.strip())
-        except Exception:
-            self._set_status("Could not rename chat")
-            return
-        self._kilo_task_title = name.strip()
-        self._update_strip()
-        self.session_updated.emit(session_id)
-        self._set_status("Renamed chat")
-
     def _update_strip(self) -> None:
         """Compose the chat header: title left, route · model · status right."""
         title = getattr(self, "header_title", None)
@@ -2405,14 +2271,20 @@ class ChatPanel(
     # -- per-turn execution trace (D5/G8) --------------------------------
 
     def _on_fanout_subagent_selected(self, subagent_id: str) -> None:
-        """Handle subagent selection from fan-out card."""
-        self._set_status(f"Subagent selected: {subagent_id}")
-        # Could expand subagent details in a modal or side panel
-
-        # Could open a diff view modal
-
-        # Trigger checkpoint restore
-        # This would need integration with the checkpoint manager
+        """Show details for a parallel tool/subagent row."""
+        card = getattr(self, "_active_fanout", None)
+        info = card.subagent_info(subagent_id) if card is not None else None
+        if info is None:
+            self._set_status(f"Subagent selected: {subagent_id}")
+            return
+        QMessageBox.information(
+            self,
+            "Parallel agent activity",
+            f"{info['title'] or 'Tool call'}\n"
+            f"Status: {info['status']}\n"
+            f"Tool id: {info['id']}",
+        )
+        self._set_status(f"Subagent selected: {info['title'] or subagent_id}")
 
     # -- streaming indicator (D5/G9) --------------------------------------
     def _streaming_status_text(self) -> str:
@@ -2507,6 +2379,18 @@ class ChatPanel(
         for path in paths:
             self._attach_mentioned_file(str(path))
         self._update_strip()
+
+    def _attach_files_dialog(self) -> None:
+        """Pick one or more files from disk and attach them to the prompt."""
+        from aura.ui.qt import QFileDialog
+
+        root = self.state.workspace.root
+        start = str(root) if root is not None else str(Path.home())
+        paths, _selected = QFileDialog.getOpenFileNames(
+            self, "Attach Files", start, "All Files (*)"
+        )
+        if paths:
+            self._attach_dropped_files(paths)
 
     # -- transcript ----------------------------------------------------
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from aura.core.targeted_tests import targeted_verify_command
+from aura.core.targeted_tests import targeted_verify_commands
 from aura.core.verify_loop import (
     compact_failures,
     failure_signature,
@@ -84,22 +84,29 @@ class ChatPanelKiloVerifyMixin:
                     self._verify_turns_without_change = 0
                 return
             self._verify_turns_without_change = 0
-            command, targets, verify_label = targeted_verify_command(changed, root)
-            if not command:
+            verify_steps = targeted_verify_commands(changed, root)
+            if not verify_steps:
                 # Nothing testable changed; the full-suite fallback would
                 # exceed the verify timeout and report a bogus failure.
                 self._set_status("Auto-verify: no targeted tests for changed files")
                 return
             self._verify_running = True
-            self._set_status("Auto-verify: running targeted tests...")
+            self._set_status(
+                "Auto-verify: running targeted tests..."
+                if len(verify_steps) == 1
+                else f"Auto-verify: running {len(verify_steps)} targeted checks..."
+            )
             use_daemon = bool(
                 getattr(self.state.config_service.config.ai, "test_daemon", True)
             )
+            self._last_verify_steps = list(verify_steps)
+            self._last_verify_root = str(root)
             worker = _VerifyWorker(
-                command,
+                verify_steps[0][0],
                 str(root),
-                targets=targets,
-                use_daemon=use_daemon and verify_label == "pytest",
+                targets=verify_steps[0][1],
+                use_daemon=use_daemon,
+                steps=verify_steps,
                 parent=self,
             )
             worker.finished_with_result.connect(self._on_verify_finished)
@@ -139,6 +146,11 @@ class ChatPanelKiloVerifyMixin:
                 # Update verification gate card
                 if self._verification_gate:
                     self._verification_gate.set_result(True, exit_code, output, command)
+                self._append_session_message(
+                    "verification",
+                    str(command or "verification"),
+                    meta={"exit_code": int(exit_code), "ok": True, "output": str(output or "")[:2000]},
+                )
                 return
             compact = compact_failures(output)
             from aura.core.diagnostics import format_diagnostics, parse_diagnostics
@@ -161,6 +173,11 @@ class ChatPanelKiloVerifyMixin:
                 # Update verification gate card
                 if self._verification_gate:
                     self._verification_gate.set_result(False, exit_code, output, command)
+                self._append_session_message(
+                    "verification",
+                    str(command or "verification"),
+                    meta={"exit_code": int(exit_code), "ok": False, "output": str(output or "")[:2000]},
+                )
                 return
             self._verify_retries = retries_used + 1
             self._verify_last_signature = signature
@@ -183,5 +200,30 @@ class ChatPanelKiloVerifyMixin:
             self._verify_running = False
 
     def _on_verification_rerun(self) -> None:
-        """Handle verification re-run request."""
-        self._fix_verification_btn.click()
+        """Re-run the last verification command (or discover targets again)."""
+        if getattr(self, "_verify_running", False) or self.is_running():
+            return
+        root = self.state.workspace.root
+        result = getattr(self, "_last_verify_result", None) or {}
+        command = str(result.get("command") or "").strip()
+        steps = getattr(self, "_last_verify_steps", None) or []
+        same_root = root is not None and str(root) == str(getattr(self, "_last_verify_root", ""))
+        if command and root is not None:
+            self._verify_running = True
+            self._set_status("Re-running verification...")
+            worker = _VerifyWorker(
+                steps[0][0] if steps and same_root else command,
+                str(root),
+                targets=steps[0][1] if steps and same_root else [],
+                use_daemon=bool(getattr(self.state.config_service.config.ai, "test_daemon", True)),
+                steps=steps if steps and same_root else None,
+                parent=self,
+            )
+            worker.finished_with_result.connect(self._on_verify_finished)
+            worker.finished.connect(worker.deleteLater)
+            self._verify_worker = worker
+            worker.start()
+            return
+        self._verify_retries = 0
+        self._verify_last_signature = ""
+        self._maybe_auto_verify(0, False)

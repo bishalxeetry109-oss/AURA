@@ -319,9 +319,10 @@ class ChatPanelKiloTaskMixin:
         self._active_thought = None
         self._active_assistant = None
         self._active_trace = None
-        self._active_fanout = None
-        self._verification_gate = None
-        self._checkpoint_bar = None
+        if getattr(self, "_active_fanout", None) is not None:
+            self._active_fanout.clear()
+            self._active_fanout.setVisible(False)
+        self._kilo_running_tools = {}
         self._tool_cards = {}
         self._tool_terminal = set()
         if use_legacy:

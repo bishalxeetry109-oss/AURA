@@ -25,6 +25,8 @@ from aura.ui.qt import (
 from aura.ui.theme.tokens import muted_color
 from aura.ui.widgets.diff_view import DiffView, SideBySideDiffView
 from aura.ui.widgets.file_icons import file_icon, ui_icon
+from aura.ui.widgets.living_chrome import attach_pointer_light
+from aura.ui.widgets.sidebar_3d import CompactRowDelegate
 
 
 def _unified(old: str, new: str, path: str = "") -> str:
@@ -133,6 +135,7 @@ class DiffReviewDialog(QDialog):
         summary_chip.setObjectName("reviewStatChip")
         header_row.addWidget(summary_chip)
         root.addWidget(header_card)
+        self._header_light = attach_pointer_light(header_card)
 
         note = QLabel(
             (
@@ -194,6 +197,9 @@ class DiffReviewDialog(QDialog):
         self.hunk_layout.setContentsMargins(4, 4, 4, 4)
         self.hunk_layout.setSpacing(6)
         hunk_area.setWidget(self.hunk_container)
+        from aura.ui.widgets.scroll_edge_shade import ScrollEdgeShade
+
+        self._hunk_shade = ScrollEdgeShade(hunk_area)
         root.addWidget(hunk_area, 1)
 
         action_bar = QFrame(self)
@@ -700,6 +706,8 @@ class ChangeSetReviewDialog(QDialog):
         left.addWidget(files_caption)
         self.file_list = QListWidget()
         self.file_list.setObjectName("reviewFileList")
+        self.file_list.setMouseTracking(True)
+        self.file_list.setItemDelegate(CompactRowDelegate(self.file_list))
         self.file_list.setMinimumWidth(290)
         self.file_list.currentRowChanged.connect(lambda _row: self._refresh_diff())
         left.addWidget(self.file_list, 1)

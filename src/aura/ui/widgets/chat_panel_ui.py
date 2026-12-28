@@ -1,6 +1,7 @@
 """ChatPanel UI-construction and rendering mixin: widget tree, bubbles, cards, sidebars."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from aura.core.permissions import MODE_LABELS
@@ -8,6 +9,7 @@ from aura.core.virtual_file_overlay import VirtualFileOverlay
 from aura.ui.motion import fade_in, motion_allowed, single_shot
 from aura.ui.qt import (
     QCheckBox,
+    QColor,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -18,8 +20,12 @@ from aura.ui.qt import (
     QLineEdit,
     QMenu,
     QMessageBox,
+    QPainter,
+    QPoint,
     QPushButton,
+    QRectF,
     QScrollArea,
+    QSize,
     QSizePolicy,
     Qt,
     QTextEdit,
@@ -27,13 +33,14 @@ from aura.ui.qt import (
     QToolButton,
     QVBoxLayout,
     QWidget,
+    Signal,
     Slot,
 )
 from aura.ui.theme.chat_qss import CHAT_COLUMN_MAX
 from aura.ui.theme.metrics import BREAKPOINTS
 from aura.ui.theme.tokens import active_tokens, set_active_palette
 from aura.ui.widgets.brand_mark import HoloMark
-from aura.ui.widgets.chat_3d import SLAB_PAD, ChatSlab
+from aura.ui.widgets.chat_3d import SLAB_PAD, ChatHeaderBar, ChatSlab
 from aura.ui.widgets.chat_cards import (
     _CheckpointChipBar,
     _CodeBlock,
@@ -50,6 +57,8 @@ from aura.ui.widgets.chat_cards import (
 from aura.ui.widgets.chat_composer import _TaskInput
 from aura.ui.widgets.diff_view import DiffView
 from aura.ui.widgets.file_icons import ui_icon
+from aura.ui.widgets.living_chrome import ChromePointerLight
+from aura.ui.widgets.send_orb import DepthSendButton
 from aura.ui.widgets.starter_tile import StarterTile
 
 SLASH_COMMANDS: list[tuple[str, str]] = [
@@ -66,11 +75,90 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/memory", "Show stored project facts (scan + learned)"),
     ("/forget", "Forget learned facts: /forget [keyword]"),
     ("/mcp", "Show MCP server/tool status, /mcp reload reconnects"),
+    ("/diagnostics", "Show and copy the agent diagnostics report"),
+    ("/enhance", "Rewrite the request for the prompt-enhancement model"),
     ("/clear", "Clear messages in the current chat session"),
     ("/help", "Show slash command reference"),
 ]
 def _esc(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+class _ChatMinimap(QWidget):
+    """Slim overview strip of the conversation (user/assistant/tool markers)."""
+
+    position_clicked = Signal(float)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("chatMinimap")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Conversation overview — click to jump")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._markers: list[tuple[str, float]] = []
+        self._view_top = 0.0
+        self._view_ratio = 0.3
+
+    def set_state(
+        self, markers: list[tuple[str, float]], view_top: float, view_ratio: float
+    ) -> None:
+        self._markers = list(markers)
+        self._view_top = max(0.0, min(1.0, float(view_top)))
+        self._view_ratio = max(0.05, min(1.0, float(view_ratio)))
+        self.update()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        if event.button() == Qt.MouseButton.LeftButton and self.height() > 0:
+            ratio = max(0.0, min(1.0, event.position().y() / self.height()))
+            self.position_clicked.emit(ratio)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        tokens = active_tokens()
+        accent = QColor(str(tokens.get("accent") or "#6c94f5"))
+        muted = QColor(str(tokens.get("text_muted") or "#98a0b3"))
+        width = float(self.width())
+        height = float(self.height())
+        if width <= 0 or height <= 0:
+            return
+
+        track = QColor(muted)
+        track.setAlpha(38)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(track)
+        painter.drawRoundedRect(QRectF(width * 0.30, 0.0, width * 0.40, height), 2.0, 2.0)
+
+        top = self._view_top * height
+        view_height = max(14.0, self._view_ratio * height)
+        indicator = QColor(accent)
+        indicator.setAlpha(34)
+        border = QColor(accent)
+        border.setAlpha(96)
+        painter.setBrush(indicator)
+        painter.setPen(border)
+        painter.drawRoundedRect(
+            QRectF(0.5, top, width - 1.0, min(view_height, height - top)), 3.0, 3.0
+        )
+
+        for kind, ratio in self._markers:
+            y = max(0.0, min(height - 3.0, ratio * height))
+            if kind == "user":
+                color = accent
+            elif kind == "assistant":
+                color = QColor(str(tokens.get("text") or "#e8e9ee"))
+                color.setAlpha(170)
+            elif kind == "error":
+                color = QColor(str(tokens.get("error") or "#ff6b6b"))
+            else:
+                color = QColor(muted)
+                color.setAlpha(150)
+            painter.setBrush(color)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(QRectF(1.0, y, width - 2.0, 2.5), 1.2, 1.2)
+
 
 class ChatPanelUIMixin:
     def _build_ui(self) -> None:
@@ -140,8 +228,9 @@ class ChatPanelUIMixin:
         # ── Chat header: sidebar toggle + title left, route/status right ──
         # Qoder-style slim header bar; selectors live in the pill row
         # under the composer.
-        top_bar = QFrame()
+        top_bar = ChatHeaderBar()
         top_bar.setObjectName("chatHeaderBar")
+        self.chat_header_bar = top_bar
         top_bar.setFixedHeight(44)
         top_bar.setMinimumWidth(0)
         top_bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
@@ -317,6 +406,8 @@ class ChatPanelUIMixin:
         self._select_messages_action.triggered.connect(self.toggle_message_selection)
         self._export_md_action = self._agent_menu.addAction("Export conversation (.md)…")
         self._export_md_action.triggered.connect(self.export_markdown)
+        self._commit_agent_action = self._agent_menu.addAction("Commit agent changes…")
+        self._commit_agent_action.triggered.connect(self._commit_agent_changes)
 
         self.agent_btn.setMenu(self._agent_menu)
 
@@ -493,6 +584,7 @@ class ChatPanelUIMixin:
         tbl.addWidget(self.status_label)
 
         layout.addWidget(top_bar)
+        self._header_pointer_light = ChromePointerLight(top_bar, active_tokens())
 
         self._chat_find_bar = self._build_chat_find_bar()
         layout.addWidget(self._chat_find_bar)
@@ -637,6 +729,7 @@ class ChatPanelUIMixin:
         self.plan_card = _PlanCard()
         self.plan_card.setVisible(False)
         self.plan_card.execute_requested.connect(self._execute_active_plan)
+        self.plan_card.steps_edited.connect(self._apply_plan_steps)
         layout.addWidget(self.plan_card)
 
         # ── Message feed ──────────────────────────────────────────────
@@ -655,6 +748,13 @@ class ChatPanelUIMixin:
         self.chat_layout.addStretch(1)
         self.chat_scroll.setWidget(self.chat_body)
         layout.addWidget(self.chat_scroll, 1)
+        from aura.ui.widgets.scroll_edge_shade import ScrollEdgeShade
+
+        self._chat_edge_shade = ScrollEdgeShade(self.chat_scroll)
+
+        self._chat_minimap = _ChatMinimap(self.chat_scroll)
+        self._chat_minimap.position_clicked.connect(self._jump_to_chat_ratio)
+        self._chat_minimap.hide()
 
         self._jump_latest_btn = QPushButton("↓  Jump to latest", self.chat_scroll)
         self._jump_latest_btn.setObjectName("jumpLatestBtn")
@@ -813,6 +913,8 @@ class ChatPanelUIMixin:
         ctx_menu.addAction("Attach Git diff", lambda: self.context_requested.emit("git_diff"))
         ctx_menu.addAction("Attach workspace overview", lambda: self.context_requested.emit("workspace"))
         ctx_menu.addAction("Attach Kilo rules / AGENTS.md", lambda: self.context_requested.emit("kilo_rules"))
+        ctx_menu.addSeparator()
+        ctx_menu.addAction("Attach file from disk…", self._attach_files_dialog)
         self.context_btn.setMenu(ctx_menu)
         primary_row.addWidget(self.context_btn)
 
@@ -856,18 +958,19 @@ class ChatPanelUIMixin:
         self.cancel_btn = QPushButton("Stop")
         self.cancel_btn.setProperty("secondary", True)
         self.cancel_btn.setObjectName("kali-btn-stop")
+        self.cancel_btn.setToolTip("Stop the running turn (Esc while reading the chat)")
         self.cancel_btn.clicked.connect(self.cancel)
         self.cancel_btn.setEnabled(False)
         self.cancel_btn.setVisible(False)
         primary_row.addWidget(self.cancel_btn)
 
-        self.send_btn = QPushButton()
+        self.send_btn = DepthSendButton()
         self.send_btn.setObjectName("kali-btn-send")
         self._apply_ui_icon(self.send_btn, "send", size=18)
-        self.send_btn.setFixedSize(32, 32)
         self.send_btn.setToolTip("Send (Enter)")
         self.send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.send_btn.clicked.connect(self.send_message)
+        self.send_btn.clicked.connect(self.send_btn.pulse)
         primary_row.addWidget(self.send_btn)
 
         composer_layout.addLayout(primary_row)
@@ -1048,11 +1151,19 @@ class ChatPanelUIMixin:
         self._chat_find_select_btn.setEnabled(False)
         self.input.setFocus()
 
-    def _chat_find_clear_highlights(self) -> None:
+    def _searchable_chat_widgets(self) -> list:
         if not hasattr(self, "chat_body"):
-            return
-        for bubble in self.chat_body.findChildren(_MessageBubble):
-            bubble.set_search_state("")
+            return []
+        return [
+            widget
+            for widget in self.chat_body.findChildren(QWidget)
+            if callable(getattr(widget, "set_search_state", None))
+            and callable(getattr(widget, "search_text", None))
+        ]
+
+    def _chat_find_clear_highlights(self) -> None:
+        for widget in self._searchable_chat_widgets():
+            widget.set_search_state("")
 
     def _on_chat_find_changed(self, text: str) -> None:
         self._chat_find_clear_highlights()
@@ -1063,10 +1174,12 @@ class ChatPanelUIMixin:
             self._chat_find_count.setText("")
             self._chat_find_select_btn.setEnabled(False)
             return
-        for bubble in self.chat_body.findChildren(_MessageBubble):
-            if needle in (getattr(bubble, "raw_text", "") or "").lower():
-                self._chat_find_matches.append(bubble)
-        self._chat_find_select_btn.setEnabled(bool(self._chat_find_matches))
+        for widget in self._searchable_chat_widgets():
+            if needle in str(widget.search_text() or "").lower():
+                self._chat_find_matches.append(widget)
+        self._chat_find_select_btn.setEnabled(
+            any(isinstance(match, _MessageBubble) for match in self._chat_find_matches)
+        )
         if not self._chat_find_matches:
             self._chat_find_count.setText("No matches")
             return
@@ -1131,6 +1244,7 @@ class ChatPanelUIMixin:
         if followup is not None:
             followup.setMaximumWidth(max(300, min(CHAT_COLUMN_MAX, avail - 32)))
         self._position_jump_latest()
+        self._sync_chat_minimap()
 
     def _position_jump_latest(self) -> None:
         button = getattr(self, "_jump_latest_btn", None)
@@ -1156,6 +1270,47 @@ class ChatPanelUIMixin:
             button.setVisible(should_show)
             if should_show:
                 self._position_jump_latest()
+        self._sync_chat_minimap()
+
+    def _jump_to_chat_ratio(self, ratio: float) -> None:
+        bar = self.chat_scroll.verticalScrollBar()
+        bar.setValue(int(max(0.0, min(1.0, float(ratio))) * bar.maximum()))
+
+    def _sync_chat_minimap(self) -> None:
+        minimap = getattr(self, "_chat_minimap", None)
+        if minimap is None or not hasattr(self, "chat_body"):
+            return
+        viewport = self.chat_scroll.viewport()
+        if viewport is None:
+            return
+        body = self.chat_body
+        height = body.height()
+        if height <= viewport.height() + 30:
+            minimap.hide()
+            return
+        markers: list[tuple[str, float]] = []
+        for bubble in body.findChildren(_MessageBubble):
+            if not bubble.isVisible():
+                continue
+            top = bubble.mapTo(body, QPoint(0, 0)).y()
+            markers.append((bubble.kind, top / height))
+        for card in body.findChildren(_ToolCard):
+            if not card.isVisible():
+                continue
+            top = card.mapTo(body, QPoint(0, 0)).y()
+            markers.append(("tool", top / height))
+        bar = self.chat_scroll.verticalScrollBar()
+        content_height = max(1, bar.maximum() + viewport.height())
+        minimap.set_state(
+            markers,
+            bar.value() / content_height,
+            viewport.height() / content_height,
+        )
+        width = 10
+        x = max(0, self.chat_scroll.width() - width - 8)
+        minimap.setGeometry(x, 8, width, max(40, viewport.height() - 16))
+        minimap.show()
+        minimap.raise_()
 
     def _jump_latest_label(self) -> str:
         n = getattr(self, "_unseen_messages", 0)
@@ -1286,6 +1441,8 @@ class ChatPanelUIMixin:
         )
         hero.setWordWrap(True)
         hero.setObjectName("kali-text-hero")
+        hero.set_animated(motion_allowed(getattr(self, "state", None)))
+        self.empty_hero = hero
         layout.addWidget(hero, 0, Qt.AlignmentFlag.AlignHCenter)
 
         self.empty_state = QLabel(
@@ -1328,6 +1485,21 @@ class ChatPanelUIMixin:
         layout.addSpacing(4)
         layout.addLayout(grid)
 
+        self._empty_recents_widget = QWidget(card)
+        recents_wrap = QVBoxLayout(self._empty_recents_widget)
+        recents_wrap.setContentsMargins(0, 2, 0, 0)
+        recents_wrap.setSpacing(4)
+        recents_title = QLabel("Recent chats")
+        recents_title.setObjectName("kali-text-muted")
+        recents_wrap.addWidget(recents_title)
+        self._empty_recents_layout = QHBoxLayout()
+        self._empty_recents_layout.setContentsMargins(0, 0, 0, 0)
+        self._empty_recents_layout.setSpacing(6)
+        recents_wrap.addLayout(self._empty_recents_layout)
+        self._empty_recents_widget.setVisible(False)
+        layout.addWidget(self._empty_recents_widget)
+        self.refresh_empty_recents()
+
         self._hint_chips: list[QLabel] = []
         hints = QHBoxLayout()
         hints.setSpacing(6)
@@ -1341,6 +1513,52 @@ class ChatPanelUIMixin:
         hints.addStretch(1)
         layout.addLayout(hints)
         return card
+
+    def refresh_empty_recents(self) -> None:
+        """Populate the empty state with up to three recent saved chats."""
+        widget = getattr(self, "_empty_recents_widget", None)
+        layout = getattr(self, "_empty_recents_layout", None)
+        if widget is None or layout is None:
+            return
+        while layout.count():
+            item = layout.takeAt(0)
+            child = item.widget()
+            if child is not None:
+                child.deleteLater()
+        storage = getattr(self.state, "storage", None)
+        root = getattr(getattr(self.state, "workspace", None), "root", None)
+        if storage is None or root is None:
+            widget.setVisible(False)
+            return
+        try:
+            records = storage.list_sessions(str(root))
+        except Exception:
+            records = []
+        recents = [
+            record
+            for record in records
+            if not getattr(record, "archived", False) and getattr(record, "messages", None)
+        ]
+        recents.sort(
+            key=lambda record: float(getattr(record, "updated_at", 0.0) or 0.0),
+            reverse=True,
+        )
+        recents = recents[:3]
+        if not recents:
+            widget.setVisible(False)
+            return
+        for record in recents:
+            title = str(getattr(record, "title", "") or "Untitled chat").strip()
+            label = title if len(title) <= 22 else title[:21].rstrip() + "…"
+            btn = QPushButton(label, widget)
+            btn.setObjectName("kali-btn-secondary-3d")
+            btn.setProperty("secondary", True)
+            btn.setProperty("variant", "followup")
+            btn.setToolTip(f"Open chat: {title}")
+            btn.clicked.connect(lambda _=False, sid=record.id: self.load_session(sid))
+            layout.addWidget(btn)
+        layout.addStretch(1)
+        widget.setVisible(True)
 
     def _build_task_card(self) -> QFrame:
         card = ChatSlab(kind="card")
@@ -1436,6 +1654,13 @@ class ChatPanelUIMixin:
         for tile in getattr(self, "_starter_tiles", []):
             tile.set_tokens(tokens)
             tile.set_animated(motion_on)
+        hero = getattr(self, "empty_hero", None)
+        if hero is not None and hasattr(hero, "set_tokens"):
+            hero.set_tokens(tokens)
+        send_orb = getattr(self, "send_btn", None)
+        if send_orb is not None and hasattr(send_orb, "set_tokens"):
+            send_orb.set_tokens(tokens)
+            send_orb.set_animated(motion_on)
         self.approval_diff.apply_theme(tokens)
         for view in self.findChildren(DiffView):
             view.apply_theme(tokens)
@@ -1446,6 +1671,10 @@ class ChatPanelUIMixin:
         for slab in self.findChildren(ChatSlab):
             slab.set_tokens(tokens)
             slab.set_animated(motion_on)
+        header_bar = getattr(self, "chat_header_bar", None)
+        if header_bar is not None:
+            header_bar.set_tokens(tokens)
+            header_bar.set_animated(motion_on)
     def export_markdown(self) -> None:
         md = self.transcript.toPlainText().strip()
         if not md:
@@ -1583,12 +1812,15 @@ class ChatPanelUIMixin:
             )
     def clear_chat(self) -> None:
         if self._kilo_worker is not None:
+            self._set_status("Cancel or wait for the running turn before starting a new chat")
             return
         self._stash_composer_draft()
         self._clear_chat_layout()
         self._message_selecting = False
         self._chat_follow_tail = True
         self._unseen_messages = 0
+        if hasattr(self, "_chat_minimap"):
+            self._chat_minimap.hide()
         if hasattr(self, "_jump_latest_btn"):
             self._jump_latest_btn.setText(self._jump_latest_label())
         if hasattr(self, "message_select_bar"):
@@ -1622,6 +1854,17 @@ class ChatPanelUIMixin:
         self.approval_card.setVisible(False)
         if hasattr(self, "_kilo_approval_bar"):
             self._kilo_approval_bar.setVisible(False)
+        if getattr(self, "_active_fanout", None) is not None:
+            self._active_fanout.clear()
+            self._active_fanout.setVisible(False)
+        if getattr(self, "_verification_gate", None) is not None:
+            self._verification_gate.setVisible(False)
+        if getattr(self, "_checkpoint_bar", None) is not None:
+            self._checkpoint_bar.clear()
+            self._checkpoint_bar.setVisible(False)
+        self._kilo_running_tools = {}
+        self._edit_source_bubble = None
+        self._last_plan_digest = ""
         self.followup_bar.setVisible(False)
         self._attached_contexts.clear()
         self._rebuild_context_bar()
@@ -1809,7 +2052,17 @@ class ChatPanelUIMixin:
         self.plan_steps_layout.addStretch(1)
 
         scroll.setWidget(self.plan_steps_widget)
+        from aura.ui.widgets.scroll_edge_shade import ScrollEdgeShade
+
+        self._plan_scroll_shade = ScrollEdgeShade(scroll)
         layout.addWidget(scroll, 1)
+
+        # Plan editing + execute controls
+        self.plan_add_btn = QPushButton("+ Add step")
+        self.plan_add_btn.setObjectName("kali-btn-secondary-3d")
+        self.plan_add_btn.setToolTip("Add a plan step")
+        self.plan_add_btn.clicked.connect(self._add_plan_step)
+        layout.addWidget(self.plan_add_btn)
 
         # Execute plan button
         self.plan_execute_btn = QPushButton("Execute Plan")
@@ -1820,10 +2073,88 @@ class ChatPanelUIMixin:
         layout.addWidget(self.plan_execute_btn)
 
         return container
+    def _persist_plan_steps(self, steps: list[dict]) -> None:
+        digest = json.dumps(steps, sort_keys=True)
+        if digest == getattr(self, "_last_plan_digest", ""):
+            return
+        self._last_plan_digest = digest
+        self._append_session_message("plan", digest)
+
+    def _apply_plan_steps(self, steps: list[dict]) -> None:
+        cleaned = [
+            dict(step)
+            for step in steps
+            if isinstance(step, dict)
+            and str(step.get("content") or step.get("title") or "").strip()
+        ]
+        self.plan_card.set_steps(cleaned)
+        self.update_plan_sidebar(cleaned)
+        self._persist_plan_steps(cleaned)
+
+    def _toggle_plan_step(self, index: int) -> None:
+        steps = [dict(step) for step in getattr(self, "_plan_steps", [])]
+        if not (0 <= index < len(steps)):
+            return
+        status = str(steps[index].get("status", "pending")).lower()
+        steps[index]["status"] = "pending" if status in {"completed", "done"} else "completed"
+        self._apply_plan_steps(steps)
+
+    def _add_plan_step(self) -> None:
+        from aura.ui.qt import QInputDialog
+
+        text, ok = QInputDialog.getText(self, "Add Plan Step", "Step description:")
+        if not ok or not text.strip():
+            return
+        steps = [dict(step) for step in getattr(self, "_plan_steps", [])]
+        steps.append({"content": text.strip(), "status": "pending"})
+        self._apply_plan_steps(steps)
+
+    def _edit_plan_step(self, index: int) -> None:
+        from aura.ui.qt import QInputDialog
+
+        steps = [dict(step) for step in getattr(self, "_plan_steps", [])]
+        if not (0 <= index < len(steps)):
+            return
+        text, ok = QInputDialog.getText(
+            self, "Edit Plan Step", "Step description:", text=steps[index]["content"]
+        )
+        if not ok or not text.strip():
+            return
+        steps[index]["content"] = text.strip()
+        self._apply_plan_steps(steps)
+
+    def _move_plan_step(self, index: int, delta: int) -> None:
+        steps = [dict(step) for step in getattr(self, "_plan_steps", [])]
+        target = index + delta
+        if not (0 <= index < len(steps) and 0 <= target < len(steps)):
+            return
+        steps[index], steps[target] = steps[target], steps[index]
+        self._apply_plan_steps(steps)
+
+    def _remove_plan_step(self, index: int) -> None:
+        steps = [dict(step) for step in getattr(self, "_plan_steps", [])]
+        if not (0 <= index < len(steps)):
+            return
+        del steps[index]
+        self._apply_plan_steps(steps)
+
     def update_plan_sidebar(self, steps: list[dict]) -> None:
         """Update the plan sidebar with new steps from PlanUpdate event."""
         if not hasattr(self, "plan_steps_layout"):
             return
+        normalized: list[dict] = []
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            content = str(
+                step.get("content") or step.get("title") or step.get("text") or ""
+            ).strip()
+            if not content:
+                continue
+            normalized.append(
+                {"content": content, "status": str(step.get("status", "pending")).lower()}
+            )
+        self._plan_steps = normalized
         while self.plan_steps_layout.count():
             item = self.plan_steps_layout.takeAt(0)
             w = item.widget()
@@ -1832,11 +2163,9 @@ class ChatPanelUIMixin:
 
         done_count = 0
         added = 0
-        for i, step in enumerate(steps):
-            content = str(step.get("content") or step.get("title") or step.get("text") or "").strip()
-            if not content:
-                continue
-            status = str(step.get("status", "pending")).lower()
+        for i, step in enumerate(normalized):
+            content = step["content"]
+            status = step["status"]
             if status in {"completed", "done"}:
                 done_count += 1
 
@@ -1854,19 +2183,44 @@ class ChatPanelUIMixin:
             num_label.setFixedWidth(20)
             row_layout.addWidget(num_label)
 
-            glyph_label = QLabel("")
-            glyph_label.setObjectName("kali-chip-3d")
-            glyph_label.setProperty("state", status)
-            glyph_label.setFixedSize(16, 16)
+            glyph_button = QToolButton(row)
+            glyph_button.setObjectName("planStepToggle")
+            glyph_button.setFixedSize(18, 18)
+            glyph_button.setCursor(Qt.CursorShape.PointingHandCursor)
+            glyph_button.setToolTip("Mark step complete or pending")
             step_icon = _plan_step_icon(status)
             if not step_icon.isNull():
-                glyph_label.setPixmap(step_icon.pixmap(12, 12))
-            row_layout.addWidget(glyph_label)
+                glyph_button.setIcon(step_icon)
+                glyph_button.setIconSize(QSize(12, 12))
+            glyph_button.clicked.connect(lambda _=False, idx=i: self._toggle_plan_step(idx))
+            row_layout.addWidget(glyph_button)
 
             content_label = QLabel(content)
             content_label.setWordWrap(True)
             content_label.setObjectName("planStepText")
             row_layout.addWidget(content_label, 1)
+
+            menu_btn = QToolButton(row)
+            menu_btn.setObjectName("kali-strip-btn")
+            menu_btn.setText("⋯")
+            menu_btn.setToolTip("Edit this step")
+            menu_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+            step_menu = QMenu(menu_btn)
+            step_menu.addAction(
+                "Edit step…", lambda _=False, idx=i: self._edit_plan_step(idx)
+            )
+            step_menu.addAction(
+                "Move up", lambda _=False, idx=i: self._move_plan_step(idx, -1)
+            )
+            step_menu.addAction(
+                "Move down", lambda _=False, idx=i: self._move_plan_step(idx, 1)
+            )
+            step_menu.addSeparator()
+            step_menu.addAction(
+                "Remove step", lambda _=False, idx=i: self._remove_plan_step(idx)
+            )
+            menu_btn.setMenu(step_menu)
+            row_layout.addWidget(menu_btn)
 
             self.plan_steps_layout.addWidget(row)
             added += 1
@@ -1880,7 +2234,8 @@ class ChatPanelUIMixin:
             self.plan_execute_btn.setVisible(False)
             self.plan_rail_progress.setText("")
             self.plan_rail_progress.setVisible(False)
-        self.plan_updated.emit([dict(step) for step in steps if isinstance(step, dict)])
+        self.plan_updated.emit(normalized)
+
     def _ensure_trace(self) -> _ExecutionTrace:
         """The active turn's execution trace, created lazily after the bubble."""
         if self._active_trace is not None:
@@ -1905,9 +2260,11 @@ class ChatPanelUIMixin:
     def _ensure_fanout(self) -> _SubagentFanOutCard:
         """Ensure the subagent fan-out card exists and is visible."""
         if self._active_fanout is not None:
+            self._active_fanout.setVisible(True)
             return self._active_fanout
         self._dismiss_empty_state()
         fanout = _SubagentFanOutCard(parent=self.chat_body)
+        fanout.subagent_selected.connect(self._on_fanout_subagent_selected)
         # Insert after the active assistant bubble
         idx = self.chat_layout.count() - 1
         if self._active_assistant is not None:
@@ -1918,12 +2275,71 @@ class ChatPanelUIMixin:
         self._active_fanout = fanout
         single_shot(self, 0, self._scroll_chat_to_bottom)
         return fanout
+    def _checkpoint_manager(self):
+        root = getattr(getattr(self.state, "workspace", None), "root", None)
+        if root is None:
+            return None, None
+        from aura.storage.checkpoints import CheckpointManager
+
+        root_path = Path(root)
+        storage = getattr(self.state, "storage", None)
+        storage_path = getattr(storage, "path", None) if storage is not None else None
+        data_dir = Path(storage_path).parent if storage_path else (root_path / ".aura")
+        return CheckpointManager(Path(data_dir)), root_path
+
     def _on_checkpoint_diff(self, checkpoint_id: str) -> None:
-        """Show diff for selected checkpoint."""
-        self._set_status(f"Showing diff for checkpoint {checkpoint_id}")
+        """Show diffs for every file captured by a checkpoint."""
+        manager, _root = self._checkpoint_manager()
+        if manager is None:
+            self._set_status("Open a workspace to inspect checkpoints")
+            return
+        checkpoint = manager.get(checkpoint_id)
+        if checkpoint is None:
+            self._set_status(f"Checkpoint {checkpoint_id} not found")
+            return
+        shown = 0
+        for entry in checkpoint.files[:20]:
+            diff = manager.diff_against(checkpoint_id, entry.path)
+            if diff is None:
+                continue
+            old, new = diff
+            if old == new:
+                continue
+            self._add_diff_card(f"{entry.path} · checkpoint", old, new)
+            shown += 1
+        self._set_status(
+            f"Checkpoint diff: {shown} changed file(s)"
+            if shown
+            else "No differences between checkpoint and current files"
+        )
+
     def _on_checkpoint_restore(self, checkpoint_id: str) -> None:
-        """Restore selected checkpoint."""
-        self._set_status(f"Restoring checkpoint {checkpoint_id}...")
+        """Restore every file captured by a checkpoint, after confirmation."""
+        manager, _root = self._checkpoint_manager()
+        if manager is None:
+            self._set_status("Open a workspace to restore checkpoints")
+            return
+        checkpoint = manager.get(checkpoint_id)
+        if checkpoint is None:
+            self._set_status(f"Checkpoint {checkpoint_id} not found")
+            return
+        answer = QMessageBox.question(
+            self,
+            "Restore checkpoint",
+            f"Restore {len(checkpoint.files)} file(s) from '{checkpoint.label}'?\n"
+            "Current edits to those files will be replaced.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        ok = manager.restore_all(checkpoint_id)
+        if ok:
+            self._set_status(f"Checkpoint restored: {checkpoint.label}")
+            self.activity.emit("done", "Checkpoint restored", checkpoint.label)
+            self.run_finished.emit()
+        else:
+            self._set_status(f"Restore failed for checkpoint {checkpoint.label}")
     def _hide_streaming_indicator(self) -> None:
         timer = getattr(self, "_streaming_pulse_timer", None)
         if timer is not None:
@@ -1951,10 +2367,14 @@ class ChatPanelUIMixin:
             group = _ToolActivityGroup(parent=self.chat_body)
             self.chat_layout.insertWidget(self.chat_layout.count() - 1, group)
             self._active_tool_group = group
+            self._animate_in(group)
         group.add_card(card)
 
     def _add_bubble(self, author: str, body: str, *, kind: str = "assistant") -> _MessageBubble:
         self._dismiss_empty_state()
+        previous_group = getattr(self, "_active_tool_group", None)
+        if previous_group is not None:
+            previous_group.collapse()
         self._active_tool_group = None
         bubble = _MessageBubble(
             author,
@@ -1974,6 +2394,9 @@ class ChatPanelUIMixin:
         bubble.selection_clicked.connect(
             lambda shift, b=bubble: self._on_message_clicked(b, shift)
         )
+        bubble.edit_requested.connect(lambda text, b=bubble: self._prefill_for_edit(text, source=b))
+        bubble.retry_requested.connect(lambda b=bubble: self._retry_from_bubble(b))
+        bubble.delete_requested.connect(lambda b=bubble: self._delete_bubble(b))
         if self.is_selecting_messages():
             bubble.set_selectable(True)
         self.chat_layout.insertWidget(self.chat_layout.count() - 1, bubble)
@@ -1984,13 +2407,71 @@ class ChatPanelUIMixin:
             prefix = f"{author}: " if author else ""
             self.transcript.insertPlainText(f"{prefix}{body}\n")
         single_shot(self, 0, self._scroll_chat_to_bottom)
+        single_shot(self, 0, self._sync_chat_minimap)
         return bubble
+
+    def _remove_feed_from(self, widget: QWidget, *, inclusive: bool = True) -> None:
+        idx = self.chat_layout.indexOf(widget)
+        if idx < 0:
+            return
+        start = idx if inclusive else idx + 1
+        for position in range(self.chat_layout.count() - 1, start - 1, -1):
+            item = self.chat_layout.takeAt(position)
+            child = item.widget()
+            if child is not None:
+                child.hide()
+                child.setParent(None)
+                child.deleteLater()
+        self.chat_layout.addStretch(1)
+
+    def _rebuild_transcript(self) -> None:
+        self.transcript.clear()
+        for bubble in self._message_bubbles():
+            if not bubble.raw_text:
+                continue
+            author = ""
+            author_label = getattr(bubble, "author", None)
+            if author_label is not None:
+                author = author_label.text()
+            prefix = f"{author}: " if author else ""
+            self.transcript.insertPlainText(f"{prefix}{bubble.raw_text}\n")
+
+    def _previous_user_prompt_before(self, bubble: QWidget) -> str:
+        idx = self.chat_layout.indexOf(bubble)
+        if idx < 0:
+            return ""
+        for position in range(idx - 1, -1, -1):
+            item = self.chat_layout.itemAt(position)
+            candidate = item.widget() if item is not None else None
+            if isinstance(candidate, _MessageBubble) and candidate.kind == "user":
+                return candidate.raw_text
+        return ""
+
+    def _retry_from_bubble(self, bubble: QWidget) -> None:
+        if self.is_running():
+            self._set_status("Wait for the current turn to finish before retrying")
+            return
+        prompt = self._previous_user_prompt_before(bubble)
+        if not prompt:
+            self._set_status("No user prompt found to retry")
+            return
+        self._truncate_session_from_widget(bubble)
+        self._remove_feed_from(bubble)
+        self._rebuild_transcript()
+        self.set_prefilled_prompt(prompt, auto_send=True)
+
+    def _delete_bubble(self, bubble: QWidget) -> None:
+        self._truncate_session_from_widget(bubble, remove_only=True)
+        self._remove_feed_from(bubble, inclusive=True)
+        self._rebuild_transcript()
+        self._set_status("Message deleted")
+
     def _animate_in(self, widget: QWidget) -> None:
-        """Short fade-in owned by the centralized motion lifecycle helper."""
+        """Short forward lift + fade-in for new chat entries."""
         config_service = getattr(getattr(self, "state", None), "config_service", None)
         if not motion_allowed(config_service):
             return
-        fade_in(widget, 160)
+        fade_in(widget, 190, rise=9)
 
     def _add_tool_row(
         self,
@@ -2017,6 +2498,7 @@ class ChatPanelUIMixin:
                 meta={"title": title, "detail": detail, "ok": bool(ok)},
             )
         single_shot(self, 0, self._scroll_chat_to_bottom)
+        single_shot(self, 0, self._sync_chat_minimap)
         return card
 
     def _record_tool_card(self, key: str, title: str, detail: str, *, ok: bool = True) -> None:

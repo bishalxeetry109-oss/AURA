@@ -114,8 +114,6 @@ QLabel#dockTitleLabel {{
     color: {text};
     font-size: 8pt;
     font-weight: 700;
-    letter-spacing: 1.1px;
-    text-transform: uppercase;
     padding-left: 2px;
 }}
 QToolButton#dockTitleButton {{
@@ -171,7 +169,6 @@ QLabel#projectSelectorName {{
     color: {text};
     font-size: 9.5pt;
     font-weight: 700;
-    letter-spacing: 0.5px;
 }}
 QLabel#projectSelectorPath {{
     color: {faint};
@@ -224,8 +221,6 @@ QToolButton#gitHistoryHeader {{
     padding: 2px 6px;
     font-size: 7.5pt;
     font-weight: 700;
-    letter-spacing: 0.8px;
-    text-transform: uppercase;
 }}
 QToolButton#openEditorsHeader:hover,
 QToolButton#outlineHeader:hover,
@@ -566,8 +561,6 @@ QLabel#extensionsCount {{
     color: {faint};
     font-size: 7.5pt;
     font-weight: 700;
-    letter-spacing: 0.8px;
-    text-transform: uppercase;
     padding: 2px 12px 4px 12px;
 }}
 QToolButton#extensionsRefreshButton {{
@@ -608,7 +601,6 @@ QLabel#extensionBadge {{
     padding: 1px 6px;
     font-size: 7pt;
     font-weight: 700;
-    letter-spacing: 0.4px;
 }}
 QLabel#extensionBadge[disabled="true"] {{
     color: {str(t.get("error") or "#df556b")};
@@ -662,7 +654,6 @@ QLabel#sidebarPlanTitle {{
     color: {text};
     font-size: 11pt;
     font-weight: 700;
-    letter-spacing: 0.2px;
 }}
 QLabel#sidebarPlanProgress {{
     color: {accent_soft};
@@ -810,8 +801,6 @@ QLabel#chatHeaderMode {{
     padding: 1px 8px;
     font-size: 7.5pt;
     font-weight: 700;
-    letter-spacing: 0.6px;
-    text-transform: uppercase;
 }}
 QToolButton#kali-strip-btn {{
     background: transparent;
@@ -837,8 +826,6 @@ QLabel#sessionsHeader {{
     color: {text};
     font-size: 8pt;
     font-weight: 700;
-    letter-spacing: 1px;
-    text-transform: uppercase;
 }}
 QLabel#sessionsCount {{
     background: {surface_alt};
@@ -875,7 +862,6 @@ QLabel#planRailTitle {{
     color: {text};
     font-size: 11pt;
     font-weight: 700;
-    letter-spacing: 0.2px;
 }}
 QLabel#planRailProgress {{
     color: {accent_soft};
@@ -1056,8 +1042,6 @@ QLabel#panelTitle {{
     color: {faint};
     font-size: 7.5pt;
     font-weight: 700;
-    letter-spacing: 0.8px;
-    text-transform: uppercase;
 }}
 QTabWidget#terminalTabs {{
     background: transparent;
@@ -1130,8 +1114,6 @@ QLabel#intelControlLabel {{
     color: {faint};
     font-size: 7.5pt;
     font-weight: 700;
-    letter-spacing: 0.8px;
-    text-transform: uppercase;
     padding: 0 2px;
 }}
 QFrame#intelToolbar QComboBox {{
@@ -1282,7 +1264,6 @@ QLineEdit#paletteInput {{
 QLabel#paletteHint {{
     color: {muted};
     font-size: 8.25pt;
-    letter-spacing: 0.2px;
     padding: 5px 2px;
 }}
 """

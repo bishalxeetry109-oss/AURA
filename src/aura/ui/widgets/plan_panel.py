@@ -11,13 +11,17 @@ from aura.ui.qt import (
     QEasingCurve,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
+    QMenu,
     QPainter,
     QProgressBar,
     QPushButton,
     QRectF,
     QScrollArea,
+    QSize,
     Qt,
+    QToolButton,
     QVariantAnimation,
     QVBoxLayout,
     QWidget,
@@ -111,6 +115,7 @@ class PlanPanel(QWidget):
     """Sidebar page listing the current agent plan."""
 
     execute_requested = Signal()
+    steps_edited = Signal(list)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -187,6 +192,12 @@ class PlanPanel(QWidget):
         footer.setObjectName("sidebarPlanFooter")
         foot_lay = QHBoxLayout(footer)
         foot_lay.setContentsMargins(8, 4, 8, 8)
+        self.add_step_button = QPushButton("+ Add step", footer)
+        self.add_step_button.setObjectName("kali-btn-secondary-3d")
+        self.add_step_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.add_step_button.setToolTip("Add a plan step")
+        self.add_step_button.clicked.connect(self._add_step)
+        foot_lay.addWidget(self.add_step_button)
         self.execute_button = QPushButton("Execute Plan", footer)
         self.execute_button.setObjectName("kali-btn-primary-3d")
         self.execute_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -230,7 +241,7 @@ class PlanPanel(QWidget):
         self._empty_icon.setVisible(False)
         self._empty_label.setVisible(False)
         for index, step in enumerate(normalized):
-            row = self._make_row(index + 1, step["content"], step["status"])
+            row = self._make_row(index + 1, step["content"], step["status"], index)
             self._steps_layout.insertWidget(index, row)
             self._rows.append(row)
 
@@ -244,7 +255,7 @@ class PlanPanel(QWidget):
         self.execute_button.setVisible(True)
 
     # ------------------------------------------------------------ internal
-    def _make_row(self, number: int, content: str, status: str) -> QFrame:
+    def _make_row(self, number: int, content: str, status: str, index: int = -1) -> QFrame:
         row = _PlanStepCard(status)
         row_lay = QHBoxLayout(row)
         row_lay.setContentsMargins(8, 6, 8, 6)
@@ -255,18 +266,82 @@ class PlanPanel(QWidget):
         num_label.setFixedWidth(20)
         row_lay.addWidget(num_label)
 
-        glyph = QLabel()
-        glyph.setObjectName("kali-chip-3d")
+        glyph = QToolButton()
+        glyph.setObjectName("planStepToggle")
         glyph.setProperty("state", status)
         glyph.setFixedSize(20, 20)
-        glyph.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        glyph.setCursor(Qt.CursorShape.PointingHandCursor)
+        glyph.setToolTip("Mark step complete or pending")
         step_icon = _plan_step_icon(status)
         if not step_icon.isNull():
-            glyph.setPixmap(step_icon.pixmap(14, 14))
+            glyph.setIcon(step_icon)
+            glyph.setIconSize(QSize(14, 14))
+        glyph.clicked.connect(lambda _=False, i=index: self._toggle_step(i))
         row_lay.addWidget(glyph)
 
         text = QLabel(content)
         text.setObjectName("sidebarPlanStepText")
         text.setWordWrap(True)
         row_lay.addWidget(text, 1)
+        menu_btn = QToolButton(row)
+        menu_btn.setObjectName("kali-strip-btn")
+        menu_btn.setText("⋯")
+        menu_btn.setToolTip("Edit this step")
+        menu_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(menu_btn)
+        menu.addAction("Edit step…", lambda _=False, i=index: self._edit_step(i))
+        menu.addAction("Move up", lambda _=False, i=index: self._move_step(i, -1))
+        menu.addAction("Move down", lambda _=False, i=index: self._move_step(i, 1))
+        menu.addSeparator()
+        menu.addAction("Remove step", lambda _=False, i=index: self._remove_step(i))
+        menu_btn.setMenu(menu)
+        row_lay.addWidget(menu_btn)
         return row
+
+    def _emit_steps(self, steps: list[dict]) -> None:
+        self.set_steps(steps)
+        self.steps_edited.emit([dict(step) for step in steps])
+
+    def _add_step(self) -> None:
+        text, ok = QInputDialog.getText(self, "Add Plan Step", "Step description:")
+        if not ok or not text.strip():
+            return
+        steps = [dict(step) for step in self._steps]
+        steps.append({"content": text.strip(), "status": "pending"})
+        self._emit_steps(steps)
+
+    def _edit_step(self, index: int) -> None:
+        steps = [dict(step) for step in self._steps]
+        if not (0 <= index < len(steps)):
+            return
+        text, ok = QInputDialog.getText(
+            self, "Edit Plan Step", "Step description:", text=steps[index]["content"]
+        )
+        if not ok or not text.strip():
+            return
+        steps[index]["content"] = text.strip()
+        self._emit_steps(steps)
+
+    def _move_step(self, index: int, delta: int) -> None:
+        steps = [dict(step) for step in self._steps]
+        target = index + delta
+        if not (0 <= index < len(steps) and 0 <= target < len(steps)):
+            return
+        steps[index], steps[target] = steps[target], steps[index]
+        self._emit_steps(steps)
+
+    def _remove_step(self, index: int) -> None:
+        steps = [dict(step) for step in self._steps]
+        if not (0 <= index < len(steps)):
+            return
+        del steps[index]
+        self._emit_steps(steps)
+
+    def _toggle_step(self, index: int) -> None:
+        steps = [dict(step) for step in self._steps]
+        if not (0 <= index < len(steps)):
+            return
+        status = str(steps[index].get("status", "pending")).lower()
+        steps[index]["status"] = "pending" if status in _DONE_STATES else "completed"
+        self.set_steps(steps)
+        self.steps_edited.emit(steps)

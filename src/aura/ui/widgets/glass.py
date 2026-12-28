@@ -398,6 +398,10 @@ class GlassDialog(QDialog):
         self._root.addLayout(self.footer)
         self.primary_button: GlassButton | None = None
         self.secondary_button: GlassButton | None = None
+        from aura.ui.widgets.living_chrome import attach_pointer_light
+
+        self.pointer_light = attach_pointer_light(self, active_tokens())
+        self.pointer_light.raise_()
 
     def add_action(self, text: str, *, primary: bool = False, callback=None) -> GlassButton:
         button = GlassButton(text, variant="primary" if primary else "secondary", parent=self)
@@ -412,6 +416,11 @@ class GlassDialog(QDialog):
 
     def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
         super().showEvent(event)
+        light = getattr(self, "pointer_light", None)
+        if light is not None:
+            light.set_tokens(active_tokens())
+            light.follow_host()
+            light.raise_()
         if motion_allowed():
             from aura.ui.motion import fade_window
 

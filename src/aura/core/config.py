@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -226,6 +227,9 @@ class AppConfig(BaseModel):
     # Optional accent override (hex) for the Aurora Glass chrome; empty = theme default.
     accent_color: str = ""
     ambient_background: bool = True
+    # Ambient depth level: "subtle" | "balanced" | "cinematic" scales the live
+    # 3D stage (parallax strength, glow intensity and pane presence).
+    depth_level: str = "balanced"
     # Aurora Glass chrome. Off falls back to the flat lightweight surfaces.
     glass_effects: bool = True
     # Interface density: "comfortable" (default) or "compact" (tighter chrome).
@@ -318,13 +322,24 @@ class ConfigService:
                 handle.write(text)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(tmp_path, self.path)
+            self._replace_with_retry(tmp_path)
         except OSError:
             try:
                 tmp_path.unlink()
             except OSError:
                 pass
             raise
+
+    def _replace_with_retry(self, tmp_path: Path, attempts: int = 6) -> None:
+        """Replace the config file, retrying transient Windows sharing locks."""
+        for attempt in range(attempts):
+            try:
+                os.replace(tmp_path, self.path)
+                return
+            except PermissionError:
+                if attempt == attempts - 1:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
 
     def mark_explicit(self, *keys: str) -> None:
         """Remember settings the user chose, so ``.env`` cannot override them."""

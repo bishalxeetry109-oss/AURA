@@ -234,9 +234,21 @@ class ModelDialog(QDialog):
         self._build_ui()
         self._load()
         self._refresh_model_list()
+        from aura.ui.widgets.living_chrome import attach_pointer_light
+
+        self.pointer_light = attach_pointer_light(self)
+        self.pointer_light.raise_()
 
     def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
         super().showEvent(event)
+        try:
+            from aura.ui.theme.tokens import active_tokens
+
+            self.pointer_light.set_tokens(active_tokens())
+            self.pointer_light.follow_host()
+            self.pointer_light.raise_()
+        except Exception:
+            pass
         try:
             from aura.ui.motion import fade_window, motion_allowed
 
@@ -420,6 +432,9 @@ class ModelDialog(QDialog):
         layout.addWidget(model_group)
 
         scroll.setWidget(body)
+        from aura.ui.widgets.scroll_edge_shade import ScrollEdgeShade
+
+        self._scroll_shade = ScrollEdgeShade(scroll)
         outer.addWidget(scroll, 1)
 
         footer = QWidget()

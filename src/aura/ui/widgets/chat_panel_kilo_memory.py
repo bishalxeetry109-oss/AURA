@@ -14,9 +14,21 @@ class ChatPanelKiloMemoryMixin:
         self._session_digest_turns = turns[-24:]
 
     def _session_digest_block(self) -> str:
-        from aura.core.context_budget import session_digest
-    
-        return session_digest(list(getattr(self, "_session_digest_turns", []) or []))
+        from aura.core.context_budget import compact_session_digest
+
+        turns = list(getattr(self, "_session_digest_turns", []) or [])
+        if not turns:
+            return ""
+        try:
+            config = getattr(self.state.config_service, "config", None)
+            ai = getattr(config, "ai", None)
+            configured = int(getattr(ai, "ollama_context_tokens", 0) or 0)
+        except (TypeError, ValueError):
+            configured = 0
+        # The digest shares the prompt budget with tools, repo map and attached
+        # context: keep it to a small token slice of the configured window.
+        cap = max(120, min(320, int(configured * 0.06))) if configured > 0 else 240
+        return compact_session_digest(turns, max_tokens=cap)
 
     def _project_memory_root(self) -> str:
         root = getattr(self.state.workspace, "root", None)

@@ -5,8 +5,11 @@ of repeating labels, badges and empty-state markup.
 """
 from __future__ import annotations
 
+import math
+
 from aura.ui.qt import (
     QColor,
+    QEasingCurve,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -22,6 +25,43 @@ from aura.ui.qt import (
     QVBoxLayout,
     QWidget,
 )
+
+SHEEN_DURATION_MS = 260
+SHEEN_EASING = QEasingCurve.Type.OutCubic
+_SHEEN_DEPTH_SCALE = 1.0
+_SHEEN_BUSY = False
+
+
+def set_sheen_depth_scale(scale: float) -> None:
+    """Depth Level multiplier: cinematic sweeps a little faster, subtle slower."""
+    global _SHEEN_DEPTH_SCALE
+    _SHEEN_DEPTH_SCALE = max(0.2, min(2.0, float(scale)))
+
+
+def set_sheen_busy(on: bool) -> None:
+    """While the agent is generating, hover sweeps run a little faster."""
+    global _SHEEN_BUSY
+    _SHEEN_BUSY = bool(on)
+
+
+def sheen_duration_for(glint_rate: float = 1.0) -> int:
+    """Duration for one hover sweep at the current Depth Level and theme tempo."""
+    rate = max(0.4, min(1.9, float(glint_rate)))
+    base = SHEEN_DURATION_MS / (0.6 + 0.4 * rate)
+    paced = base / (0.55 + 0.45 * _SHEEN_DEPTH_SCALE)
+    if _SHEEN_BUSY:
+        paced *= 0.7
+    return max(90, int(paced))
+
+
+def sheen_animation(parent: QWidget | None = None, glint_rate: float = 1.0) -> QVariantAnimation:
+    """The shared hover-sheen cadence for headers, chips and panel tabs."""
+    anim = QVariantAnimation(parent)
+    anim.setDuration(sheen_duration_for(glint_rate))
+    anim.setEasingCurve(SHEEN_EASING)
+    anim.setStartValue(0.0)
+    anim.setEndValue(1.0)
+    return anim
 
 
 def paint_panel_tab(
@@ -113,6 +153,26 @@ def paint_panel_tab(
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(pillar_fill)
     painter.drawRoundedRect(pillar, 1.5, 1.5)
+    if level > 0.01:
+        try:
+            from aura.ui.widgets.foreground_atmosphere import shaft_sprite
+
+            sprite = shaft_sprite(accent.name())
+            bloom_len = max(slab.width() * 0.90, 44.0)
+            bloom_thick = max(slab.height() * 1.5, 22.0)
+            painter.save()
+            painter.translate(QPointF(slab.left() + 9.0, slab.center().y()))
+            painter.scale(1.0, max(0.02, bloom_thick / bloom_len))
+            painter.setOpacity(min(1.0, 0.34 * level))
+            half = bloom_len / 2.0
+            painter.drawPixmap(
+                QRectF(-half, -half, bloom_len, bloom_len),
+                sprite,
+                QRectF(sprite.rect()),
+            )
+            painter.restore()
+        except Exception:
+            pass
     painter.restore()
     return True
 
@@ -147,6 +207,34 @@ class SectionHeader(QWidget):
         self._hover_anim = QVariantAnimation(self)
         self._hover_anim.setDuration(160)
         self._hover_anim.valueChanged.connect(self._on_hover_value)
+        self._sheen = 0.0
+        self._sheen_gain = 1.0
+        self._sheen_anim = sheen_animation(self)
+        self._sheen_anim.valueChanged.connect(self._on_sheen_value)
+
+    def _on_sheen_value(self, value) -> None:
+        self._sheen = float(value)
+        self.update()
+
+    def sheen_level(self) -> float:
+        return float(self._sheen)
+
+    def sheen_gain(self) -> float:
+        return float(self._sheen_gain)
+
+    def sheen_gain_for_panel(self) -> float:
+        """Full gain while this header's dock holds focus, quieter otherwise."""
+        from aura.ui.qt import QApplication, QDockWidget
+
+        focused = QApplication.focusWidget()
+        if focused is None:
+            return 1.0
+        node = self.parentWidget()
+        while node is not None and not isinstance(node, QDockWidget):
+            node = node.parentWidget()
+        if node is None:
+            return 1.0
+        return 1.0 if (focused is node or node.isAncestorOf(focused)) else 0.35
 
     def set_title(self, text: str) -> None:
         self.label.setText(text.upper())
@@ -176,10 +264,20 @@ class SectionHeader(QWidget):
         self._hover_anim.start()
 
     def enterEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        from aura.ui.motion import motion_allowed
+
         self._animate_hover(1.0)
+        self._sheen_gain = self.sheen_gain_for_panel()
+        if motion_allowed():
+            self._sheen_anim.stop()
+            self._sheen_anim.setDuration(sheen_duration_for())
+            self._sheen = 0.0
+            self._sheen_anim.start()
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        self._sheen_anim.stop()
+        self._sheen = 0.0
         self._animate_hover(0.0)
         super().leaveEvent(event)
 
@@ -188,6 +286,24 @@ class SectionHeader(QWidget):
 
         painter = QPainter(self)
         paint_panel_tab(painter, QRectF(self.rect()), self._hover, active_tokens())
+        t = self._sheen
+        if 0.0 < t < 0.999:
+            fade = math.sin(math.pi * t)
+            if fade > 0.01:
+                body = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+                radius = min(7.0, body.height() / 2.0)
+                path = QPainterPath()
+                path.addRoundedRect(body, radius, radius)
+                painter.setClipPath(path)
+                band = max(16.0, body.width() * 0.26)
+                x = body.left() - band + (body.width() + band * 2.0) * t
+                grad = QLinearGradient(x - band, body.top(), x + band, body.bottom())
+                grad.setColorAt(0.0, QColor(255, 255, 255, 0))
+                grad.setColorAt(0.5, QColor(255, 255, 255, int(52 * fade * self._sheen_gain)))
+                grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(grad)
+                painter.drawRect(body)
         painter.end()
 
 

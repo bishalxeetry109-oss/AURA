@@ -42,6 +42,7 @@ from aura.ui.widgets.chat_3d import SLAB_PAD, ChatSlab
 from aura.ui.widgets.depth_empty import DepthEmptyState
 from aura.ui.widgets.diff_view import UnifiedDiffHighlighter
 from aura.ui.widgets.file_icons import file_icon, ui_icon
+from aura.ui.widgets.sidebar_3d import CompactRowDelegate
 
 ROLE_INDEX = 256
 ROLE_STAGED = 257
@@ -85,6 +86,9 @@ class _HunkStageDialog(QDialog):
                 body_layout.addWidget(check)
             body_layout.addStretch(1)
             scroll.setWidget(body)
+            from aura.ui.widgets.scroll_edge_shade import ScrollEdgeShade
+
+            self._hunk_shade = ScrollEdgeShade(scroll)
             layout.addWidget(scroll, 1)
 
         buttons = QDialogButtonBox(
@@ -96,6 +100,21 @@ class _HunkStageDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        from aura.ui.widgets.living_chrome import attach_pointer_light
+
+        self.pointer_light = attach_pointer_light(self)
+        self.pointer_light.raise_()
+
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().showEvent(event)
+        try:
+            from aura.ui.theme.tokens import active_tokens
+
+            self.pointer_light.set_tokens(active_tokens())
+            self.pointer_light.follow_host()
+            self.pointer_light.raise_()
+        except Exception:
+            pass
 
     def selected_indices(self) -> list[int]:
         return [i for i, check in enumerate(self._checks) if check.isChecked()]
@@ -356,6 +375,11 @@ class GitPanel(QWidget):
     def _build_status_tree(self) -> QWidget:
         self.tree = QTreeWidget()
         self.tree.setObjectName("flatTree")
+        self.tree.setMouseTracking(True)
+        self.tree.setItemDelegate(CompactRowDelegate(self.tree))
+        from aura.ui.widgets.scroll_edge_shade import ScrollEdgeShade
+
+        self._tree_shade = ScrollEdgeShade(self.tree)
         self.tree.setHeaderHidden(True)
         # Column 0: file name (+ icon); column 1: right-aligned status letter.
         self.tree.setColumnCount(2)
@@ -433,6 +457,11 @@ class GitPanel(QWidget):
 
         self.history_tree = QTreeWidget()
         self.history_tree.setObjectName("flatTree")
+        self.history_tree.setMouseTracking(True)
+        self.history_tree.setItemDelegate(CompactRowDelegate(self.history_tree))
+        from aura.ui.widgets.scroll_edge_shade import ScrollEdgeShade
+
+        self._history_shade = ScrollEdgeShade(self.history_tree)
         self.history_tree.setHeaderHidden(True)
         self.history_tree.setColumnCount(2)
         self.history_tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)

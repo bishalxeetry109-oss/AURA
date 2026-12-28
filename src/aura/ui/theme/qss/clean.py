@@ -79,7 +79,6 @@ QLabel#kali-title-label {{
     color: {text};
     font-size: 9.5pt;
     font-weight: 600;
-    letter-spacing: 0.4px;
 }}
 QToolBar#appHeaderBar {{
     background: {t["bg"]};
@@ -505,7 +504,6 @@ QDockWidget::title {{
     color: {faint};
     border-bottom: 1px solid {border_subtle};
     padding: 8px 12px;
-    letter-spacing: 0.5px;
 }}
 QStatusBar {{
     background: {t["sidebar"]};
@@ -780,7 +778,6 @@ QLabel#projectSelectorName {{
     color: {text};
     font-size: 8pt;
     font-weight: 700;
-    letter-spacing: 0.8px;
 }}
 QWidget#explorerFilterBar {{
     background: {t["sidebar"]};

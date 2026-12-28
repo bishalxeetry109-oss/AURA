@@ -14,6 +14,9 @@ from aura.ui.qt import (
     QWidget,
     Signal,
 )
+from aura.ui.widgets.sidebar_3d import CompactRowDelegate
+
+_OutlineItemDelegate = CompactRowDelegate
 
 _KIND_GLYPHS = {
     "class": "\u25c6",
@@ -72,13 +75,23 @@ class OutlineView(QWidget):
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.list.setIconSize(QSize(14, 14))
+        self.list.setMouseTracking(True)
+        self.list.setItemDelegate(_OutlineItemDelegate(self.list))
         self.list.itemClicked.connect(self._on_item_clicked)
         self.list.itemActivated.connect(self._on_item_clicked)
+        from aura.ui.widgets.scroll_edge_shade import ScrollEdgeShade
+
+        self._scroll_shade = ScrollEdgeShade(self.list)
         lay.addWidget(self.list)
         self.setVisible(False)
 
     def _toggle_collapsed(self) -> None:
-        self._collapsed = not self._collapsed
+        collapsed = not self._collapsed
+        if collapsed:
+            from aura.ui.widgets.section_motion import play_collapse_ghost
+
+            play_collapse_ghost(self.parentWidget() or self.window(), self.list)
+        self._collapsed = collapsed
         self.list.setVisible(not self._collapsed)
         self._refresh_header()
 

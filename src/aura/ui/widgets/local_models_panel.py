@@ -571,6 +571,9 @@ class LocalModelsPanel(QWidget):
         layout.addWidget(log_group)
 
         scroll.setWidget(body)
+        from aura.ui.widgets.scroll_edge_shade import ScrollEdgeShade
+
+        self._scroll_shade = ScrollEdgeShade(scroll)
         outer_layout.addWidget(scroll, 1)
 
     def apply_tokens(self, tokens: dict | None = None, animated: bool | None = None) -> None:

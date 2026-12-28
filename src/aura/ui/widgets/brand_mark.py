@@ -27,6 +27,7 @@ from aura.ui.qt import (
     QTimer,
     QWidget,
 )
+from aura.ui.widgets.art_assets import CRYSTAL_PRISM, art_pixmap, paint_centered_pixmap
 
 MARK_SIZE = 24
 MARK_CLEARANCE = 10
@@ -219,6 +220,11 @@ class HoloMark(QWidget):
         painter.setBrush(halo)
         painter.drawEllipse(QPointF(cx, cy), w * 0.54, w * 0.54)
 
+        prism = art_pixmap(CRYSTAL_PRISM)
+        if self._size >= 48 and not prism.isNull():
+            sway = math.sin(phase * 0.55) * 6.0
+            paint_centered_pixmap(painter, cx, cy + w * 0.03, w * 1.02, prism, rotation=sway, opacity=0.44)
+
         side = w * 0.55
         depth = w * 0.072
         radius = w * 0.17
@@ -326,4 +332,114 @@ class HoloMark(QWidget):
         painter.drawText(text_rect.translated(0.0, 1.6), glyph, "K")
         painter.setPen(QColor("#ffffff"))
         painter.drawText(text_rect, glyph, "K")
+        painter.end()
+
+
+class CrystalMark(QWidget):
+    """Faceted crystal emblem painted from the generated prism artwork.
+
+    Wraps the crystal in a breathing aurora halo, a tilted orbit ring and a
+    slow 3D sway so the splash reads as a lit product gem instead of a flat
+    glyph. Honours reduced motion by holding the rest pose.
+    """
+
+    def __init__(
+        self,
+        tokens: dict | None = None,
+        size: int = 80,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setFixedSize(size, size)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._tokens = dict(tokens or {})
+        self._animated = True
+        self._phase = 0.0
+        self._clock = QElapsedTimer()
+        self._clock.start()
+        self._timer = QTimer(self)
+        self._timer.setInterval(40)
+        self._timer.timeout.connect(self._tick)
+
+    def set_tokens(self, tokens: dict | None) -> None:
+        self._tokens = dict(tokens or {})
+        self.update()
+
+    def set_animated(self, on: bool) -> None:
+        self._animated = bool(on)
+        if self._animated and self.isVisible():
+            self._timer.start()
+        else:
+            self._timer.stop()
+        self.update()
+
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().showEvent(event)
+        if self._animated:
+            self._timer.start()
+
+    def hideEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().hideEvent(event)
+        self._timer.stop()
+
+    def _tick(self) -> None:
+        self._phase = self._clock.elapsed() / 1000.0
+        self.update()
+
+    def _aurora(self) -> tuple[str, str, str]:
+        colors = self._tokens.get("aurora")
+        if isinstance(colors, (list, tuple)) and len(colors) >= 3:
+            return (str(colors[0]), str(colors[1]), str(colors[2]))
+        return _DEFAULT_AURORA
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        w, h = float(self.width()), float(self.height())
+        cx, cy = w / 2.0, h / 2.0
+        side = min(w, h)
+        phase = self._phase if self._animated else 0.0
+        aurora = self._aurora()
+        pulse = 0.5 + 0.5 * math.sin(phase * 1.35)
+
+        halo = QRadialGradient(QPointF(cx, cy), side * 0.62)
+        hc = QColor(aurora[1])
+        hc.setAlphaF(0.30 + 0.12 * pulse)
+        hm = QColor(aurora[0])
+        hm.setAlphaF(0.14 + 0.06 * pulse)
+        he = QColor(aurora[2])
+        he.setAlphaF(0.0)
+        halo.setColorAt(0.0, hc)
+        halo.setColorAt(0.55, hm)
+        halo.setColorAt(1.0, he)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(halo))
+        painter.drawEllipse(QPointF(cx, cy), side * 0.62, side * 0.62)
+
+        painter.save()
+        painter.translate(cx, cy + side * 0.04)
+        painter.rotate(-16.0 + 6.0 * math.sin(phase * 0.5))
+        ring = QColor(aurora[2])
+        ring.setAlphaF(0.52)
+        painter.setPen(QPen(ring, 1.1))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(QRectF(-side * 0.50, -side * 0.16, side * 1.0, side * 0.32))
+        moon = QColor("#ffffff")
+        moon.setAlphaF(0.92)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(moon)
+        orbit = phase * 0.85
+        painter.drawEllipse(
+            QPointF(math.cos(orbit) * side * 0.50, math.sin(orbit) * side * 0.16),
+            max(1.4, side * 0.024),
+            max(1.4, side * 0.024),
+        )
+        painter.restore()
+
+        prism = art_pixmap(CRYSTAL_PRISM)
+        if not prism.isNull():
+            sway = math.sin(phase * 0.6) * 7.0
+            bob = math.sin(phase * 0.9) * side * 0.025
+            paint_centered_pixmap(painter, cx, cy + bob, side * 0.86, prism, rotation=sway, opacity=1.0)
         painter.end()

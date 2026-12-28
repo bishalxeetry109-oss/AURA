@@ -10,11 +10,15 @@ from __future__ import annotations
 from typing import Any
 
 from aura.ui.theme.color import _rgba
+from aura.ui.theme.materials import foreground_for
 from aura.ui.theme.palettes import LIGHT_THEMES
 
 
 def _glass_tokens(theme: str, t: dict[str, Any]) -> dict[str, str]:
     light = theme in LIGHT_THEMES
+    fg = foreground_for(theme)
+    thumb_scale = max(0.5, min(1.4, float(fg.get("mote_alpha", 1.0))))
+    thumb_hover_scale = max(0.4, min(1.5, float(fg.get("glint_rate", 1.0))))
     if light:
         return {
             "panel_a": "rgba(255, 255, 255, 0.82)",
@@ -40,6 +44,11 @@ def _glass_tokens(theme: str, t: dict[str, Any]) -> dict[str, str]:
             "inset_lo": "rgba(255, 255, 255, 0.96)",
             "thumb": "rgba(15, 23, 42, 0.22)",
             "thumb_hover": "rgba(15, 23, 42, 0.35)",
+            "thumb_a": f"rgba(15, 23, 42, {min(0.22, 0.15 * thumb_scale):.2f})",
+            "thumb_b": f"rgba(15, 23, 42, {min(0.34, 0.26 * thumb_scale):.2f})",
+            "thumb_hi_a": f"rgba(15, 23, 42, {min(0.38, 0.28 * thumb_hover_scale):.2f})",
+            "thumb_hi_b": f"rgba(15, 23, 42, {min(0.55, 0.42 * thumb_hover_scale):.2f})",
+            "thumb_border": "rgba(15, 23, 42, 0.10)",
         }
     return {
         "panel_a": "rgba(255, 255, 255, 0.075)",
@@ -65,6 +74,11 @@ def _glass_tokens(theme: str, t: dict[str, Any]) -> dict[str, str]:
         "inset_lo": "rgba(255, 255, 255, 0.055)",
         "thumb": "rgba(255, 255, 255, 0.20)",
         "thumb_hover": "rgba(255, 255, 255, 0.34)",
+        "thumb_a": f"rgba(255, 255, 255, {min(0.16, 0.09 * thumb_scale):.2f})",
+        "thumb_b": f"rgba(255, 255, 255, {min(0.34, 0.22 * thumb_scale):.2f})",
+        "thumb_hi_a": f"rgba(255, 255, 255, {min(0.32, 0.21 * thumb_hover_scale):.2f})",
+        "thumb_hi_b": f"rgba(255, 255, 255, {min(0.52, 0.38 * thumb_hover_scale):.2f})",
+        "thumb_border": "rgba(255, 255, 255, 0.16)",
     }
 
 
@@ -189,7 +203,6 @@ QLabel#titleProjectChip, QToolButton#titleProjectChip {{
     color: {muted};
     font-size: 8pt;
     font-weight: 600;
-    letter-spacing: 0.2px;
 }}
 QToolButton#titleProjectChip:hover {{
     background: {g["glass_hover"]};
@@ -201,21 +214,32 @@ QToolButton#titleProjectChip::menu-indicator {{
     width: 0px;
 }}
 QToolButton#kali-win-btn, QToolButton#kali-win-close {{
-    background: transparent;
-    border: 1px solid transparent;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 {g["recess_hi"]}, stop:0.55 {g["recess_mid"]}, stop:1 {g["recess_lo"]});
+    border: 1px solid {g["stroke_soft"]};
+    border-top-color: {g["recess_hi"]};
+    border-bottom-color: {g["specular"]};
     border-radius: 9px;
     color: {muted};
 }}
-QToolButton#kali-win-btn:hover {{
+QToolButton#kali-win-btn:hover, QToolButton#kali-win-close:hover {{
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-        stop:0 {g["glass_a"]}, stop:1 {g["glass_b"]});
+        stop:0 {g["glass_hover"]}, stop:0.6 {g["glass_a"]}, stop:1 {g["glass_b"]});
     border: 1px solid {g["stroke_soft"]};
     border-top-color: {g["specular"]};
+    border-bottom-color: {accent_45};
     color: {text};
 }}
+QToolButton#kali-win-btn:pressed, QToolButton#kali-win-close:pressed {{
+    background: {g["recess_mid"]};
+    border-top-color: {g["recess_hi"]};
+    border-bottom-color: {g["stroke_soft"]};
+}}
 QToolButton#kali-win-close:hover {{
-    background: {error};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 {_rgba("#ffffff", 0.24)}, stop:0.45 {error}, stop:1 {error});
     border-color: {error};
+    border-top-color: {_rgba("#ffffff", 0.55)};
     color: #ffffff;
 }}
 
@@ -302,6 +326,14 @@ QDockWidget#dock_terminal[side="top"] {{
 QDockWidget#dock_terminal > QWidget {{
     background: transparent;
 }}
+QStatusBar {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 {g["panel_a"]}, stop:0.55 {g["panel_c"]}, stop:1 {g["panel_b"]});
+    border-top: 1px solid {g["specular"]};
+    border-bottom: none;
+    color: {muted};
+}}
+QStatusBar::item {{ border: none; }}
 QWidget#toastStack {{
     background: transparent;
 }}
@@ -314,7 +346,6 @@ QLabel#dockTitleLabel {{
     color: {muted};
     font-size: 8pt;
     font-weight: 600;
-    letter-spacing: 0.6px;
     border-left: 2px solid {accent_55};
     padding-left: 7px;
 }}
@@ -748,7 +779,6 @@ QLabel#switcherTitle {{
     color: {muted};
     font-size: 8pt;
     font-weight: 600;
-    letter-spacing: 0.6px;
 }}
 
 /* ---- Status bar: floating glass ribbon ---------------------------- */
@@ -784,6 +814,17 @@ QStatusBar QToolButton {{
     border-radius: 8px;
     padding: 0 7px;
     color: {muted};
+}}
+QStatusBar QLabel#projectIndicator:hover,
+QStatusBar QLabel#indexIndicator:hover,
+QStatusBar QLabel#modelIndicator:hover,
+QStatusBar QLabel#usageIndicator:hover,
+QStatusBar QLabel#costIndicator:hover,
+QStatusBar QLabel#agentIndicator:hover {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 {g["glass_hover"]}, stop:1 {g["glass_a"]});
+    border-color: {accent_45};
+    border-top-color: {g["specular"]};
 }}
 QStatusBar QToolButton:hover {{
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
@@ -843,13 +884,23 @@ QScrollBar:vertical {{
     margin: 2px;
 }}
 QScrollBar::handle:vertical {{
-    background: {g["thumb"]};
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0 {g["thumb_a"]}, stop:0.5 {g["thumb_b"]}, stop:1 {g["thumb_a"]});
+    border: 1px solid {g["thumb_border"]};
+    border-top-color: {g["specular"]};
     border-radius: 4px;
     min-height: 32px;
     margin: 2px;
 }}
 QScrollBar::handle:vertical:hover {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0 {g["thumb_hi_a"]}, stop:0.5 {g["thumb_hi_b"]}, stop:1 {g["thumb_hi_a"]});
+    border-color: {accent_45};
+    border-top-color: {g["specular"]};
+}}
+QScrollBar::handle:vertical:pressed {{
     background: {g["thumb_hover"]};
+    border-color: {accent_soft};
 }}
 QScrollBar:horizontal {{
     background: transparent;
@@ -857,13 +908,54 @@ QScrollBar:horizontal {{
     margin: 2px;
 }}
 QScrollBar::handle:horizontal {{
-    background: {g["thumb"]};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 {g["thumb_a"]}, stop:0.5 {g["thumb_b"]}, stop:1 {g["thumb_a"]});
+    border: 1px solid {g["thumb_border"]};
+    border-top-color: {g["specular"]};
     border-radius: 4px;
     min-width: 32px;
     margin: 2px;
 }}
 QScrollBar::handle:horizontal:hover {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 {g["thumb_hi_a"]}, stop:0.5 {g["thumb_hi_b"]}, stop:1 {g["thumb_hi_a"]});
+    border-color: {accent_45};
+    border-top-color: {g["specular"]};
+}}
+QScrollBar::handle:horizontal:pressed {{
     background: {g["thumb_hover"]};
+    border-color: {accent_soft};
+}}
+/* Focus-lit thumb: the scroll area holding keyboard focus brightens its handle */
+QScrollBar[depthFocus="true"]::handle:vertical {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0 {g["thumb_hi_a"]}, stop:0.5 {g["thumb_hi_b"]}, stop:1 {g["thumb_hi_a"]});
+    border: 1px solid {accent_45};
+    border-top-color: {g["specular"]};
+}}
+QScrollBar[depthFocus="true"]::handle:horizontal {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 {g["thumb_hi_a"]}, stop:0.5 {g["thumb_hi_b"]}, stop:1 {g["thumb_hi_a"]});
+    border: 1px solid {accent_45};
+    border-top-color: {g["specular"]};
+}}
+QScrollBar[depthFocus="true"]::handle:vertical:hover,
+QScrollBar[depthFocus="true"]::handle:horizontal:hover {{
+    background: {g["thumb_hover"]};
+    border-color: {accent_70};
+}}
+/* Typing echo: a keypress in the focused scroll area pulses its thumb */
+QScrollBar[depthPulse="true"]::handle:vertical {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0 {g["thumb_hi_a"]}, stop:0.5 {g["thumb_hi_b"]}, stop:1 {g["thumb_hi_a"]});
+    border: 1px solid {accent_70};
+    border-top-color: {g["specular"]};
+}}
+QScrollBar[depthPulse="true"]::handle:horizontal {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 {g["thumb_hi_a"]}, stop:0.5 {g["thumb_hi_b"]}, stop:1 {g["thumb_hi_a"]});
+    border: 1px solid {accent_70};
+    border-top-color: {g["specular"]};
 }}
 QScrollBar::add-line, QScrollBar::sub-line {{
     width: 0px;
@@ -954,7 +1046,6 @@ QLabel#heroRecentCaption {{
     color: {muted};
     font-size: 7.25pt;
     font-weight: 600;
-    letter-spacing: 1px;
 }}
 
 /* ---- Chat surface refinements (keeps chat_qss grammar) ----------- */

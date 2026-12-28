@@ -20,7 +20,10 @@ import math
 from aura.ui.qt import (
     QBrush,
     QColor,
+    QCursor,
+    QEasingCurve,
     QElapsedTimer,
+    QEvent,
     QLinearGradient,
     QPainter,
     QPen,
@@ -35,6 +38,7 @@ from aura.ui.qt import (
     QWidget,
 )
 from aura.ui.theme.materials import DEFAULT_MATERIAL, motion_material_for
+from aura.ui.widgets.foreground_atmosphere import shaft_sprite
 
 _DEFAULT_AURORA = ("#4d6bff", "#8b5cf6", "#22d3ee")
 
@@ -171,6 +175,81 @@ def accent_soft_color(tokens: dict | None, accent: str) -> str:
     return str((tokens or {}).get("accent_soft") or accent)
 
 
+def paint_pointer_glow(
+    painter: QPainter,
+    rect: QRect,
+    pointer_x: float,
+    tokens: dict | None = None,
+    *,
+    intensity: float = 1.0,
+) -> bool:
+    """Paint the shared pointer-tracked light for chrome surfaces.
+
+    This is the same light source the command capsule uses: a soft accent
+    bloom pooled under the cursor x plus a narrow top-edge glint. It is kept
+    weak enough that header text stays crisp.
+    """
+    strength = max(0.0, min(1.0, float(intensity)))
+    width = float(rect.width())
+    height = float(rect.height())
+    if strength <= 0.01 or width <= 0.0 or height <= 0.0:
+        return False
+    tokens = tokens or {}
+    light = _is_light(tokens)
+    aurora = _aurora(tokens)
+    accent = QColor(str(tokens.get("accent") or aurora[0]))
+    if not accent.isValid():
+        accent = QColor(aurora[0])
+    glow_color = QColor(aurora[1])
+    if not glow_color.isValid():
+        glow_color = accent
+
+    px = float(rect.left()) + max(-24.0, min(width + 24.0, float(pointer_x)))
+    cy = float(rect.top()) + height * 0.5
+    radius = max(72.0, min(width * 0.42, height * 4.8))
+    peak = (0.065 if light else 0.145) * strength
+
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setPen(Qt.PenStyle.NoPen)
+
+    pool = QRadialGradient(QPointF(px, cy), radius)
+    core = QColor(accent)
+    core.setAlphaF(min(1.0, peak))
+    mid = QColor(glow_color)
+    mid.setAlphaF(min(1.0, peak * 0.42))
+    edge = QColor(accent)
+    edge.setAlphaF(0.0)
+    pool.setColorAt(0.0, core)
+    pool.setColorAt(0.46, mid)
+    pool.setColorAt(1.0, edge)
+    painter.setBrush(pool)
+    painter.drawEllipse(QPointF(px, cy), radius, radius)
+
+    glint = max(64.0, width * 0.16)
+    line_y = float(rect.top()) + 0.8
+    glint_grad = QLinearGradient(px - glint, 0.0, px + glint, 0.0)
+    clear = QColor(accent)
+    clear.setAlphaF(0.0)
+    hot = QColor(255, 255, 255)
+    hot.setAlphaF(min(1.0, (0.30 if light else 0.48) * strength))
+    glint_grad.setColorAt(0.0, clear)
+    glint_grad.setColorAt(0.5, hot)
+    glint_grad.setColorAt(1.0, clear)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.setPen(QPen(QBrush(glint_grad), 1.4))
+    painter.drawLine(QPointF(rect.left(), line_y), QPointF(rect.right(), line_y))
+
+    # A tiny specular dot above the header text makes the light read as a
+    # source rather than a generic gradient.
+    dot_r = max(1.2, min(2.4, height * 0.055))
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(255, 255, 255, int(150 * strength)))
+    painter.drawEllipse(QPointF(px, line_y + dot_r), dot_r, dot_r)
+    painter.restore()
+    return True
+
+
 def paint_beacon(
     painter: QPainter,
     size: int,
@@ -275,6 +354,9 @@ class ChromeSweep(QWidget):
         self._material = motion_material_for("dark")
         self._animated = True
         self._phase = 0.0
+        self._pointer_x = 0.0
+        self._pointer_alpha = 0.0
+        self._pointer_target: float | None = None
         self.setObjectName("chromeSweep")
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -309,6 +391,10 @@ class ChromeSweep(QWidget):
         self._animated = bool(on)
         self._clock.restart()
         self._phase = 0.0
+        if not self._animated:
+            self._pointer_x = 0.0
+            self._pointer_alpha = 0.0
+            self._pointer_target = None
         if self._animated:
             if self.isVisible():
                 self._timer.start()
@@ -333,8 +419,26 @@ class ChromeSweep(QWidget):
         super().hideEvent(event)
         self._timer.stop()
 
+    def pointer_state(self) -> tuple[float, float]:
+        return float(self._pointer_x), float(self._pointer_alpha)
+
+    def _tick_pointer(self) -> None:
+        if not self._animated:
+            return
+        local = self.mapFromGlobal(QCursor.pos())
+        reach = 44.0
+        if -reach <= local.y() <= self.height() + reach and -reach <= local.x() <= self.width() + reach:
+            self._pointer_target = max(-20.0, min(self.width() + 20.0, float(local.x())))
+        else:
+            self._pointer_target = None
+        target_alpha = 1.0 if self._pointer_target is not None else 0.0
+        if self._pointer_target is not None:
+            self._pointer_x += (self._pointer_target - self._pointer_x) * 0.34
+        self._pointer_alpha += (target_alpha - self._pointer_alpha) * 0.30
+
     def _tick(self) -> None:
         self._phase = self._clock.elapsed() / 1000.0
+        self._tick_pointer()
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
@@ -347,7 +451,349 @@ class ChromeSweep(QWidget):
             still=not self._animated,
             material=self._material,
         )
+        if self._animated and self._pointer_alpha > 0.01:
+            paint_pointer_glow(
+                painter,
+                self.rect(),
+                self._pointer_x,
+                self._tokens,
+                intensity=self._pointer_alpha,
+            )
         painter.end()
+
+
+def paint_dock_edge_glint(
+    painter: QPainter,
+    width: float,
+    height: float,
+    side: str,
+    band: float,
+    accent: QColor,
+    fade: float,
+) -> bool:
+    """Soft shaft-sprite bloom on the dock's inner edge at mid-open.
+
+    Reuses the foreground shaft sprite so the dock edge and the near-camera
+    light shafts share one light grammar. Rotates the elliptical sprite along
+    a side edge; flat on top / bottom edges.
+    """
+    if width <= 0.0 or height <= 0.0 or fade <= 0.01:
+        return False
+    sprite = shaft_sprite(accent.name())
+    if side in {"left", "right"}:
+        edge_x = 0.0 if side == "left" else width
+        length = max(180.0, height * 0.50)
+        thickness = max(band * 1.6, 64.0)
+        angle = 90.0
+        cx, cy = edge_x, height * 0.5
+        alpha = 0.34
+    else:
+        edge_y = 0.0 if side == "top" else height
+        length = max(180.0, width * 0.40)
+        thickness = max(band * 1.4, 56.0)
+        angle = 0.0
+        cx, cy = width * 0.5, edge_y
+        alpha = 0.32
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    painter.translate(QPointF(cx, cy))
+    if angle:
+        painter.rotate(angle)
+    painter.scale(1.0, max(0.02, thickness / length))
+    painter.setOpacity(min(1.0, alpha * fade))
+    half = length / 2.0
+    painter.drawPixmap(
+        QRectF(-half, -half, length, length),
+        sprite,
+        QRectF(sprite.rect()),
+    )
+    painter.restore()
+    return True
+
+
+class DockRevealWash(QWidget):
+    """Brief accent wash along a dock's inner edge while it opens.
+
+    The dock's width tween supplies the slide; this overlay supplies the
+    lighting event. It rides the moving inner edge, peaks around mid-open and
+    fades to nothing, then removes itself. It is click-through and purely
+    presentational.
+    """
+
+    def __init__(
+        self,
+        host: QWidget,
+        side: str = "left",
+        tokens: dict | None = None,
+        duration: int = 280,
+        *,
+        theme: str | None = None,
+        depth_scale: float = 1.0,
+    ) -> None:
+        super().__init__(host)
+        self._host = host
+        self._side = side if side in {"left", "right", "top", "bottom"} else "left"
+        self._tokens = dict(tokens or {})
+        self._theme = str(theme or "dark")
+        self._depth_scale = max(0.2, min(2.0, float(depth_scale)))
+        material = motion_material_for(self._theme)
+        self._glint_strength = max(
+            0.35,
+            min(
+                1.6,
+                float(material.get("specular", 1.0))
+                * float(material.get("motion_scale", 1.0))
+                * (0.55 + 0.45 * self._depth_scale),
+            ),
+        )
+        self._progress = 0.0
+        self.setObjectName("dockRevealWash")
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        host.installEventFilter(self)
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(max(80, int(duration)))
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._on_progress)
+        self._anim.finished.connect(self._finish)
+        self.follow_host()
+
+    def follow_host(self) -> None:
+        try:
+            self.setGeometry(self._host.rect())
+            self.raise_()
+        except RuntimeError:
+            pass
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 (Qt API)
+        if obj is self._host and event.type() == QEvent.Type.Resize:
+            self.follow_host()
+        return super().eventFilter(obj, event)
+
+    def set_progress(self, value: float) -> None:
+        self._progress = max(0.0, min(1.0, float(value)))
+        self.update()
+
+    def progress(self) -> float:
+        return float(self._progress)
+
+    def glint_strength(self) -> float:
+        """Edge-glint multiplier from the theme's specular × motion pack."""
+        return float(self._glint_strength)
+
+    def start(self) -> None:
+        self.follow_host()
+        self.show()
+        self.raise_()
+        self._anim.start()
+
+    def _on_progress(self, value) -> None:
+        self.set_progress(float(value))
+
+    def _finish(self) -> None:
+        self.hide()
+        self.deleteLater()
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        t = self._progress
+        if t >= 0.999 or self.width() <= 0 or self.height() <= 0:
+            return
+        fade = math.sin(math.pi * max(0.0, min(1.0, t)))
+        if fade <= 0.01:
+            return
+        tokens = self._tokens or {}
+        aurora = _aurora(tokens)
+        accent = QColor(str(tokens.get("accent") or aurora[0]))
+        if not accent.isValid():
+            accent = QColor(aurora[0])
+        light = _is_light(tokens)
+        w, h = float(self.width()), float(self.height())
+        band = max(42.0, min(110.0, (w if self._side in {"left", "right"} else h) * 0.24))
+        peak = (0.10 if light else 0.19) * fade
+
+        if self._side in {"left", "right"}:
+            if self._side == "left":
+                start_x, end_x = 0.0, band
+                edge_x = 0.0
+            else:
+                start_x, end_x = w, w - band
+                edge_x = w
+            grad = QLinearGradient(start_x, 0.0, end_x, 0.0)
+            grad.setColorAt(0.0, QColor(accent.red(), accent.green(), accent.blue(), int(255 * peak)))
+            grad.setColorAt(1.0, QColor(accent.red(), accent.green(), accent.blue(), 0))
+            strip = QRectF(min(start_x, end_x), 0.0, band, h)
+            line_a, line_b = QPointF(edge_x, 0.0), QPointF(edge_x, h)
+        else:
+            if self._side == "top":
+                start_y, end_y = 0.0, band
+                edge_y = 0.0
+            else:
+                start_y, end_y = h, h - band
+                edge_y = h
+            grad = QLinearGradient(0.0, start_y, 0.0, end_y)
+            grad.setColorAt(0.0, QColor(accent.red(), accent.green(), accent.blue(), int(255 * peak)))
+            grad.setColorAt(1.0, QColor(accent.red(), accent.green(), accent.blue(), 0))
+            strip = QRectF(0.0, min(start_y, end_y), w, band)
+            line_a, line_b = QPointF(0.0, edge_y), QPointF(w, edge_y)
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(grad)
+        painter.drawRect(strip)
+        edge = QColor(accent)
+        edge.setAlphaF(min(1.0, 0.72 * fade))
+        painter.setPen(QPen(edge, 1.8))
+        painter.drawLine(line_a, line_b)
+        glint = QColor(255, 255, 255)
+        glint.setAlphaF(min(1.0, 0.42 * fade))
+        painter.setPen(QPen(glint, 1.0))
+        painter.drawLine(line_a, line_b)
+        paint_dock_edge_glint(painter, w, h, self._side, band, accent, fade * self._glint_strength)
+        painter.end()
+
+
+class ChromePointerLight(QWidget):
+    """Pointer-tracked accent light for dock and panel headers.
+
+    The overlay is click-through and rides the main window's ambient clock:
+    ``tick_pointer`` eases toward the cursor x while the cursor is near the
+    host and fades out when it leaves. It paints the same light source as the
+    title strip and command capsule so all raised chrome agrees.
+    """
+
+    def __init__(
+        self, host: QWidget, tokens: dict | None = None, *, auto_tick: bool = False
+    ) -> None:
+        super().__init__(host)
+        self._host = host
+        self._tokens = dict(tokens or {})
+        self._animated = True
+        self._pointer_x = 0.0
+        self._pointer_alpha = 0.0
+        self._pointer_target: float | None = None
+        self.setObjectName("chromePointerLight")
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        host.installEventFilter(self)
+        self._timer: QTimer | None = None
+        if auto_tick:
+            self._timer = QTimer(self)
+            self._timer.setInterval(50)
+            self._timer.timeout.connect(self.tick_pointer)
+        self.follow_host()
+
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().showEvent(event)
+        if self._timer is not None and self._animated:
+            self._timer.start()
+
+    def hideEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        if self._timer is not None:
+            self._timer.stop()
+        super().hideEvent(event)
+
+    def is_auto_ticking(self) -> bool:
+        return self._timer is not None and self._timer.isActive()
+
+    def follow_host(self) -> None:
+        try:
+            self.setGeometry(self._host.rect())
+            self.raise_()
+        except RuntimeError:
+            pass
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 (Qt API)
+        if obj is self._host and event.type() == QEvent.Type.Resize:
+            self.follow_host()
+        return super().eventFilter(obj, event)
+
+    def set_tokens(self, tokens: dict | None) -> None:
+        self._tokens = dict(tokens or {})
+        self.update()
+
+    def set_animated(self, on: bool) -> None:
+        self._animated = bool(on)
+        if not self._animated:
+            self._pointer_x = 0.0
+            self._pointer_alpha = 0.0
+            self._pointer_target = None
+            if self._timer is not None:
+                self._timer.stop()
+        elif self._timer is not None and self.isVisible():
+            self._timer.start()
+        self.update()
+
+    def pointer_state(self) -> tuple[float, float]:
+        return float(self._pointer_x), float(self._pointer_alpha)
+
+    def tick_pointer(self, global_pos=None) -> None:
+        if not self._animated or not self._host.isVisible():
+            return
+        pos = global_pos if global_pos is not None else QCursor.pos()
+        local = self._host.mapFromGlobal(pos)
+        reach = 30.0
+        if -reach <= local.y() <= self._host.height() + reach and -reach <= local.x() <= self._host.width() + reach:
+            self._pointer_target = max(-16.0, min(float(self._host.width()) + 16.0, float(local.x())))
+        else:
+            self._pointer_target = None
+        target_alpha = 1.0 if self._pointer_target is not None else 0.0
+        moved = False
+        if self._pointer_target is not None:
+            next_x = self._pointer_x + (self._pointer_target - self._pointer_x) * 0.32
+            moved = abs(next_x - self._pointer_x) > 0.05
+            self._pointer_x = next_x
+        next_alpha = self._pointer_alpha + (target_alpha - self._pointer_alpha) * 0.28
+        if abs(next_alpha - self._pointer_alpha) > 0.004:
+            moved = True
+        self._pointer_alpha = next_alpha
+        if moved:
+            self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        if not self._animated or self._pointer_alpha <= 0.01:
+            return
+        painter = QPainter(self)
+        paint_pointer_glow(
+            painter,
+            self.rect(),
+            self._pointer_x,
+            self._tokens,
+            intensity=self._pointer_alpha,
+        )
+        painter.end()
+
+
+def _motion_config_for(host: QWidget):
+    """Walk up from a dialog to find the app's config service, if any."""
+    widget = host
+    for _ in range(4):
+        config = getattr(getattr(widget, "state", None), "config_service", None)
+        if config is not None:
+            return config
+        widget = widget.parentWidget() if hasattr(widget, "parentWidget") else None
+        if widget is None:
+            break
+    return None
+
+
+def attach_pointer_light(host: QWidget, tokens: dict | None = None) -> ChromePointerLight:
+    """Install a self-driving pointer light on a dialog or page header."""
+    if tokens is None:
+        from aura.ui.theme.tokens import active_tokens
+
+        tokens = active_tokens()
+    from aura.ui.motion import motion_allowed
+
+    light = ChromePointerLight(host, tokens, auto_tick=True)
+    light.set_animated(motion_allowed(_motion_config_for(host)))
+    light.show()
+    return light
 
 
 class StatusBeacon(QWidget):
@@ -700,3 +1146,149 @@ class SplitReveal(QWidget):
                 paint_split_reveal(painter, self.rect(), self._pane, self._progress, self._tokens)
         painter.end()
 
+
+class StatusAuroraLine(QWidget):
+    """Hairline aurora light that travels along the top edge of the status bar."""
+
+    def __init__(self, tokens: dict | None = None, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFixedHeight(2)
+        self._tokens = dict(tokens or {})
+        self._animated = True
+        self._phase = 0.0
+        self._clock = QElapsedTimer()
+        self._clock.start()
+        self._timer = QTimer(self)
+        self._timer.setInterval(40)
+        self._timer.timeout.connect(self._tick)
+        self._pulse_started = -1.0
+        self._pulse_ms = 720.0
+        if parent is not None:
+            parent.installEventFilter(self)
+            self.setGeometry(0, 0, parent.width(), 2)
+            self.raise_()
+
+    def set_tokens(self, tokens: dict | None) -> None:
+        self._tokens = dict(tokens or {})
+        self.update()
+
+    def pulse(self) -> None:
+        """Fire one bright left-to-right sweep along the shelf."""
+        self._pulse_started = self._clock.elapsed() / 1000.0
+        if self._animated and self.isVisible():
+            self._timer.start()
+        self.update()
+
+    def is_pulsing(self) -> bool:
+        return self._pulse_progress() is not None
+
+    def pulse_progress(self) -> float:
+        return self._pulse_progress() or 0.0
+
+    def _pulse_progress(self) -> float | None:
+        if self._pulse_started < 0.0:
+            return None
+        elapsed = self._clock.elapsed() / 1000.0 - self._pulse_started
+        duration = self._pulse_ms / 1000.0
+        if elapsed >= duration:
+            self._pulse_started = -1.0
+            return None
+        return max(0.0, elapsed / duration)
+
+    def set_animated(self, on: bool) -> None:
+        self._animated = bool(on)
+        if self._animated and self.isVisible():
+            self._timer.start()
+        else:
+            self._timer.stop()
+        self.update()
+
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().showEvent(event)
+        if self._animated:
+            self._timer.start()
+
+    def hideEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().hideEvent(event)
+        self._timer.stop()
+
+    def eventFilter(self, watched, event):  # noqa: N802 (Qt API)
+        if watched is self.parentWidget() and event.type() == QEvent.Type.Resize:
+            self.setGeometry(0, 0, watched.width(), 2)
+            self.raise_()
+        return super().eventFilter(watched, event)
+
+    def _tick(self) -> None:
+        self._phase = self._clock.elapsed() / 1000.0
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        painter = QPainter(self)
+        w = float(self.width())
+        if w <= 1.0:
+            painter.end()
+            return
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        aurora = _aurora(self._tokens)
+        light = _is_light(self._tokens)
+        base = QLinearGradient(QPointF(0.0, 0.0), QPointF(w, 0.0))
+        for stop, index, alpha in ((0.0, 0, 0.16), (0.34, 1, 0.42), (0.7, 2, 0.34), (1.0, 1, 0.14)):
+            color = QColor(aurora[index])
+            color.setAlphaF(alpha * (0.85 if light else 1.0))
+            base.setColorAt(stop, color)
+        painter.fillRect(QRectF(0.0, 0.0, w, 1.4), base)
+
+        glow = QLinearGradient(QPointF(0.0, 0.0), QPointF(0.0, 7.0))
+        gc = QColor(aurora[1])
+        gc.setAlphaF(0.20 if not light else 0.10)
+        glow.setColorAt(0.0, gc)
+        glow.setColorAt(1.0, QColor(gc.red(), gc.green(), gc.blue(), 0))
+        painter.fillRect(QRectF(0.0, 0.0, w, 7.0), glow)
+
+        if not self._animated:
+            painter.end()
+            return
+        travel = (self._phase * 0.14) % 1.0
+        center = travel * w
+        span = max(70.0, w * 0.14)
+        left = max(0.0, center - span)
+        right = min(w, center + span)
+        if right > left:
+            streak = QLinearGradient(QPointF(left, 0.0), QPointF(right, 0.0))
+            edge = QColor(255, 255, 255, 0)
+            core = QColor(255, 255, 255, min(255, 200 if not light else 170))
+            streak.setColorAt(0.0, edge)
+            streak.setColorAt(0.5, core)
+            streak.setColorAt(1.0, edge)
+            painter.fillRect(QRectF(left, 0.0, right - left, 1.6), streak)
+
+        pulse = self._pulse_progress()
+        if pulse is not None:
+            eased = pulse * pulse * (3.0 - 2.0 * pulse)
+            head = (-0.12 + 1.24 * eased) * w
+            half = max(70.0, w * 0.22)
+            p_left = max(0.0, head - half)
+            p_right = min(w, head + half)
+            if p_right > p_left:
+                wash = QLinearGradient(QPointF(p_left, 0.0), QPointF(p_right, 0.0))
+                peak = int(60 + 150 * (1.0 - eased))
+                edge_core = QColor(255, 255, 255, 0)
+                core = QColor(255, 255, 255, peak)
+                wash.setColorAt(0.0, edge_core)
+                wash.setColorAt(0.5, core)
+                wash.setColorAt(1.0, edge_core)
+                painter.fillRect(QRectF(p_left, 0.0, p_right - p_left, 1.8), wash)
+
+                s_left = max(0.0, head - half * 0.42)
+                s_right = min(w, head + half * 0.42)
+                if s_right > s_left:
+                    spark = QLinearGradient(QPointF(s_left, 0.0), QPointF(s_right, 0.0))
+                    tint = QColor(aurora[0])
+                    tint.setAlphaF(0.30 * (1.0 - eased))
+                    spark.setColorAt(0.0, QColor(255, 255, 255, 0))
+                    spark.setColorAt(0.5, tint)
+                    spark.setColorAt(1.0, QColor(255, 255, 255, 0))
+                    painter.fillRect(QRectF(s_left, 1.0, s_right - s_left, 5.0), spark)
+        painter.end()

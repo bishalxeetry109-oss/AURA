@@ -45,6 +45,7 @@ class _TaskInput(QPlainTextEdit):
     mention_file_requested = Signal(str)
     files_dropped = Signal(list)
     focus_changed = Signal(bool)
+    history_navigate_requested = Signal(int)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -76,8 +77,12 @@ class _TaskInput(QPlainTextEdit):
 
     @staticmethod
     def _make_popup() -> QListWidget:
+        from aura.ui.widgets.sidebar_3d import CompactRowDelegate
+
         popup = QListWidget()
         popup.setObjectName("kali-list-3d")
+        popup.setMouseTracking(True)
+        popup.setItemDelegate(CompactRowDelegate(popup, radius=10.0))
         popup.setWindowFlags(Qt.WindowType.Popup)
         popup.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         popup.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -269,6 +274,14 @@ class _TaskInput(QPlainTextEdit):
             return
         if self._popup_navigate(self._mention_popup, event):
             return
+        cursor = self.textCursor()
+        if not cursor.hasSelection() and event.modifiers() == Qt.KeyboardModifier.NoModifier:
+            if event.key() == Qt.Key.Key_Up and (cursor.atStart() or self.document().blockCount() == 1):
+                self.history_navigate_requested.emit(-1)
+                return
+            if event.key() == Qt.Key.Key_Down and (cursor.atEnd() or self.document().blockCount() == 1):
+                self.history_navigate_requested.emit(1)
+                return
         if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not (
             event.modifiers() & Qt.ShiftModifier
         ):

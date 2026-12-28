@@ -205,6 +205,9 @@ class OpenEditorsView(QWidget):
         self.list.setIconSize(QSize(14, 14))
         self.list.itemClicked.connect(self._on_item_clicked)
         self.list.itemActivated.connect(self._on_item_clicked)
+        from aura.ui.widgets.scroll_edge_shade import ScrollEdgeShade
+
+        self._scroll_shade = ScrollEdgeShade(self.list)
         lay.addWidget(self.list)
         self._refresh_header()
         self.setVisible(False)
@@ -213,9 +216,17 @@ class OpenEditorsView(QWidget):
         self.set_collapsed(not self._collapsed)
 
     def set_collapsed(self, collapsed: bool) -> None:
+        previous = self._collapsed
         self._collapsed = bool(collapsed)
+        if self._collapsed and not previous:
+            self._play_collapse_ghost()
         self.list.setVisible(not self._collapsed)
         self._refresh_header()
+
+    def _play_collapse_ghost(self) -> None:
+        from aura.ui.widgets.section_motion import play_collapse_ghost
+
+        play_collapse_ghost(self.parentWidget() or self.window(), self.list)
 
     def is_collapsed(self) -> bool:
         return self._collapsed

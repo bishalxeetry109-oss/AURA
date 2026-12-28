@@ -15,6 +15,7 @@ from aura.ui.qt import (
     QLayout,
     QLinearGradient,
     QPainter,
+    QPainterPath,
     QPen,
     QPointF,
     QRadialGradient,
@@ -26,6 +27,7 @@ from aura.ui.qt import (
     Signal,
 )
 from aura.ui.theme.palettes import ACCENT_PRESETS, DARK, LIGHT, PALETTES
+from aura.ui.widgets.art_assets import room_art_for
 
 _SWATCHES: tuple[tuple[str, str], ...] = (
     ("dark", "Dark"),
@@ -36,6 +38,8 @@ _SWATCHES: tuple[tuple[str, str], ...] = (
     ("kali", "KALI"),
     ("nord", "Nord"),
     ("solar", "Solar"),
+    ("sakura", "Sakura"),
+    ("obsidian", "Obsidian"),
     ("system", "System"),
 )
 _DEFAULT_AURORA = ("#4d6bff", "#8b5cf6", "#22d3ee")
@@ -118,7 +122,7 @@ class ThemeSwatch(QWidget):
             return
         super().keyPressEvent(event)
 
-    def _draw_preview(self, painter: QPainter, inner: QRectF, tokens: dict) -> None:
+    def _draw_preview(self, painter: QPainter, inner: QRectF, tokens: dict, theme_key: str = "") -> None:
         bg = QColor(str(tokens.get("bg") or "#121316"))
         sidebar = QColor(str(tokens.get("sidebar") or "#15161a"))
         accent = QColor(str(tokens.get("accent") or "#6c94f5"))
@@ -127,6 +131,31 @@ class ThemeSwatch(QWidget):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(bg)
         painter.drawRoundedRect(inner, 5.0, 5.0)
+
+        # Generated room thumbnail: each theme previews its own 3D plate.
+        plate = room_art_for(theme_key or self._key)
+        if not plate.isNull():
+            painter.save()
+            clip = QPainterPath()
+            clip.addRoundedRect(inner, 5.0, 5.0)
+            painter.setClipPath(clip)
+            plate_ratio = plate.width() / max(1.0, plate.height())
+            inner_ratio = inner.width() / max(1.0, inner.height())
+            if plate_ratio > inner_ratio:
+                draw_h = inner.height()
+                draw_w = draw_h * plate_ratio
+            else:
+                draw_w = inner.width()
+                draw_h = draw_w / plate_ratio
+            target = QRectF(
+                inner.center().x() - draw_w / 2.0,
+                inner.center().y() - draw_h / 2.0,
+                draw_w,
+                draw_h,
+            )
+            painter.setOpacity(0.68)
+            painter.drawPixmap(target, plate, QRectF(plate.rect()))
+            painter.restore()
         strip_w = inner.width() * 0.26
         painter.setBrush(sidebar)
         painter.drawRoundedRect(QRectF(inner.left() + 1.0, inner.top() + 1.0, strip_w, inner.height() - 2.0), 3.0, 3.0)
@@ -153,6 +182,11 @@ class ThemeSwatch(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         tokens = self._tokens
+        hover = max(0.0, min(1.0, self._hover))
+        if self.hasFocus():
+            hover = max(hover, 0.7)
+        lift = 0.0 if self._selected else 1.6 * hover
+        painter.translate(0.0, -lift)
         rect = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
         radius = 11.0
         accent = QColor(str(tokens.get("accent") or "#6c94f5"))
@@ -164,16 +198,16 @@ class ThemeSwatch(QWidget):
         if self._key == "system":
             painter.save()
             painter.setClipRect(QRectF(inner.left(), inner.top(), inner.width() * 0.5, inner.height()))
-            self._draw_preview(painter, inner, LIGHT)
+            self._draw_preview(painter, inner, LIGHT, "light")
             painter.restore()
             painter.save()
             painter.setClipRect(
                 QRectF(inner.left() + inner.width() * 0.5, inner.top(), inner.width() * 0.5, inner.height())
             )
-            self._draw_preview(painter, inner, DARK)
+            self._draw_preview(painter, inner, DARK, "dark")
             painter.restore()
         else:
-            self._draw_preview(painter, inner, tokens)
+            self._draw_preview(painter, inner, tokens, self._key)
 
         muted = QColor(str(tokens.get("text_muted") or "#989aa3"))
         label_color = QColor(str(tokens.get("text") or "#e8e9ee")) if self._selected else muted
@@ -188,9 +222,6 @@ class ThemeSwatch(QWidget):
             self._label,
         )
 
-        hover = max(0.0, min(1.0, self._hover))
-        if self.hasFocus():
-            hover = max(hover, 0.7)
         if self._selected:
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(accent, 2.0))
@@ -200,6 +231,12 @@ class ThemeSwatch(QWidget):
             painter.setPen(QPen(glow, 1.0))
             painter.drawRoundedRect(rect.adjusted(-1.0, -1.0, 1.0, 1.0), radius + 1.0, radius + 1.0)
         else:
+            if hover > 0.01:
+                halo = QColor(accent)
+                halo.setAlphaF(0.26 * hover)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(halo, 1.3))
+                painter.drawRoundedRect(rect.adjusted(-1.0, -1.0, 1.0, 1.0), radius + 1.0, radius + 1.0)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(QColor(255, 255, 255, int(26 + 44 * hover)), 1.0 + 0.4 * hover))
             painter.drawRoundedRect(rect, radius, radius)
@@ -280,8 +317,13 @@ class AccentSwatch(QWidget):
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        hover = max(0.0, min(1.0, self._hover))
+        if self.hasFocus():
+            hover = max(hover, 0.7)
+        lift = 0.0 if self._selected else 1.2 * hover
+        painter.translate(0.0, -lift)
         center = QPointF(self.width() / 2.0, self.height() / 2.0)
-        radius = min(self.width(), self.height()) / 2.0 - 5.0
+        radius = min(self.width(), self.height()) / 2.0 - 5.0 + 0.5 * hover
         if self._hex:
             base = QColor(self._hex)
             grad = QRadialGradient(QPointF(center.x() - radius * 0.35, center.y() - radius * 0.4), radius * 1.9)
@@ -302,9 +344,6 @@ class AccentSwatch(QWidget):
         painter.setPen(QPen(rim, 1.0))
         painter.drawEllipse(center, radius, radius)
 
-        hover = max(0.0, min(1.0, self._hover))
-        if self.hasFocus():
-            hover = max(hover, 0.7)
         if self._selected or hover > 0.01:
             ring = QColor(self._hex or _DEFAULT_AURORA[0])
             ring.setAlphaF(0.95 if self._selected else 0.55 * hover)

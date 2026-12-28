@@ -331,9 +331,40 @@ def fade_window(widget: QWidget, duration: int = DURATIONS["quick"]) -> QPropert
         animation.finished.connect(_clear)
         animation.destroyed.connect(_clear)
         animation.start(QPropertyAnimation.DeletionPolicy.DeleteWhenStopped)
+        _schedule_dialog_rise(widget, int(duration))
         return animation
     except (AttributeError, TypeError, RuntimeError):
         return None
+
+
+def _schedule_dialog_rise(widget: QWidget, duration: int) -> None:
+    """Give a top-level dialog a short depth-rise overlay after it shows."""
+    try:
+        if not widget.isWindow() or not widget.isVisible():
+            return
+        QTimer.singleShot(0, widget, lambda: _start_dialog_rise(widget, duration))
+    except RuntimeError:
+        pass
+
+
+def _start_dialog_rise(widget: QWidget, duration: int) -> None:
+    if not is_widget_alive(widget) or not widget.isVisible():
+        return
+    try:
+        if widget.width() < 200 or widget.height() < 120:
+            return
+        from aura.ui.theme.tokens import active_tokens
+        from aura.ui.widgets.dialog_motion import DialogRise
+
+        rise = DialogRise(
+            widget,
+            duration=max(180, min(260, duration + 80)),
+            tokens=active_tokens(),
+        )
+        widget._dialog_rise = rise
+        rise.start()
+    except Exception:
+        pass
 
 
 class _HoverLiftFilter(QObject):

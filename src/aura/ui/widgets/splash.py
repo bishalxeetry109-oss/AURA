@@ -30,7 +30,7 @@ from aura.ui.qt import (
 )
 from aura.ui.theme.tokens import tokens_for
 from aura.ui.widgets.ambient_backdrop import paint_ambient
-from aura.ui.widgets.brand_mark import HoloMark
+from aura.ui.widgets.brand_mark import CrystalMark
 from aura.ui.widgets.premium_pages import GradientTextLabel
 
 SPLASH_WIDTH = 560
@@ -45,6 +45,7 @@ class SplashScreen(QWidget):
         self,
         theme: str = "aurora",
         animated: bool = True,
+        depth_scale: float = 1.0,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(
@@ -60,6 +61,7 @@ class SplashScreen(QWidget):
         self._theme = str(theme or "aurora")
         self._tokens = tokens_for(self._theme)
         self._animated = bool(animated)
+        self._depth_scale = max(0.4, min(1.6, float(depth_scale)))
         self._phase = 0.0
         self._started = time.monotonic()
         self._dismissing = False
@@ -72,7 +74,7 @@ class SplashScreen(QWidget):
         layout.setContentsMargins(32, 42, 32, 44)
         layout.setSpacing(8)
         layout.addStretch(1)
-        self._mark = HoloMark(self._tokens, size=80, parent=self)
+        self._mark = CrystalMark(self._tokens, size=84, parent=self)
         self._mark.set_animated(self._animated)
         layout.addWidget(self._mark, 0, Qt.AlignmentFlag.AlignHCenter)
         self._title = GradientTextLabel(
@@ -147,6 +149,7 @@ class SplashScreen(QWidget):
             self._theme,
             phase=phase,
             parallax=(math.sin(self._phase * 0.35) * 0.25, 0.0) if self._animated else (0.0, 0.0),
+            intensity=self._depth_scale,
         )
         painter.restore()
 

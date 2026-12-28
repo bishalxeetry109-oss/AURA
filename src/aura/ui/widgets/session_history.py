@@ -39,6 +39,7 @@ from aura.ui.widgets.premium_pages import (
     TITLE_ROLE,
     DepthButton,
     EmptyStage,
+    HistoryShelf,
     SessionCardDelegate,
     StatPill,
 )
@@ -184,7 +185,12 @@ class SessionHistoryPage(QWidget):
         self.list.installEventFilter(self)
         self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.list.customContextMenuRequested.connect(self._show_context_menu)
-        layout.addWidget(self.list, 1)
+        self.list_shelf = HistoryShelf(self)
+        shelf_layout = QVBoxLayout(self.list_shelf)
+        shelf_layout.setContentsMargins(8, 10, 8, 8)
+        shelf_layout.setSpacing(0)
+        shelf_layout.addWidget(self.list)
+        layout.addWidget(self.list_shelf, 1)
 
         self.empty_state = EmptyStage(
             "history",
@@ -206,6 +212,7 @@ class SessionHistoryPage(QWidget):
         for pill in (self.active_pill, self.pinned_pill, self.archived_pill):
             pill.set_tokens(tokens)
         self.empty_state.set_tokens(tokens)
+        self.list_shelf.set_tokens(tokens)
         if animated is not None:
             self.empty_state.set_animated(animated)
         for button in (self.new_button, self.empty_new_button):
@@ -290,6 +297,7 @@ class SessionHistoryPage(QWidget):
         self._syncing_items = False
         self._refresh_selection_bar()
         self.list.setVisible(bool(visible))
+        self.list_shelf.setVisible(bool(visible))
         self.empty_state.setVisible(not visible)
         if not visible:
             if not self._records:

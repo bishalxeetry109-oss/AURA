@@ -697,8 +697,6 @@ QDockWidget {{
     color: {t["text_muted"]};
     font-weight: 500;
     border: none;
-    titlebar-close-icon: url(none);
-    titlebar-normal-icon: url(none);
 }}
 QDockWidget > QWidget {{
     background: {t["panel"]};
@@ -710,8 +708,6 @@ QDockWidget::title {{
     border-bottom: 1px solid {t["border"]};
     font-size: 8pt;
     font-weight: 600;
-    letter-spacing: 0.7px;
-    text-transform: uppercase;
 }}
 QDockWidget::close-button, QDockWidget::float-button {{
     background: transparent;
@@ -1013,8 +1009,6 @@ QHeaderView::section {{
     border-bottom: 1px solid {t["border"]};
     font-weight: 600;
     font-size: 8pt;
-    letter-spacing: 0.5px;
-    text-transform: uppercase;
 }}
 
 /* Group box — modern beveled card */
@@ -1036,8 +1030,6 @@ QGroupBox::title {{
     background: {t["bg"]};
     font-size: 8pt;
     font-weight: 600;
-    letter-spacing: 0.5px;
-    text-transform: uppercase;
 }}
 
 /* Tooltips */
@@ -1127,7 +1119,6 @@ QLabel#kali-title-label {{
     color: {t["text_muted"]};
     font-size: 9.5pt;
     font-weight: 500;
-    letter-spacing: 0.3px;
 }}
 QLabel#kali-brand-logo {{
     background: transparent;
@@ -1413,7 +1404,6 @@ QLabel#brandMark {{
 QLabel#brandWord {{
     font-size: 11pt;
     font-weight: 700;
-    letter-spacing: 0.8px;
     color: {t["text"]};
 }}
 
@@ -1631,13 +1621,10 @@ QLabel#panelTitle {{
     color: {t["text_faint"]};
     font-size: 8pt;
     font-weight: 600;
-    letter-spacing: 0.7px;
-    text-transform: uppercase;
 }}
 QLabel#emptyState {{
     color: {t["text_faint"]};
     font-size: 9pt;
-    line-height: 1.5;
 }}
 QLabel#emptyHero {{
     color: {t["text"]};
@@ -1647,7 +1634,6 @@ QLabel#emptyHero {{
 QLabel#emptySub {{
     color: {t["text_muted"]};
     font-size: 9pt;
-    line-height: 1.5;
 }}
 QLabel#shortcutChip {{
     background: {t["surface_alt"]};
@@ -1662,8 +1648,6 @@ QLabel#contextKey {{
     color: {t["text_faint"]};
     font-size: 7pt;
     font-weight: 600;
-    letter-spacing: 0.6px;
-    text-transform: uppercase;
 }}
 QLabel#contextValue {{
     color: {t["text"]};
@@ -1793,7 +1777,6 @@ QPlainTextEdit#chatInput {{
     padding: 8px 6px;
     selection-background-color: {t["selection"]};
     font-size: 10pt;
-    line-height: 1.5;
 }}
 QLabel#chatHint {{
     color: {t["text_faint"]};
@@ -1857,8 +1840,6 @@ QLabel#messageAuthor {{
     color: {t["text_faint"]};
     font-size: 8pt;
     font-weight: 600;
-    letter-spacing: 0.4px;
-    text-transform: uppercase;
 }}
 QLabel#messageTime {{
     color: {t["text_faint"]};
@@ -1868,7 +1849,6 @@ QLabel#messageTime {{
 QLabel#messageBody {{
     color: {t["text"]};
     font-size: 10pt;
-    line-height: 1.6;
 }}
 QLabel#toolSummary {{
     color: {t["text_muted"]};
@@ -2113,8 +2093,6 @@ QLabel#sessionsSectionLabel {{
     color: {t["text_faint"]};
     font-size: 7.5pt;
     font-weight: 700;
-    letter-spacing: 0.8px;
-    text-transform: uppercase;
     padding: 4px 2px 0;
 }}
 QWidget#sessionRow {{
@@ -2236,7 +2214,6 @@ QLabel#explorerSectionLabel {{
     color: {t["text_muted"]};
     font-size: 8pt;
     font-weight: 700;
-    letter-spacing: 1px;
 }}
 QFrame#explorerWorkspaceRow {{
     background: transparent;
@@ -2487,8 +2464,6 @@ QToolButton#explorerSectionHeader {{
     padding: 1px 6px;
     font-size: 8pt;
     font-weight: 700;
-    letter-spacing: 0.5px;
-    text-transform: uppercase;
 }}
 QToolButton#explorerSectionHeader:hover {{
     background: {t["surface_alt"]};
@@ -2819,8 +2794,6 @@ QLabel#dockTitleLabel {{
     color: {t["text_muted"]};
     font-size: 8pt;
     font-weight: 500;
-    letter-spacing: 0.3px;
-    text-transform: uppercase;
 }}
 QToolButton#dockTitleButton {{
     background: transparent;
@@ -3113,7 +3086,6 @@ QToolButton#openEditorsHeader {{
     padding: 3px 2px;
     font-size: 8pt;
     font-weight: 600;
-    letter-spacing: 0.4px;
 }}
 QToolButton#openEditorsHeader:hover {{
     color: {t["text"]};
@@ -3215,7 +3187,6 @@ QToolButton#outlineHeader {{
     padding: 3px 2px;
     font-size: 8pt;
     font-weight: 600;
-    letter-spacing: 0.4px;
 }}
 QToolButton#outlineHeader:hover {{
     color: {t["text"]};
@@ -3257,7 +3228,6 @@ QToolButton#timelineHeader {{
     padding: 4px 2px;
     font-size: 7.5pt;
     font-weight: 700;
-    letter-spacing: 0.6px;
 }}
 QToolButton#timelineHeader:hover {{
     color: {t["text"]};
@@ -3365,7 +3335,6 @@ QLabel#projectSelectorName {{
     color: {t["text"]};
     font-size: 8.5pt;
     font-weight: 700;
-    letter-spacing: 0.8px;
     background: transparent;
 }}
 QLabel#projectSelectorPath {{
@@ -3452,7 +3421,6 @@ QToolButton#openEditorsHeader, QToolButton#outlineHeader {{
     padding: 4px 2px;
     font-size: 7.5pt;
     font-weight: 700;
-    letter-spacing: 0.6px;
 }}
 QToolButton#openEditorsHeader:hover, QToolButton#outlineHeader:hover {{
     color: {t["text"]};
@@ -3663,7 +3631,6 @@ QListWidget#paletteList::item:disabled {{
     padding: 6px 12px 0;
     font-size: 7.5pt;
     font-weight: 700;
-    letter-spacing: 0.6px;
 }}
 QWidget#paletteRow {{
     background: transparent;
@@ -3909,8 +3876,6 @@ QLabel#sessionsHeader {{
     color: {t["text_muted"]};
     font-size: 7.5pt;
     font-weight: 700;
-    letter-spacing: 0.8px;
-    text-transform: uppercase;
 }}
 QPushButton#sessionsNewButton {{
     background: transparent;

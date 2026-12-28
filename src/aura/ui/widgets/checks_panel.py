@@ -33,6 +33,7 @@ from aura.ui.qt import (
 from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
 from aura.ui.widgets.depth_empty import DepthEmptyState
 from aura.ui.widgets.primitives import SectionHeader
+from aura.ui.widgets.sidebar_3d import CompactRowDelegate
 
 # Commands the panel may run without an approval round-trip, mirroring the
 # web server's allowlist. Everything else is refused in the UI.
@@ -171,6 +172,11 @@ class ChecksPanel(QWidget):
 
         self.diagnostics_tree = QTreeWidget()
         self.diagnostics_tree.setObjectName("flatTree")
+        self.diagnostics_tree.setMouseTracking(True)
+        self.diagnostics_tree.setItemDelegate(CompactRowDelegate(self.diagnostics_tree))
+        from aura.ui.widgets.scroll_edge_shade import ScrollEdgeShade
+
+        self._diagnostics_shade = ScrollEdgeShade(self.diagnostics_tree)
         self.diagnostics_tree.setHeaderHidden(True)
         self.diagnostics_tree.setColumnCount(1)
         self.diagnostics_tree.itemDoubleClicked.connect(self._open_diagnostic)

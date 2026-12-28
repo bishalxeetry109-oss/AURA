@@ -351,10 +351,8 @@ class IdeContext:
                 import importlib.util
 
                 if importlib.util.find_spec("mypy") is not None:
-                    command = [sys.executable, "-m", "mypy"]
-                    if target_rel:
-                        command.append(target_rel)
-                    return command, "mypy" + (f" {target_rel}" if target_rel else "")
+                    command = [sys.executable, "-m", "mypy", target_rel or "."]
+                    return command, "mypy" + (f" {target_rel}" if target_rel else " .")
             hint = (
                 " (package.json typecheck/tsc script or mypy)."
                 if kind == "typecheck"
@@ -388,15 +386,30 @@ class IdeContext:
         command, label = self._check_command(target, kind)
         if command is None:
             return f"Error: {label}"
-        timeout = 180
+        exit_code, output = self._execute_bounded_command(command, self.root, timeout=180)
+        if exit_code == -1:
+            return output
+        ok = exit_code == 0
+        self._store_check_result(command_label=label, exit_code=exit_code, ok=ok, output=output)
+        tail = output if len(output) <= 6000 else "…\n" + output[-6000:]
+        header = f"Check command: {label} — {'passed' if ok else 'failed'} (exit {exit_code})"
+        return header + ("\n" + tail if tail else "\n(no output)")
+
+    def _execute_bounded_command(
+        self, command: list[str], cwd: str | Path, *, timeout: int = 180
+    ) -> tuple[int, str]:
+        """Run one process group with the shared lock, timeout and cancel flag.
+
+        Returns ``(-1, message)`` when another check is already running.
+        """
         with self._check_lock:
             if self._active_check is not None and self._active_check.poll() is None:
-                return "Error: a check is already running in this workspace."
+                return -1, "Error: a check is already running in this workspace."
         self._clear_cancel_file()
         try:
             proc = subprocess.Popen(
                 command,
-                cwd=str(self.root),
+                cwd=str(cwd),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -405,7 +418,7 @@ class IdeContext:
                 **process_group_options(),
             )
         except OSError as exc:
-            return f"Error: could not start the check command: {exc}"
+            return -1, f"Error: could not start the check command: {exc}"
         with self._check_lock:
             self._active_check = proc
             self._check_cancelled = False
@@ -451,11 +464,57 @@ class IdeContext:
                     self._active_check = None
                 self._check_cancelled = False
             self._clear_cancel_file()
-        output = output.strip()
+        return exit_code, output.strip()
+
+    def list_tasks(self) -> str:
+        """List the project tasks available in this workspace."""
+        from aura.core.task_runner import discover_tasks
+
+        try:
+            tasks = discover_tasks(self.root)
+        except Exception as exc:
+            return f"Error: could not read project tasks: {exc}"
+        if not tasks:
+            return "No project tasks were found."
+        lines = []
+        for task in tasks[:40]:
+            command = " ".join([task.command, *task.args]).strip()
+            lines.append(f"{task.id} [{task.kind}] {task.label}: {command}")
+        return "\n".join(lines)
+
+    def run_task(self, name: str) -> str:
+        """Run one workspace task by id or label and report its exit status."""
+        from aura.core.task_runner import discover_tasks
+
+        wanted = str(name or "").strip()
+        if not wanted:
+            return "Error: 'name' is required."
+        try:
+            tasks = discover_tasks(self.root)
+        except Exception as exc:
+            return f"Error: could not read project tasks: {exc}"
+        match = next((task for task in tasks if task.id == wanted), None)
+        if match is None:
+            lowered = wanted.casefold()
+            match = next(
+                (
+                    task
+                    for task in tasks
+                    if task.label.casefold() == lowered
+                    or task.id.casefold() == lowered
+                ),
+                None,
+            )
+        if match is None:
+            return f"Error: unknown project task {wanted!r}."
+        command = [match.command, *match.args]
+        cwd = match.cwd or str(self.root)
+        exit_code, output = self._execute_bounded_command(command, cwd, timeout=180)
+        if exit_code == -1:
+            return output
         ok = exit_code == 0
-        self._store_check_result(command_label=label, exit_code=exit_code, ok=ok, output=output)
         tail = output if len(output) <= 6000 else "…\n" + output[-6000:]
-        header = f"Check command: {label} — {'passed' if ok else 'failed'} (exit {exit_code})"
+        header = f"Task {match.label}: {'passed' if ok else 'failed'} (exit {exit_code})"
         return header + ("\n" + tail if tail else "\n(no output)")
 
     def cancel_checks(self) -> bool:
@@ -1679,7 +1738,27 @@ _TOOLS: list[dict[str, Any]] = [
     },
 ]
 
-_TOOL_NAMES = {t["name"] for t in _TOOLS}
+_TASK_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "ide_list_tasks",
+        "description": "List project tasks defined for this workspace (.kali/tasks.json or detected).",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "ide_run_task",
+        "description": (
+            "Run one named project task. This executes a workspace command; Kilo "
+            "requires explicit user approval for every call."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        },
+    },
+]
+TASK_TOOL_NAMES: tuple[str, ...] = tuple(t["name"] for t in _TASK_TOOLS)
+_TOOL_NAMES = {t["name"] for t in _TOOLS} | set(TASK_TOOL_NAMES)
 # Explicit read-only MCP allowlist exposed to the compact Kilo agent.
 READ_ONLY_TOOL_NAMES: tuple[str, ...] = tuple(t["name"] for t in _TOOLS)
 
@@ -1769,6 +1848,10 @@ def _call_tool(ctx: IdeContext, name: str, arguments: dict[str, Any]) -> str:
             str(arguments.get("target") or ""),
             str(arguments.get("kind") or "test"),
         )
+    if name == "ide_list_tasks":
+        return ctx.list_tasks()
+    if name == "ide_run_task":
+        return ctx.run_task(str(arguments.get("name") or ""))
     if name == "ide_lsp_diagnostics":
         return ctx.lsp_diagnostics(
             str(arguments.get("path") or ""),
@@ -1829,7 +1912,7 @@ def _dispatch(ctx: IdeContext, message: dict[str, Any]) -> dict[str, Any] | None
     if method == "ping":
         return _result(request_id, {})
     if method == "tools/list":
-        return _result(request_id, {"tools": list(_TOOLS)})
+        return _result(request_id, {"tools": [*_TOOLS, *_TASK_TOOLS]})
     if method == "tools/call":
         name = str(params.get("name") or "")
         arguments = params.get("arguments") or {}

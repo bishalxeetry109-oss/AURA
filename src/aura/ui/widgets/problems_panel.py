@@ -12,6 +12,11 @@ from aura.ui.qt import (
     QHeaderView,
     QLineEdit,
     QMenu,
+    QPainter,
+    QRectF,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     Qt,
     QTableWidget,
     QTableWidgetItem,
@@ -23,6 +28,38 @@ from aura.ui.qt import (
 from aura.ui.theme.tokens import active_tokens
 from aura.ui.widgets.depth_empty import DepthEmptyState
 from aura.ui.widgets.file_icons import ui_icon
+from aura.ui.widgets.sidebar_3d import paint_glass_slab
+
+
+class _ProblemsRowDelegate(QStyledItemDelegate):
+    """Paint one full-width glass slab per hovered or selected problem row."""
+
+    def paint(self, painter: QPainter, option, index) -> None:  # noqa: N802 (Qt API)
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        if selected or hovered:
+            if index.column() == 0:
+                table = self.parent()
+                viewport = table.viewport() if hasattr(table, "viewport") else None
+                row_width = float(viewport.width() - 8) if viewport is not None else float(option.rect.width())
+                rect = QRectF(4.0, option.rect.top() + 1.5, max(8.0, row_width), option.rect.height() - 3.0)
+                if rect.width() > 8.0 and rect.height() > 8.0:
+                    painter.save()
+                    paint_glass_slab(
+                        painter,
+                        rect,
+                        active_tokens(),
+                        radius=8.0,
+                        lift=0.8 if hovered and not selected else 0.0,
+                        active=selected,
+                        sheen=0.42 if hovered and not selected else None,
+                    )
+                    painter.restore()
+            quiet = QStyleOptionViewItem(option)
+            quiet.state &= ~(QStyle.StateFlag.State_MouseOver | QStyle.StateFlag.State_Selected)
+            super().paint(painter, quiet, index)
+            return
+        super().paint(painter, option, index)
 
 _SEVERITY_LABELS = {1: "Error", 2: "Warning", 3: "Information", 4: "Hint"}
 
@@ -111,6 +148,8 @@ class ProblemsPanel(QWidget):
 
         self.table = QTableWidget(0, 5, self)
         self.table.setObjectName("problemsTable")
+        self.table.setMouseTracking(True)
+        self.table.setItemDelegate(_ProblemsRowDelegate(self.table))
         self.table.setHorizontalHeaderLabels(["Severity", "Message", "Source", "File", "Line"])
         self.table.verticalHeader().setVisible(False)
         self.table.setShowGrid(False)

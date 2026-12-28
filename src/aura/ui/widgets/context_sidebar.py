@@ -92,6 +92,9 @@ class ContextSidebar(QWidget):
         self.body.setSpacing(8)
         self.body.addStretch(1)
         scroll.setWidget(self.body_widget)
+        from aura.ui.widgets.scroll_edge_shade import ScrollEdgeShade
+
+        self._scroll_shade = ScrollEdgeShade(scroll)
         layout.addWidget(scroll, 1)
 
         self.footer = QLabel("")

@@ -157,18 +157,18 @@ def has_npm_test_script(root: str | Path | None) -> bool:
     return bool(script) and "no test specified" not in script.lower()
 
 
-def targeted_verify_command(
+def targeted_verify_commands(
     changed_paths: list[str], root: str | Path | None = None
-) -> tuple[str, list[str], str]:
-    """Return ``(command, targets, label)`` for the changed language.
+) -> list[tuple[str, list[str], str]]:
+    """Return ``(command, targets, label)`` checks for all changed languages.
 
-    Python changes keep the targeted pytest path. When no Python tests map,
-    JS/TS changes use the package test script (targeted when test files map,
-    otherwise the full project test command).
+    A mixed Python + JS/TS change gets one targeted pytest step and one npm
+    test step. Each language is still skipped when no runnable target exists.
     """
+    steps: list[tuple[str, list[str], str]] = []
     py_targets = derive_targeted_tests(changed_paths, root)
     if py_targets:
-        return targeted_pytest_command(changed_paths, root), py_targets, "pytest"
+        steps.append((targeted_pytest_command(changed_paths, root), py_targets, "pytest"))
     js_changed = any(
         Path(_normalize(str(path))).suffix.lower() in _JS_SUFFIXES
         for path in changed_paths or []
@@ -179,5 +179,17 @@ def targeted_verify_command(
         command = "npm test --silent"
         if safe_targets:
             command += " -- " + " ".join(safe_targets)
-        return command, safe_targets, "npm test"
-    return "", [], ""
+        steps.append((command, safe_targets, "npm test"))
+    return steps
+
+
+def targeted_verify_command(
+    changed_paths: list[str], root: str | Path | None = None
+) -> tuple[str, list[str], str]:
+    """Return the primary ``(command, targets, label)`` for the changed language.
+
+    Kept for callers that only run one check; multi-language auto-verify uses
+    :func:`targeted_verify_commands`.
+    """
+    steps = targeted_verify_commands(changed_paths, root)
+    return steps[0] if steps else ("", [], "")

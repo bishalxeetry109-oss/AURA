@@ -37,6 +37,7 @@ from aura.ui.qt import (
     Signal,
 )
 from aura.ui.theme.tokens import active_tokens, muted_color
+from aura.ui.widgets.depth_preview import DepthPreview
 from aura.ui.widgets.file_icons import ui_icon
 from aura.ui.widgets.page_header import PageHeader
 from aura.ui.widgets.premium_pages import AuroraEmblem, GlassSection, GradientTextLabel
@@ -383,6 +384,10 @@ class SettingsWorkspace(QWidget):
         outer.addStretch(1)
 
         scroll.setWidget(page)
+        from aura.ui.widgets.scroll_edge_shade import ScrollEdgeShade
+
+        self._page_shades = getattr(self, "_page_shades", [])
+        self._page_shades.append(ScrollEdgeShade(scroll))
         self.pages.addWidget(scroll)
         return page, card_layout
 
@@ -535,6 +540,8 @@ class SettingsWorkspace(QWidget):
         self.theme.addItem("KALI Glass", "kali")
         self.theme.addItem("Nord", "nord")
         self.theme.addItem("Solar", "solar")
+        self.theme.addItem("Sakura", "sakura")
+        self.theme.addItem("Obsidian", "obsidian")
         self.theme.hide()
         self.theme_picker = ThemePicker("dark", self)
         self.theme_picker.currentChanged.connect(self._on_theme_picked)
@@ -581,6 +588,26 @@ class SettingsWorkspace(QWidget):
             self.reduce_motion,
             "appearance motion animation transitions",
         )
+        self.depth_level = QComboBox(self)
+        self.depth_level.addItem("Subtle", "subtle")
+        self.depth_level.addItem("Balanced", "balanced")
+        self.depth_level.addItem("Cinematic", "cinematic")
+        self._form_row(
+            look,
+            "3D depth",
+            self.depth_level,
+            "appearance depth 3d ambient parallax cinematic subtle motion glow",
+        )
+        self.depth_preview = DepthPreview(str(self.theme.currentData() or "dark"), 1.0, self)
+        self._form_row(
+            look,
+            "Depth preview",
+            self.depth_preview,
+            "appearance depth 3d preview ambient stage room",
+        )
+        self.depth_level.currentIndexChanged.connect(self._sync_depth_preview)
+        self.reduce_motion.toggled.connect(self._sync_depth_preview)
+        self.depth_preview.clicked.connect(self._cycle_depth_level)
         arrange = self._group(layout, "Window layout")
         self.sidebar_position = QComboBox()
         self.sidebar_position.addItem("Left", "left")
@@ -632,6 +659,23 @@ class SettingsWorkspace(QWidget):
         picker = getattr(self, "theme_picker", None)
         if picker is not None:
             picker.set_current(str(self.theme.currentData() or "dark"))
+        self._sync_depth_preview()
+
+    def _cycle_depth_level(self) -> None:
+        count = self.depth_level.count()
+        if count > 0:
+            self.depth_level.setCurrentIndex((self.depth_level.currentIndex() + 1) % count)
+
+    def _sync_depth_preview(self, *_args) -> None:
+        preview = getattr(self, "depth_preview", None)
+        if preview is None:
+            return
+        level = str(self.depth_level.currentData() or "balanced")
+        scale = {"subtle": 0.55, "balanced": 1.0, "cinematic": 1.35}.get(level, 1.0)
+        preview.set_theme(str(self.theme.currentData() or "dark"))
+        preview.set_depth_scale(scale)
+        reduce_box = getattr(self, "reduce_motion", None)
+        preview.set_animated(not (reduce_box is not None and reduce_box.isChecked()))
 
     def _on_accent_picked(self, key: str) -> None:
         """Accent chip click: drive the hidden combo that holds the hex value."""
@@ -891,8 +935,14 @@ class SettingsWorkspace(QWidget):
             "Wildcards are rejected and write/edit permissions are never added.",
         )
         servers = self._group(layout, "Servers")
+        from aura.ui.widgets.sidebar_3d import CompactRowDelegate
+
         self.mcp_server_list = QListWidget()
         self.mcp_server_list.setObjectName("mcpServerList")
+        self.mcp_server_list.setMouseTracking(True)
+        self.mcp_server_list.setItemDelegate(
+            CompactRowDelegate(self.mcp_server_list, radius=10.0)
+        )
         self.mcp_server_list.setMinimumHeight(132)
         self.mcp_server_list.setMaximumHeight(208)
         self.mcp_server_list.currentRowChanged.connect(self._load_mcp_form)
@@ -1079,6 +1129,7 @@ class SettingsWorkspace(QWidget):
         config.theme = defaults.theme
         config.accent_color = defaults.accent_color
         config.ambient_background = defaults.ambient_background
+        config.depth_level = defaults.depth_level
         config.glass_effects = defaults.glass_effects
         config.reduce_motion = defaults.reduce_motion
         config.ui_density = defaults.ui_density
@@ -1096,6 +1147,8 @@ class SettingsWorkspace(QWidget):
         self.ambient_background.setChecked(bool(getattr(config, "ambient_background", True)))
         self.glass_effects.setChecked(bool(getattr(config, "glass_effects", True)))
         self.reduce_motion.setChecked(bool(getattr(config, "reduce_motion", False)))
+        self._select_data(self.depth_level, str(getattr(config, "depth_level", "balanced") or "balanced"))
+        self._sync_depth_preview()
         self._select_data(
             self.sidebar_position,
             str(getattr(getattr(config, "sidebar", None), "position", "left") or "left"),
@@ -1180,6 +1233,7 @@ class SettingsWorkspace(QWidget):
         config.ambient_background = self.ambient_background.isChecked()
         config.glass_effects = self.glass_effects.isChecked()
         config.reduce_motion = self.reduce_motion.isChecked()
+        config.depth_level = str(self.depth_level.currentData() or "balanced")
         config.sidebar.position = str(self.sidebar_position.currentData() or "left")
         config.sidebar.panel_position = str(self.panel_position.currentData() or "bottom")
         config.sidebar.activity_bar_position = str(self.activity_bar_position.currentData() or "left")

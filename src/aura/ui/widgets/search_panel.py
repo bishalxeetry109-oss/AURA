@@ -29,6 +29,9 @@ from aura.ui.qt import (
 from aura.ui.theme.tokens import muted_color
 from aura.ui.widgets.depth_empty import DepthEmptyState
 from aura.ui.widgets.file_icons import file_icon, ui_icon
+from aura.ui.widgets.sidebar_3d import CompactRowDelegate
+
+_SearchResultDelegate = CompactRowDelegate
 
 
 class SearchSignals(QObject):
@@ -315,6 +318,11 @@ class SearchPanel(QWidget):
         self.results.setHeaderHidden(True)
         self.results.setColumnCount(1)
         self.results.setIndentation(12)
+        self.results.setMouseTracking(True)
+        self.results.setItemDelegate(_SearchResultDelegate(self.results))
+        from aura.ui.widgets.scroll_edge_shade import ScrollEdgeShade
+
+        self._results_shade = ScrollEdgeShade(self.results)
         self.results.header().setStretchLastSection(True)
         self.results.itemDoubleClicked.connect(self._open_result)
         self.results.itemActivated.connect(self._open_result)

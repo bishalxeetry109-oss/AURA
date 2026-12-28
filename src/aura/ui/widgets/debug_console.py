@@ -38,6 +38,9 @@ class DebugConsole(QWidget):
         font.setStyleHint(QFont.StyleHint.Monospace)
         self.output.setFont(font)
         layout.addWidget(self.output, 1)
+        from aura.ui.widgets.scroll_edge_shade import ScrollEdgeShade
+
+        self._output_shade = ScrollEdgeShade(self.output)
         self.empty_state = DepthEmptyState(
             "play",
             "Debug console ready",

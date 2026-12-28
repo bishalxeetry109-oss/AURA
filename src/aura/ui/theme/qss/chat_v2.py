@@ -31,10 +31,15 @@ def chat_v2_qss(theme: str, t: dict[str, Any]) -> str:
         card_hover = "rgba(255, 255, 255, 0.94)"
         card_border = "rgba(23, 24, 28, 0.10)"
         scroll_handle = "rgba(23, 24, 28, 0.20)"
+        scroll_mid = "rgba(23, 24, 28, 0.28)"
         scroll_hover = "rgba(23, 24, 28, 0.34)"
+        scroll_hover_mid = "rgba(23, 24, 28, 0.42)"
+        scroll_specular = "rgba(255, 255, 255, 0.80)"
+        scroll_border = "rgba(23, 24, 28, 0.14)"
         dot_off = "rgba(23, 24, 28, 0.24)"
         dot_glow = _rgba(accent, 0.20)
         composer_edge = "rgba(23, 24, 28, 0.12)"
+        composer_specular = "rgba(255, 255, 255, 0.95)"
         composer_top = "rgba(255, 255, 255, 0.92)"
         composer_bottom = "rgba(244, 245, 249, 0.86)"
         header_mode_bg = "rgba(23, 24, 28, 0.06)"
@@ -49,10 +54,15 @@ def chat_v2_qss(theme: str, t: dict[str, Any]) -> str:
         card_hover = "rgba(255, 255, 255, 0.075)"
         card_border = "rgba(255, 255, 255, 0.085)"
         scroll_handle = "rgba(255, 255, 255, 0.18)"
+        scroll_mid = "rgba(255, 255, 255, 0.26)"
         scroll_hover = "rgba(255, 255, 255, 0.32)"
+        scroll_hover_mid = "rgba(255, 255, 255, 0.42)"
+        scroll_specular = "rgba(255, 255, 255, 0.34)"
+        scroll_border = "rgba(255, 255, 255, 0.16)"
         dot_off = "rgba(255, 255, 255, 0.26)"
         dot_glow = _rgba(accent, 0.22)
         composer_edge = "rgba(255, 255, 255, 0.12)"
+        composer_specular = "rgba(255, 255, 255, 0.20)"
         composer_top = "rgba(255, 255, 255, 0.075)"
         composer_bottom = "rgba(0, 0, 0, 0.16)"
         header_mode_bg = "rgba(255, 255, 255, 0.07)"
@@ -102,12 +112,14 @@ QLabel#chatHeaderMode {{
     padding: 1px 8px;
 }}
 QLabel#chatHeaderDot {{
-    background: {dot_off};
+    background: qradialgradient(cx:0.38, cy:0.32, radius:0.85, fx:0.32, fy:0.28,
+        stop:0 rgba(255, 255, 255, 0.65), stop:0.42 {dot_off}, stop:1 {dot_off});
     border: none;
     border-radius: 4px;
 }}
 QLabel#chatHeaderDot[state="busy"] {{
-    background: {accent};
+    background: qradialgradient(cx:0.38, cy:0.32, radius:0.85, fx:0.32, fy:0.28,
+        stop:0 rgba(255, 255, 255, 0.95), stop:0.34 {accent}, stop:1 {accent});
     border: 2px solid {dot_glow};
 }}
 QLabel#kali-strip-label {{
@@ -118,19 +130,34 @@ QLabel#kali-strip-label {{
 QWidget#kali-chat-canvas {{
     background: transparent;
 }}
+QWidget#chatMinimap {{
+    background: transparent;
+    border: none;
+}}
 
 QScrollArea#kali-well-3d QScrollBar:vertical {{
     background: transparent;
-    width: 8px;
-    margin: 4px 1px;
+    width: 10px;
+    margin: 4px 2px;
 }}
 QScrollArea#kali-well-3d QScrollBar::handle:vertical {{
-    background: {scroll_handle};
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0 {scroll_handle}, stop:0.5 {scroll_mid}, stop:1 {scroll_handle});
+    border: 1px solid {scroll_border};
+    border-top-color: {scroll_specular};
     border-radius: 4px;
-    min-height: 28px;
+    min-height: 32px;
+    margin: 1px;
 }}
 QScrollArea#kali-well-3d QScrollBar::handle:vertical:hover {{
-    background: {scroll_hover};
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0 {scroll_hover}, stop:0.5 {scroll_hover_mid}, stop:1 {scroll_hover});
+    border-color: {accent_35};
+    border-top-color: {scroll_specular};
+}}
+QScrollArea#kali-well-3d QScrollBar::handle:vertical:pressed {{
+    background: {scroll_hover_mid};
+    border-color: {accent_soft};
 }}
 QScrollArea#kali-well-3d QScrollBar::add-line:vertical,
 QScrollArea#kali-well-3d QScrollBar::sub-line:vertical {{
@@ -233,10 +260,12 @@ QFrame#chatComposer {{
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
         stop:0 {composer_top}, stop:1 {composer_bottom});
     border: 1px solid {composer_edge};
+    border-top-color: {composer_specular};
     border-radius: 18px;
 }}
 QFrame#chatComposer[focused="true"] {{
     border: 1px solid {accent_55};
+    border-top-color: {accent_soft};
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
         stop:0 {composer_top}, stop:1 {composer_bottom});
 }}

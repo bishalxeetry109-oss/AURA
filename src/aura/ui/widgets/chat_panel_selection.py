@@ -89,7 +89,11 @@ class ChatPanelSelectionMixin:
         return len(bubbles)
 
     def select_found_messages(self) -> int:
-        matches = list(getattr(self, "_chat_find_matches", []))
+        matches = [
+            match
+            for match in getattr(self, "_chat_find_matches", [])
+            if isinstance(match, _MessageBubble)
+        ]
         if not matches:
             return 0
         self.enter_message_selection()

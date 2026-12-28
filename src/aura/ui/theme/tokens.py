@@ -121,6 +121,10 @@ def resolve_theme(theme: str) -> str:
         return "nord"
     if theme == "solar":
         return "solar"
+    if theme == "obsidian":
+        return "obsidian"
+    if theme == "sakura":
+        return "sakura"
     if theme != "system":
         return "dark"
     # Follow the OS by reading the current Qt palette. Import Qt lazily so this
@@ -153,6 +157,15 @@ def set_active_palette(tokens: dict[str, Any] | None) -> None:
 def active_tokens() -> dict[str, Any]:
     """Return the palette currently applied to the app (dark before any theme)."""
     return _ACTIVE_PALETTE or DARK
+
+
+def active_theme_name() -> str:
+    """Name of the palette currently applied, falling back to the dark family."""
+    tokens = active_tokens()
+    for name, palette in PALETTES.items():
+        if palette is tokens:
+            return name
+    return "dark"
 
 
 def muted_color() -> str:

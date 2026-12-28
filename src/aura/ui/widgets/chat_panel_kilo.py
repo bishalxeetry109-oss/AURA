@@ -190,24 +190,54 @@ class ChatPanelKiloMixin:
     def fork_local_session(self) -> None:
         if self.is_running():
             return
-        client = self._kilo_acp_client
-        if client is None or not self._kilo_session_id:
-            self._set_status("Nothing to fork")
-            return
         root = self.state.workspace.root
-        cwd = str(root) if root else str(Path.cwd())
-        try:
-            forked = client.fork_session(self._kilo_session_id, cwd)
-        except Exception as exc:
-            self._set_status(f"Fork failed: {exc}")
-            return
-        new_id = str(forked.get("sessionId") or forked.get("id") or "")
-        if not new_id:
+        client = self._kilo_acp_client
+        forked_messages = False
+        if client is not None and self._kilo_session_id:
+            cwd = str(root) if root else str(Path.cwd())
+            try:
+                forked = client.fork_session(self._kilo_session_id, cwd)
+            except Exception as exc:
+                self._set_status(f"Fork failed: {exc}")
+                return
+            new_id = str(forked.get("sessionId") or forked.get("id") or "")
+            if new_id:
+                self._kilo_session_id = new_id
+                forked_messages = True
+        storage = getattr(self.state, "storage", None)
+        source_id = str(getattr(self, "_ide_session_id", "") or "")
+        if storage is not None and source_id:
+            try:
+                record = storage.load_session(source_id)
+            except Exception:
+                record = None
+            if record is not None:
+                clone = SessionRecord(
+                    id=f"sess-{uuid.uuid4().hex[:12]}",
+                    workspace_root=record.workspace_root,
+                    mode=record.mode,
+                    messages=[dict(message) for message in (record.messages or [])],
+                    updated_at=time.time(),
+                    title=f"{record.title or 'Session'} (Fork)",
+                )
+                try:
+                    storage.save_session(clone)
+                except Exception as exc:
+                    self._set_status(f"Fork failed: {exc}")
+                    return
+                self._ide_session_id = clone.id
+                self._ide_session_root = clone.workspace_root
+                self._kilo_task_title = clone.title
+                header = getattr(self, "_update_strip", None)
+                if callable(header):
+                    header()
+                self.session_updated.emit(clone.id)
+                forked_messages = True
+        if not forked_messages:
             self._set_status("Nothing to fork")
             return
-        self._kilo_session_id = new_id
-        self._set_status(f"Forked session {new_id[:8]}")
-        self.activity.emit("info", "Session forked", new_id[:8])
+        self._set_status(f"Forked session {self._ide_session_id[-8:] or self._kilo_session_id[:8]}")
+        self.activity.emit("info", "Session forked", self._ide_session_id or self._kilo_session_id[:8])
     def _is_local_only(self) -> bool:
         config = getattr(self.state.model_manager, "config", None)
         ai = getattr(config, "ai", None)
@@ -495,7 +525,7 @@ class ChatPanelKiloMixin:
                 budget=budget,
             )
         allowance = max(32, budget.available_input - user_tokens - 64)
-        trimmed = trim_text_to_tokens(context_text, allowance, keep="head")
+        trimmed = trim_text_to_tokens(context_text, allowance, keep="middle")
         trimmed += "\n…[context trimmed to fit the effective model context]…"
         final_prompt = (trimmed + "\n\n" + user_tail).strip() if user_tail else trimmed
         final = with_prompt_estimate(
@@ -507,8 +537,8 @@ class ChatPanelKiloMixin:
         data["trimmed"] = True
         data["warnings"] = [
             f"Prompt exceeded the {final.available_input:,}-token input budget "
-            f"(effective context {final.effective_context:,}); earlier context was trimmed "
-            "while preserving the task start and current request.",
+            f"(effective context {final.effective_context:,}); middle context was trimmed "
+            "while preserving the task start, the latest context and the current request.",
             *final.warnings,
         ]
         return final_prompt, data

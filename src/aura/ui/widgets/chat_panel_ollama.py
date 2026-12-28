@@ -203,6 +203,34 @@ class ChatPanelOllamaMixin:
             self.send_btn.setEnabled(True)
             return
         self._start_kilo_task(text, status, display_title=display_title, deferred=deferred)
+    def _kilo_context_under_pressure(self) -> bool:
+        """True when the configured window leaves too little room for every tool schema."""
+        try:
+            ai = getattr(self.state.config_service.config, "ai", None)
+            configured = int(getattr(ai, "ollama_context_tokens", 0) or 0)
+            output = int(getattr(ai, "ollama_output_tokens", 0) or 0)
+        except (TypeError, ValueError):
+            return False
+        if configured <= 0:
+            return False
+        return (configured - output) < 6000
+
+    def _kilo_mcp_ask_tools(self, root: Path | None = None) -> list[str]:
+        """Task tools that require per-call user approval; only when tasks exist."""
+        from aura.integrations.ide_context_server import TASK_TOOL_NAMES
+
+        workspace = root or self.state.workspace.root
+        if workspace is None:
+            return []
+        try:
+            from aura.core.task_runner import discover_tasks
+
+            if not discover_tasks(workspace):
+                return []
+        except Exception:
+            return []
+        return [f"kali-ide-context_{name}" for name in TASK_TOOL_NAMES]
+
     def _kilo_mcp_read_only_tools(self, root: Path | None = None) -> list[str]:
         """Explicit MCP tool allowlist for the compact Kilo agent; never wildcards."""
         manager = self._workspace_mcp_manager(root)
@@ -212,7 +240,8 @@ class ChatPanelOllamaMixin:
 
         ai = getattr(self.state.config_service.config, "ai", None)
         tools = read_only_tool_names(
-            lean=bool(getattr(ai, "lean_local_tools", False)),
+            lean=bool(getattr(ai, "lean_local_tools", False))
+            or self._kilo_context_under_pressure(),
             allow_checks=bool(getattr(ai, "allow_model_checks", True)),
         )
         names: list[str] = [
@@ -349,6 +378,7 @@ class ChatPanelOllamaMixin:
         change = manager.ensure_local_agent(
             output=output,
             mcp_read_only_tools=self._kilo_mcp_read_only_tools(root),
+            mcp_ask_tools=self._kilo_mcp_ask_tools(root),
             allow_sidecar_for_jsonc=allow_sidecar,
         )
         if not change.changed:
@@ -398,6 +428,7 @@ class ChatPanelOllamaMixin:
         agent_change = manager.ensure_local_agent(
             output=output,
             mcp_read_only_tools=self._kilo_mcp_read_only_tools(root),
+            mcp_ask_tools=self._kilo_mcp_ask_tools(root),
             allow_sidecar_for_jsonc=allow_sidecar,
         )
         self._kilo_tool_schema_count = 1

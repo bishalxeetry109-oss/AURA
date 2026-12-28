@@ -24,13 +24,14 @@ from aura.ui.qt import (
     QLineEdit,
     QMessageBox,
     QPushButton,
-    QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 from aura.ui.widgets.depth_empty import DepthEmptyState
+from aura.ui.widgets.history_shelf import HistoryShelfView
 from aura.ui.widgets.page_header import PageHeader
+from aura.ui.widgets.premium_pages import StatPill
 
 EXPORT_FORMAT_VERSION = 1
 
@@ -60,19 +61,33 @@ class HistoryDialog(QDialog):
         self._storage = storage
         self._root = workspace_root
         self._records: list[SessionRecord] = []
+        self._flash_id = ""
         self.chosen_id = ""
         self.setWindowTitle("Session History")
-        self.resize(780, 500)
+        self.resize(860, 580)
         self._build_ui()
         self._reload()
+        from aura.ui.widgets.living_chrome import attach_pointer_light
+
+        self.pointer_light = attach_pointer_light(self)
+        self.pointer_light.raise_()
 
     def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
         super().showEvent(event)
+        try:
+            from aura.ui.theme.tokens import active_tokens
+
+            self.pointer_light.set_tokens(active_tokens())
+            self.pointer_light.follow_host()
+            self.pointer_light.raise_()
+        except Exception:
+            pass
         try:
             from aura.ui.motion import fade_window, motion_allowed
 
             parent = self.parentWidget()
             config_service = getattr(getattr(parent, "state", None), "config_service", None)
+            self.table.set_animated(motion_allowed(config_service))
             if motion_allowed(config_service):
                 fade_window(self, 150)
         except Exception:
@@ -110,18 +125,23 @@ class HistoryDialog(QDialog):
         filter_row.addWidget(self.show_archived)
         body_layout.addLayout(filter_row)
 
-        self.table = QTableWidget(0, 4)
-        self.table.setObjectName("flatTable")
+        stats_row = QHBoxLayout()
+        stats_row.setSpacing(10)
+        self.shown_pill = StatPill("Shown", "0")
+        self.pinned_pill = StatPill("Pinned", "0")
+        self.archived_pill = StatPill("Archived", "0")
+        for pill in (self.shown_pill, self.pinned_pill, self.archived_pill):
+            stats_row.addWidget(pill)
+        stats_row.addStretch(1)
+        body_layout.addLayout(stats_row)
+
+        self.table = HistoryShelfView(0, 4)
         self.table.setHorizontalHeaderLabels(["Task", "Mode", "Messages", "Updated"])
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.verticalHeader().setVisible(False)
-        self.table.setShowGrid(False)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for column in (1, 2, 3):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+        header.setStretchLastSection(True)
         self.table.cellDoubleClicked.connect(lambda _r, _c: self._open())
         self.table.itemSelectionChanged.connect(self._update_button_labels)
         body_layout.addWidget(self.table, 1)
@@ -235,6 +255,19 @@ class HistoryDialog(QDialog):
                 item.setData(256, record.id)  # Qt.UserRole
                 self.table.setItem(index, column, item)
         self._update_button_labels()
+        self._update_stats(rows)
+        self.table.pulse()
+        flash_id = self._flash_id
+        self._flash_id = ""
+        if flash_id:
+            for row in range(self.table.rowCount()):
+                item = self.table.item(row, 0)
+                if item is not None and item.data(256) == flash_id:
+                    self.table.flash_row(row)
+                    self.table.scrollToItem(
+                        item, QAbstractItemView.ScrollHint.EnsureVisible
+                    )
+                    break
         self.note.setText(
             "" if rows else ("No saved sessions for this project."
                              if self._root else "Open a project to see its sessions.")
@@ -243,6 +276,11 @@ class HistoryDialog(QDialog):
         self.delete_btn.setEnabled(bool(rows))
         self._sync_manage_buttons()
         self._sync_empty_state()
+
+    def _update_stats(self, rows: list[SessionRecord]) -> None:
+        self.shown_pill.set_value(len(rows))
+        self.pinned_pill.set_value(sum(1 for record in rows if record.pinned))
+        self.archived_pill.set_value(sum(1 for record in rows if record.archived))
 
     def _sync_empty_state(self) -> None:
         if self.table.rowCount() > 0:
@@ -299,6 +337,7 @@ class HistoryDialog(QDialog):
         if record is None:
             return
         self._storage.set_session_pinned(record.id, not record.pinned)
+        self._flash_id = record.id
         self._reload()
 
     def _toggle_archive(self) -> None:

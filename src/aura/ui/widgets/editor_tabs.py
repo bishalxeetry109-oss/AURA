@@ -8,6 +8,7 @@ from aura.ui.qt import (
     QApplication,
     QBrush,
     QColor,
+    QConicalGradient,
     QEasingCurve,
     QEvent,
     QFileDialog,
@@ -18,6 +19,7 @@ from aura.ui.qt import (
     QMenu,
     QMessageBox,
     QPainter,
+    QPainterPath,
     QPen,
     QPlainTextEdit,
     QPoint,
@@ -37,11 +39,14 @@ from aura.ui.qt import (
     QWidget,
     Signal,
 )
+from aura.ui.theme.materials import foreground_for
 from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
 from aura.ui.theme.tokens import active_tokens
 from aura.ui.widgets.code_editor import CodeEditor
 from aura.ui.widgets.diff_view import SideBySideDiffView, UnifiedDiffHighlighter
 from aura.ui.widgets.file_icons import file_icon
+from aura.ui.widgets.living_chrome import ChromePointerLight
+from aura.ui.widgets.primitives import sheen_animation, sheen_duration_for
 from aura.ui.widgets.welcome_hero import WelcomeHero
 
 
@@ -151,6 +156,52 @@ class _DiffTabView(QWidget):
         )
 
 
+class _TabLiftGhost(QWidget):
+    """Brief snapshot that lifts a closing tab up and fades it away."""
+
+    def __init__(self, host: QWidget, pixmap, rect) -> None:
+        super().__init__(host)
+        self._pixmap = pixmap
+        self._base = QRectF(0.0, 0.0, float(rect.width()), float(rect.height()))
+        self._t = 0.0
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setGeometry(rect.adjusted(-8, -18, 8, 6))
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(180)
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._on_progress)
+        self._anim.finished.connect(self.deleteLater)
+
+    def _on_progress(self, value) -> None:
+        self._t = float(value)
+        self.update()
+
+    def start(self) -> None:
+        self.show()
+        self.raise_()
+        self._anim.start()
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        if self._pixmap.isNull():
+            return
+        t = max(0.0, min(1.0, self._t))
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        w, h = self._base.width(), self._base.height()
+        scale = 1.0 - 0.12 * t
+        target_w, target_h = w * scale, h * scale
+        cx = 8.0 + w / 2.0
+        cy = 18.0 + h / 2.0 - 9.0 * t
+        target = QRectF(cx - target_w / 2.0, cy - target_h / 2.0, target_w, target_h)
+        painter.setOpacity(max(0.0, 1.0 - t))
+        painter.drawPixmap(target, self._pixmap, QRectF(self._pixmap.rect()))
+        painter.end()
+
+
 class _DepthTabBar(QTabBar):
     """Standard tab bar plus a one-shot lift echo on the active tab.
 
@@ -178,6 +229,48 @@ class _DepthTabBar(QTabBar):
         self._drag_start = None
         self._drag_pos = None
         self._drag_index = -1
+        self._hover_index = -1
+        self._preview_indices: set[int] = set()
+        self._theme_name = "dark"
+        self._sheen = 0.0
+        self._sheen_anim = sheen_animation(self)
+        self._sheen_anim.valueChanged.connect(self._on_sheen_value)
+        self.setMouseTracking(True)
+
+    def set_theme_name(self, theme: str | None) -> None:
+        self._theme_name = str(theme or "dark")
+
+    def _start_hover_sheen(self) -> None:
+        rate = float(foreground_for(self._theme_name).get("glint_rate", 1.0))
+        self._sheen_anim.stop()
+        self._sheen_anim.setDuration(sheen_duration_for(rate))
+        self._sheen = 0.0
+        self._sheen_anim.start()
+
+    def preview_indices(self) -> set[int]:
+        return set(self._preview_indices)
+
+    def set_preview_indices(self, indices) -> None:
+        new = {int(index) for index in indices if int(index) >= 0}
+        if new != self._preview_indices:
+            self._preview_indices = new
+            self.update()
+
+    def play_tab_close(self, rect) -> None:
+        """Lift a snapshot of a closing tab out of the strip."""
+        if not self._motion_enabled or rect.isNull():
+            return
+        if rect.width() < 12 or rect.height() < 12:
+            return
+        try:
+            pixmap = self.grab(rect)
+        except Exception:
+            return
+        if pixmap.isNull():
+            return
+        ghost = _TabLiftGhost(self, pixmap, rect)
+        self._tab_ghost = ghost
+        ghost.start()
 
     def _name_close_buttons(self) -> None:
         """Give each native tab close button an accessible name and tooltip."""
@@ -205,6 +298,13 @@ class _DepthTabBar(QTabBar):
         self._lift = float(value)
         self.update()
 
+    def _on_sheen_value(self, value) -> None:
+        self._sheen = float(value)
+        self.update()
+
+    def sheen_level(self) -> float:
+        return float(self._sheen)
+
     def set_motion_enabled(self, enabled: bool) -> None:
         self._motion_enabled = bool(enabled)
         if not self._motion_enabled:
@@ -213,6 +313,8 @@ class _DepthTabBar(QTabBar):
             self._drag_active = False
             self._drag_pending = False
             self._drag_pos = None
+            self._sheen_anim.stop()
+            self._sheen = 0.0
         self.update()
 
     def trigger_lift(self) -> None:
@@ -230,9 +332,25 @@ class _DepthTabBar(QTabBar):
             self._drag_start = pos
         super().mousePressEvent(event)
 
+    def leaveEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        if self._hover_index != -1:
+            self._hover_index = -1
+            self._sheen_anim.stop()
+            self._sheen = 0.0
+            self.update()
+        super().leaveEvent(event)
+
     def mouseMoveEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        pos = event.position().toPoint()
+        hover = self.tabAt(pos)
+        if hover != self._hover_index:
+            self._hover_index = hover
+            self._sheen_anim.stop()
+            self._sheen = 0.0
+            if hover >= 0 and self._motion_enabled:
+                self._start_hover_sheen()
+            self.update()
         if self._drag_pending and event.buttons() & Qt.MouseButton.LeftButton and self.isMovable():
-            pos = event.position().toPoint()
             if not self._drag_active and self._drag_start is not None:
                 moved = (pos - self._drag_start).manhattanLength()
                 self._drag_active = moved >= QApplication.startDragDistance()
@@ -275,6 +393,107 @@ class _DepthTabBar(QTabBar):
         painter.drawEllipse(QPointF(x, y_top), 2.6, 2.6)
         painter.drawEllipse(QPointF(x, y_bottom), 2.6, 2.6)
 
+    def _paint_tab_slabs(self, painter: QPainter, accent: QColor, tokens: dict) -> None:
+        """Give inactive tabs a recessed slab silhouette, like lifted keys.
+
+        The native paint path still owns geometry, label eliding and close
+        buttons. This overlay only adds a contact shadow, a top-lit shaded
+        face, a specular lip and an accent lift on the hovered tab.
+        """
+        current = self.currentIndex()
+        light = QColor(str(tokens.get("bg") or "#121316")).lightness() > 128
+        painter.save()
+        for index in range(self.count()):
+            preview = index in self._preview_indices
+            if index == current and not preview:
+                continue
+            rect = self.tabRect(index)
+            if rect.width() < 16 or rect.height() < 14:
+                continue
+            hovered = index == self._hover_index and self.isEnabled()
+            lift = 1.0 if hovered else (0.55 if preview else 0.0)
+            body = QRectF(rect).adjusted(1.5, 4.5 - 0.8 * lift, -1.5, -1.6)
+            radius = max(3.0, min(9.0, body.height() / 3.4))
+            path = QPainterPath()
+            path.addRoundedRect(body, radius, radius)
+
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(0, 0, 0, int((26 if light else 56) + 20 * lift)))
+            painter.drawRoundedRect(body.translated(0.0, 2.0 + 1.4 * lift), radius, radius)
+            if hovered:
+                halo = QColor(accent)
+                halo.setAlpha(34 if light else 48)
+                painter.setBrush(halo)
+                painter.drawRoundedRect(body, radius, radius)
+
+            painter.save()
+            painter.setClipPath(path)
+            face = QLinearGradient(body.topLeft(), body.bottomLeft())
+            face.setColorAt(0.0, QColor(255, 255, 255, int((20 if light else 18) + 12 * lift)))
+            face.setColorAt(0.46, QColor(255, 255, 255, 0))
+            face.setColorAt(0.72, QColor(0, 0, 0, 0))
+            face.setColorAt(1.0, QColor(0, 0, 0, int((20 if light else 42) + 8 * lift)))
+            painter.setBrush(face)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(body, radius, radius)
+            painter.restore()
+
+            lip = QColor(255, 255, 255, int((105 if light else 44) * (1.0 if hovered else 0.66)))
+            painter.setPen(QPen(lip, 1.0))
+            y_top = body.top() + 0.5
+            painter.drawLine(QPointF(body.left() + radius + 1.0, y_top), QPointF(body.right() - radius - 1.0, y_top))
+            if hovered:
+                edge = QColor(accent)
+                edge.setAlpha(170)
+                painter.setPen(QPen(edge, 1.4))
+                painter.drawLine(
+                    QPointF(body.left() + radius + 1.0, body.bottom() - 0.5),
+                    QPointF(body.right() - radius - 1.0, body.bottom() - 0.5),
+                )
+            else:
+                painter.setPen(QPen(QColor(0, 0, 0, 46 if light else 78), 1.0))
+                painter.drawLine(
+                    QPointF(body.left() + radius + 2.0, body.bottom() - 0.5),
+                    QPointF(body.right() - radius - 2.0, body.bottom() - 0.5),
+                )
+            if preview:
+                rim = QColor(accent)
+                rim.setAlpha(160 if hovered else 120)
+                pen = QPen(rim, 1.2)
+                pen.setStyle(Qt.PenStyle.DashLine)
+                pen.setDashPattern([2.6, 2.0])
+                painter.setPen(pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRoundedRect(body.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
+        painter.restore()
+
+    def _paint_hover_sheen(self, painter: QPainter) -> None:
+        t = self._sheen
+        if self._hover_index < 0 or t <= 0.0 or t >= 0.999:
+            return
+        rect = self.tabRect(self._hover_index)
+        if rect.width() < 16 or rect.height() < 14:
+            return
+        fade = math.sin(math.pi * t)
+        if fade <= 0.01:
+            return
+        body = QRectF(rect).adjusted(1.5, 4.0, -1.5, -1.6)
+        radius = max(3.0, min(9.0, body.height() / 3.4))
+        path = QPainterPath()
+        path.addRoundedRect(body, radius, radius)
+        band = max(12.0, body.width() * 0.26)
+        x = body.left() - band + (body.width() + band * 2.0) * t
+        grad = QLinearGradient(x - band, body.top(), x + band, body.bottom())
+        grad.setColorAt(0.0, QColor(255, 255, 255, 0))
+        grad.setColorAt(0.5, QColor(255, 255, 255, int(56 * fade)))
+        grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.save()
+        painter.setClipPath(path)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(grad)
+        painter.drawRect(body)
+        painter.restore()
+
     def _paint_active_glow(self, painter: QPainter, accent: QColor, rect) -> None:
         """Rest-state accent underglow for the selected tab."""
         body = QRectF(rect).adjusted(1.5, 1.5, -1.5, -2.0)
@@ -307,6 +526,8 @@ class _DepthTabBar(QTabBar):
         accent = QColor(str(tokens.get("accent_soft") or tokens.get("accent") or "#8aabf9"))
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        self._paint_tab_slabs(painter, accent, tokens)
+        self._paint_hover_sheen(painter)
         if self._drag_active:
             self._paint_drop_rail(painter, accent)
         index = self.currentIndex()
@@ -568,6 +789,20 @@ class _DepthRim(QWidget):
             color.setAlphaF(alpha * self._level)
             painter.setPen(QPen(color, width))
             painter.drawRoundedRect(rect, 12.0, 12.0)
+        if self._breath:
+            sweep = QConicalGradient(rect.center(), -math.degrees(self._phase * 0.9) % 360.0)
+            head = QColor(255, 255, 255)
+            head.setAlphaF(min(1.0, 0.62 * self._level))
+            glow = QColor(accent)
+            glow.setAlphaF(min(1.0, 0.24 * self._level))
+            clear = QColor(accent)
+            clear.setAlphaF(0.0)
+            sweep.setColorAt(0.0, head)
+            sweep.setColorAt(0.10, glow)
+            sweep.setColorAt(0.26, clear)
+            sweep.setColorAt(1.0, clear)
+            painter.setPen(QPen(QBrush(sweep), 2.4))
+            painter.drawRoundedRect(rect, 12.0, 12.0)
         painter.end()
 
 
@@ -600,6 +835,9 @@ class EditorTabs(QTabWidget):
         self._depth_rim = _DepthRim(self)
         self._drag_ghost = _DragGhost(self)
         self._focus_scrim = _FocusScrim(self)
+        self._zen_veil = 0.0
+        self._group_veil = 0.0
+        self._veil_anim: QVariantAnimation | None = None
         bar = self.tabBar()
         if isinstance(bar, _DepthTabBar):
             bar.drag_started.connect(self._show_drag_ghost)
@@ -650,6 +888,7 @@ class EditorTabs(QTabWidget):
         self.currentChanged.connect(self._on_current_changed)
         self.currentChanged.connect(lambda _i: self._update_welcome())
         self._build_welcome_overlay()
+        self._tab_pointer_light = ChromePointerLight(self.tabBar())
 
     def _build_welcome_overlay(self) -> None:
         """3D glass start pane shown when no tabs are open."""
@@ -704,6 +943,12 @@ class EditorTabs(QTabWidget):
         if welcome is not None:
             welcome.set_ambient_enabled(enabled)
 
+    def set_depth_scale(self, scale: float) -> None:
+        """Forward the Depth Level to the welcome hero's ambient stage."""
+        welcome = getattr(self, "_welcome", None)
+        if welcome is not None and hasattr(welcome, "set_depth_scale"):
+            welcome.set_depth_scale(scale)
+
     def replay_tab_lift(self) -> None:
         """Replay the active-tab settle and rim pulse after a group transfer."""
         bar = self.tabBar()
@@ -719,9 +964,42 @@ class EditorTabs(QTabWidget):
             rim.set_rest_level(0.46 if focused else 0.0)
             if focused:
                 rim.raise_()
+        self._zen_veil = 0.24 if dim and not focused else 0.0
+        self._apply_scrim()
+
+    def group_veil(self) -> float:
+        return float(self._group_veil)
+
+    def set_group_veil(self, veiled: bool) -> None:
+        """Gently veil an unfocused split group so the active pane reads louder."""
+        target = 0.06 if veiled else 0.0
+        anim = getattr(self, "_veil_anim", None)
+        if anim is not None:
+            try:
+                anim.stop()
+            except RuntimeError:
+                anim = None
+        if not getattr(self, "_motion_enabled", True) or abs(target - self._group_veil) < 0.005:
+            self._group_veil = target
+            self._apply_scrim()
+            return
+        anim = QVariantAnimation(self)
+        anim.setDuration(180)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.setStartValue(self._group_veil)
+        anim.setEndValue(target)
+        anim.valueChanged.connect(self._on_group_veil)
+        self._veil_anim = anim
+        anim.start()
+
+    def _on_group_veil(self, value) -> None:
+        self._group_veil = max(0.0, min(0.12, float(value)))
+        self._apply_scrim()
+
+    def _apply_scrim(self) -> None:
         scrim = getattr(self, "_focus_scrim", None)
         if scrim is not None:
-            scrim.set_dim(0.24 if dim and not focused else 0.0)
+            scrim.set_dim(min(0.32, self._zen_veil + self._group_veil))
 
     def _show_drag_ghost(self, index: int, text: str) -> None:
         ghost = getattr(self, "_drag_ghost", None)
@@ -809,6 +1087,9 @@ class EditorTabs(QTabWidget):
         self._tokens = tokens
         if theme_name:
             self._theme_name = theme_name
+        bar = self.tabBar()
+        if hasattr(bar, "set_theme_name"):
+            bar.set_theme_name(self._theme_name)
         for editor in self._editors():
             editor.apply_theme(tokens)
         for view in self._diff_tabs.values():
@@ -1533,6 +1814,11 @@ class EditorTabs(QTabWidget):
         return text[:max_chars]
 
     # -- close / save --------------------------------------------------
+    def _play_tab_close_ghost(self, index: int) -> None:
+        bar = self.tabBar()
+        if isinstance(bar, _DepthTabBar) and 0 <= index < bar.count():
+            bar.play_tab_close(bar.tabRect(index))
+
     def close_tab(self, index: int, *, force: bool = False) -> None:
         widget = self.widget(index)
         if not isinstance(widget, CodeEditor):
@@ -1540,6 +1826,7 @@ class EditorTabs(QTabWidget):
             for key, view in list(self._diff_tabs.items()):
                 if view is widget:
                     del self._diff_tabs[key]
+            self._play_tab_close_ghost(index)
             self.removeTab(index)
             widget.deleteLater()
             return
@@ -1576,7 +1863,9 @@ class EditorTabs(QTabWidget):
         self._pinned.discard(editor)
         if editor is self._preview_editor:
             self._preview_editor = None
+        self._play_tab_close_ghost(index)
         self.removeTab(index)
+        self._sync_preview_tabs()
         editor._stop_lsp()
         editor.deleteLater()
         if path:
@@ -1618,8 +1907,15 @@ class EditorTabs(QTabWidget):
             QMessageBox.critical(self, "Save Failed", str(exc))
             return False
         self._update_tab_title(editor)
+        self.replay_save_pulse()
         self.file_saved.emit(path)
         return True
+
+    def replay_save_pulse(self) -> None:
+        """One-shot rim pulse confirming a successful save."""
+        rim = getattr(self, "_depth_rim", None)
+        if rim is not None and getattr(self, "_motion_enabled", True):
+            rim.pulse()
 
     def save_editor_as(self, editor: CodeEditor | None = None) -> bool:
         editor = editor or self.current_editor()
@@ -1650,6 +1946,7 @@ class EditorTabs(QTabWidget):
             QMessageBox.critical(self, "Save Failed", str(exc))
             return False
         self._update_tab_title(editor)
+        self.replay_save_pulse()
         self.file_saved.emit(saved)
         return True
 
@@ -1719,6 +2016,7 @@ class EditorTabs(QTabWidget):
         if editor in self._pinned:
             name = f"📌 {name}"
         self.setTabText(index, name)
+        self._sync_preview_tabs()
         text_key = "text_muted" if editor is self._preview_editor else "text"
         color = self._tokens.get(text_key)
         if color:
@@ -1731,8 +2029,22 @@ class EditorTabs(QTabWidget):
                 tooltip += "\nPreview tab"
             self.setTabToolTip(index, tooltip)
 
+    def _sync_preview_tabs(self) -> None:
+        """Mirror the preview tab index onto the depth tab bar."""
+        bar = self.tabBar()
+        if not isinstance(bar, _DepthTabBar):
+            return
+        indices: set[int] = set()
+        if self._preview_editor is not None:
+            preview_index = self.indexOf(self._preview_editor)
+            if preview_index >= 0:
+                indices.add(preview_index)
+        bar.set_preview_indices(indices)
+
     def _on_current_changed(self, index: int) -> None:
         bar = self.tabBar()
+        if isinstance(bar, _DepthTabBar):
+            self._sync_preview_tabs()
         if index >= 0 and isinstance(bar, _DepthTabBar):
             bar.trigger_lift()
         editor = self.widget(index)

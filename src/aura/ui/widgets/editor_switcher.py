@@ -9,20 +9,30 @@ from __future__ import annotations
 
 from aura.ui.motion import fade_window, motion_allowed
 from aura.ui.qt import (
+    QBrush,
     QColor,
     QDialog,
     QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
+    QLinearGradient,
     QListWidget,
     QListWidgetItem,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPointF,
+    QRadialGradient,
     QSize,
     Qt,
     QVBoxLayout,
     QWidget,
     Signal,
 )
+from aura.ui.theme.tokens import accent_color as _accent_color
+from aura.ui.theme.tokens import active_tokens
 from aura.ui.widgets.command_palette import _GlassSurface, _PaletteRow
+from aura.ui.widgets.living_chrome import ChromePointerLight, attach_pointer_light
 
 
 class EditorSwitcher(QDialog):
@@ -88,6 +98,7 @@ class EditorSwitcher(QDialog):
         self.list.setMinimumHeight(60)
         self.list.setMaximumHeight(320)
         self.list.itemClicked.connect(self._on_item_clicked)
+        self.list.currentRowChanged.connect(self._sync_row_states)
         for entry in self._entries:
             item = QListWidgetItem()
             item.setToolTip(entry.get("tooltip") or entry.get("label") or "")
@@ -104,6 +115,9 @@ class EditorSwitcher(QDialog):
             self.list.setItemWidget(item, row)
         layout.addWidget(self.list, 1)
 
+        self.pointer_light = attach_pointer_light(self.surface, active_tokens())
+        self.pointer_light.raise_()
+
         if self._entries:
             self._select(max(0, min(len(self._entries) - 1, active_index)))
 
@@ -114,6 +128,14 @@ class EditorSwitcher(QDialog):
             return
         self.list.setCurrentRow(max(0, min(count - 1, index)))
         self._update_height()
+
+    def _sync_row_states(self, *_args) -> None:
+        current = self.list.currentRow()
+        for row in range(self.list.count()):
+            item = self.list.item(row)
+            widget = self.list.itemWidget(item) if item is not None else None
+            if isinstance(widget, _PaletteRow):
+                widget.set_selected(row == current)
 
     def step(self, delta: int) -> None:
         """Move the highlight (wraps around)."""
@@ -179,6 +201,10 @@ class EditorSwitcher(QDialog):
     def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
         super().showEvent(event)
         self._position_near_editor()
+        light = getattr(self, "pointer_light", None)
+        if isinstance(light, ChromePointerLight):
+            light.set_tokens(active_tokens())
+            light.follow_host()
         self.setFocus(Qt.FocusReason.PopupFocusReason)
         parent = self.parentWidget()
         config_service = getattr(getattr(parent, "state", None), "config_service", None)
@@ -186,6 +212,50 @@ class EditorSwitcher(QDialog):
             fade_window(self, 120)
             if hasattr(self.surface, "run_sweep"):
                 self.surface.run_sweep()
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().paintEvent(event)
+        surface = self.surface.geometry()
+        if surface.width() <= 0 or self.height() <= 0:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        accent = QColor(_accent_color())
+        light = QColor("#ffffff")
+        sx, sy = float(surface.left()), float(surface.bottom())
+        sw = float(surface.width())
+        bottom_y = float(self.height()) - 4.0
+        top_y = sy - 2.0
+
+        halo = QRadialGradient(QPointF(sx + sw * 0.5, bottom_y - 4.0), sw * 0.56)
+        halo.setColorAt(0.0, QColor(accent.red(), accent.green(), accent.blue(), 58))
+        halo.setColorAt(0.55, QColor(accent.red(), accent.green(), accent.blue(), 20))
+        halo.setColorAt(1.0, QColor(accent.red(), accent.green(), accent.blue(), 0))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(halo))
+        painter.drawEllipse(QPointF(sx + sw * 0.5, bottom_y - 4.0), sw * 0.56, 34.0)
+
+        deck = QPainterPath()
+        deck.moveTo(sx + 16.0, top_y)
+        deck.lineTo(sx + sw - 16.0, top_y)
+        deck.lineTo(sx + sw + 12.0, bottom_y)
+        deck.lineTo(sx - 12.0, bottom_y)
+        deck.closeSubpath()
+        deck_fill = QLinearGradient(QPointF(0.0, top_y), QPointF(0.0, bottom_y))
+        deck_fill.setColorAt(0.0, QColor(accent.red(), accent.green(), accent.blue(), 46))
+        deck_fill.setColorAt(0.55, QColor(accent.red(), accent.green(), accent.blue(), 20))
+        deck_fill.setColorAt(1.0, QColor(light.red(), light.green(), light.blue(), 0))
+        painter.setBrush(QBrush(deck_fill))
+        painter.setPen(QPen(QColor(light.red(), light.green(), light.blue(), 54), 1.0))
+        painter.drawPath(deck)
+
+        lip = QLinearGradient(QPointF(sx - 10.0, bottom_y), QPointF(sx + sw + 10.0, bottom_y))
+        lip.setColorAt(0.0, QColor(light.red(), light.green(), light.blue(), 0))
+        lip.setColorAt(0.5, QColor(light.red(), light.green(), light.blue(), 86))
+        lip.setColorAt(1.0, QColor(light.red(), light.green(), light.blue(), 0))
+        painter.setPen(QPen(QBrush(lip), 1.0))
+        painter.drawLine(QPointF(sx - 10.0, bottom_y), QPointF(sx + sw + 10.0, bottom_y))
+        painter.end()
 
     def _position_near_editor(self) -> None:
         parent = self.parentWidget()

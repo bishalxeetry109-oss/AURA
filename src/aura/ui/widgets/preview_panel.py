@@ -21,7 +21,8 @@ from aura.ui.qt import (
     QWidget,
     Signal,
 )
-from aura.ui.widgets.primitives import EmptyState, SectionHeader
+from aura.ui.widgets.depth_empty import DepthEmptyState
+from aura.ui.widgets.primitives import SectionHeader
 from aura.ui.widgets.spatial_map import SpatialArchitectureWidget
 
 
@@ -76,7 +77,7 @@ class PreviewPanel(QWidget):
         body_layout.setContentsMargins(12, 10, 12, 10)
         body_layout.setSpacing(12)
 
-        self.state = EmptyState("")
+        self.state = DepthEmptyState("info", "Preview in browser", "")
         body_layout.addWidget(self.state)
 
         card = QFrame()
@@ -146,16 +147,18 @@ class PreviewPanel(QWidget):
         try:
             from PySide6 import QtWebEngineWidgets  # noqa: F401
 
-            self.state.set_text(
+            self.state.set_content(
+                "Preview in browser",
                 "Qt WebEngine is importable. An embedded preview view is not wired in "
-                "this build yet, so pages still open in your browser."
+                "this build yet, so pages still open in your browser.",
             )
         except Exception:
-            self.state.set_text(
+            self.state.set_content(
+                "Preview in browser",
                 "Embedded browser preview is unavailable in this PySide6 install "
                 "(no QtWebEngineWidgets).\n\n"
                 "Use the 3D Map tab for native workspace visualization, or run your web "
-                "server (`npm run dev` on port 3000) and open its URL below."
+                "server (`npm run dev` on port 3000) and open its URL below.",
             )
 
     def open_external(self) -> None:

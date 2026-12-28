@@ -6,6 +6,7 @@ and keyboard navigation that works from the input field.
 """
 from __future__ import annotations
 
+import math
 import os
 from html import escape as _html_escape
 from pathlib import Path
@@ -16,6 +17,7 @@ from aura.ui.qt import (
     QColor,
     QDialog,
     QEasingCurve,
+    QElapsedTimer,
     QFrame,
     QGraphicsDropShadowEffect,
     QHBoxLayout,
@@ -36,14 +38,17 @@ from aura.ui.qt import (
     QShortcut,
     QSize,
     Qt,
+    QTimer,
     QVariantAnimation,
     QVBoxLayout,
     QWidget,
 )
 from aura.ui.theme.tokens import accent_color as _accent_color
-from aura.ui.theme.tokens import active_tokens
+from aura.ui.theme.tokens import active_theme_name, active_tokens
 from aura.ui.theme.tokens import muted_color as _muted_color
+from aura.ui.widgets.art_assets import room_art_for
 from aura.ui.widgets.file_icons import file_icon, ui_icon
+from aura.ui.widgets.living_chrome import ChromePointerLight, attach_pointer_light
 from aura.ui.widgets.sidebar_3d import paint_glass_slab, qcolor
 
 _RECENT_COMMAND_LABELS: list[str] = []
@@ -179,26 +184,41 @@ class _PaletteRow(QWidget):
             return
         self._selected = selected
         self.setProperty("selected", "true" if selected else "false")
+        if selected:
+            self.pulse_sheen()
         self.update()
 
     def is_selected(self) -> bool:
         return self._selected
 
-    def enterEvent(self, event) -> None:  # noqa: N802 (Qt API)
-        self._hover_anim.stop()
-        self._hover_anim.setStartValue(self._hover)
-        self._hover_anim.setEndValue(1.0)
-        self._hover_anim.start()
+    def pulse_sheen(self) -> None:
+        """One short specular pass across the row when it takes the light."""
+        if not motion_allowed():
+            return
         self._sheen = 0.0
         self._sheen_anim.stop()
         self._sheen_anim.start()
+
+    def is_sheening(self) -> bool:
+        return self._sheen is not None
+
+    def _animate_hover(self, target: float) -> None:
+        self._hover_anim.stop()
+        if not motion_allowed():
+            self._hover = target
+            self.update()
+            return
+        self._hover_anim.setStartValue(self._hover)
+        self._hover_anim.setEndValue(target)
+        self._hover_anim.start()
+
+    def enterEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        self._animate_hover(1.0)
+        self.pulse_sheen()
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802 (Qt API)
-        self._hover_anim.stop()
-        self._hover_anim.setStartValue(self._hover)
-        self._hover_anim.setEndValue(0.0)
-        self._hover_anim.start()
+        self._animate_hover(0.0)
         super().leaveEvent(event)
 
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
@@ -214,7 +234,7 @@ class _PaletteRow(QWidget):
             lift=self._hover,
             active=self._selected,
             glow=0.4 if self._selected else 0.0,
-            sheen=None if self._selected else self._sheen,
+            sheen=self._sheen,
         )
         if self._selected:
             accent = qcolor(tokens.get("accent"), "#6c94f5")
@@ -222,11 +242,17 @@ class _PaletteRow(QWidget):
 
 
 class _GlassSurface(QFrame):
-    """Palette surface: the QSS glass card plus a one-shot light sweep on open."""
+    """Palette surface: QSS glass, generated aurora plate and an open sweep."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._sweep = -1.0
+        self._phase = 0.0
+        self._clock = QElapsedTimer()
+        self._clock.start()
+        self._drift_timer = QTimer(self)
+        self._drift_timer.setInterval(50)
+        self._drift_timer.timeout.connect(self._tick_drift)
         self._sweep_anim = QVariantAnimation(self)
         self._sweep_anim.setDuration(440)
         self._sweep_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -242,16 +268,52 @@ class _GlassSurface(QFrame):
         self._sweep_anim.setEndValue(1.0)
         self._sweep_anim.start()
 
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().showEvent(event)
+        from aura.ui.motion import motion_allowed
+
+        if motion_allowed():
+            self._drift_timer.start()
+
+    def hideEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().hideEvent(event)
+        self._drift_timer.stop()
+
+    def _tick_drift(self) -> None:
+        self._phase = self._clock.elapsed() / 1000.0
+        self.update()
+
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
         super().paintEvent(event)
-        if not (0.0 <= self._sweep <= 1.0):
-            return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         rect = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
         clip = QPainterPath()
         clip.addRoundedRect(rect, 15.0, 15.0)
         painter.setClipPath(clip)
+
+        plate = room_art_for(active_theme_name())
+        if not plate.isNull():
+            span_w = rect.width() * 1.12
+            span_h = rect.height() * 1.12
+            plate_ratio = plate.width() / max(1.0, plate.height())
+            box_ratio = span_w / max(1.0, span_h)
+            if plate_ratio > box_ratio:
+                draw_h = span_h
+                draw_w = draw_h * plate_ratio
+            else:
+                draw_w = span_w
+                draw_h = draw_w / plate_ratio
+            dx = rect.center().x() - draw_w / 2.0 + math.sin(self._phase * 0.14) * 12.0
+            dy = rect.center().y() - draw_h / 2.0 + math.cos(self._phase * 0.11) * 6.0
+            painter.setOpacity(0.24)
+            painter.drawPixmap(QRectF(dx, dy, draw_w, draw_h), plate, QRectF(plate.rect()))
+            painter.setOpacity(1.0)
+
+        if not (0.0 <= self._sweep <= 1.0):
+            painter.end()
+            return
         band = max(60.0, float(self.width()) * 0.22)
         x = rect.left() - band + (rect.width() + band * 2.0) * self._sweep
         slant = 48.0
@@ -372,6 +434,9 @@ class _FloatingPalette(QDialog):
         self._close_shortcut = QShortcut(QKeySequence("Esc"), self)
         self._close_shortcut.activated.connect(self.reject)
 
+        self.pointer_light = attach_pointer_light(self.surface, active_tokens())
+        self.pointer_light.raise_()
+
     # -- spatial stage ----------------------------------------------------
     def _on_depth_value(self, value) -> None:
         self._depth_progress = float(value)
@@ -382,6 +447,32 @@ class _FloatingPalette(QDialog):
         self._depth_anim.setStartValue(0.0)
         self._depth_anim.setEndValue(1.0)
         self._depth_anim.start()
+
+    def _play_close_dissolve(self) -> None:
+        """Let the palette dissolve downward over the parent when it closes."""
+        parent = self.parentWidget()
+        if parent is None or not parent.isVisible() or not self.isVisible():
+            return
+        try:
+            config_service = getattr(getattr(parent, "state", None), "config_service", None)
+            if not motion_allowed(config_service):
+                return
+            from aura.ui.theme.tokens import active_tokens
+            from aura.ui.widgets.dialog_motion import OverlayDissolve
+
+            pixmap = self.grab()
+            if pixmap.isNull() or pixmap.width() < 80:
+                return
+            top_left = self.mapTo(parent, self.rect().topLeft())
+            ghost = OverlayDissolve(parent, pixmap, top_left, active_tokens(), 180)
+            self._close_dissolve = ghost
+            ghost.start()
+        except Exception:
+            pass
+
+    def done(self, result: int) -> None:
+        self._play_close_dissolve()
+        super().done(result)
 
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
         super().paintEvent(event)
@@ -467,6 +558,10 @@ class _FloatingPalette(QDialog):
         self._position_near_top()
         self._apply_material_shadow()
         self._filter()
+        light = getattr(self, "pointer_light", None)
+        if isinstance(light, ChromePointerLight):
+            light.set_tokens(active_tokens())
+            light.follow_host()
         self.input.setFocus()
         parent = self.parentWidget()
         config_service = getattr(getattr(parent, "state", None), "config_service", None)

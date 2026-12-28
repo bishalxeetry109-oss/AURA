@@ -7,13 +7,14 @@ import time
 import uuid
 from pathlib import Path
 
-from aura.core.targeted_tests import targeted_verify_command
+from aura.core.targeted_tests import targeted_verify_commands
 from aura.core.verify_loop import (
     compact_failures,
     failure_signature,
     git_changed_paths,
     next_verify_action,
 )
+from aura.core.worktree_review import collect_worktree_changes, current_head
 from aura.integrations.git import GitAdapter
 from aura.ui.qt import QInputDialog
 from aura.ui.widgets.chat_cards import _BackgroundAgentCard
@@ -77,14 +78,12 @@ class ChatPanelKiloBackgroundMixin:
             return None
         self._ensure_worktrees_ignored(Path(root))
         return target
-    def _run_prompt_in_background(self, isolated: bool = False) -> None:
+    def _run_prompt_in_background(self, isolated: bool = True) -> None:
         """Spawn an independent ``kilo run`` process for the composer text.
 
-        Unlike queued chat prompts this does not touch the ACP session: each
-        run gets its own Kilo CLI process, so several background agents can
-        work in parallel with the main chat agent. With ``isolated=True`` the
-        agent runs inside a fresh git worktree branch instead of the main
-        checkout.
+        Background agents always run in a fresh isolated git worktree branch so
+        they can never write directly into the user's checked-out workspace.
+        The ``isolated`` argument is kept for call-site compatibility.
         """
         raw_text = self.input.toPlainText().strip()
         if not raw_text:
@@ -100,27 +99,33 @@ class ChatPanelKiloBackgroundMixin:
         if self._autonomous_enabled():
             full_prompt = _AUTONOMOUS_PREAMBLE + full_prompt
 
-        cwd = str(root)
-        worktree: Path | None = None
-        if isolated:
-            worktree = self._create_background_worktree(Path(root), title, run_id)
-            if worktree is None:
-                return
-            cwd = str(worktree)
+        base_ref = current_head(root)
+        worktree = self._create_background_worktree(Path(root), title, run_id)
+        if worktree is None:
+            self._set_status("Background agents require an isolated git worktree")
+            return
+        cwd = str(worktree)
 
         card = _BackgroundAgentCard(
             title,
-            worktree=str(worktree) if worktree is not None else "",
+            worktree=str(worktree),
             parent=self.chat_body,
         )
         card.open_requested.connect(self.open_workspace_requested.emit)
-        if worktree is not None:
-            card.append_line(f"[worktree] {worktree}")
-        else:
-            card.append_line(
-                "[direct checkout] This background agent is a trusted direct-write run "
-                "without the proposal review flow."
-            )
+        card.append_line(f"[worktree] {worktree}")
+        self.input.clear()
+        for attr in ("_attached_contexts", "_attachment_sources", "_attachment_digests"):
+            value = getattr(self, attr, None)
+            if isinstance(value, dict):
+                value.clear()
+            elif isinstance(value, list):
+                value.clear()
+        rebuild = getattr(self, "_rebuild_context_bar", None)
+        if callable(rebuild):
+            rebuild()
+        button = getattr(self, "background_btn", None)
+        if button is not None:
+            button.setChecked(False)
         self._bg_agents[run_id] = {
             "worker": None,
             "verify_worker": None,
@@ -131,6 +136,8 @@ class ChatPanelKiloBackgroundMixin:
             "last_sig": "",
             "title": title,
             "prompt": full_prompt[:500],
+            "base_ref": base_ref,
+            "workspace_root": str(root),
         }
         card.cancel_requested.connect(lambda cid=run_id: self._cancel_bg_agent(cid))
         self.chat_layout.insertWidget(self.chat_layout.count() - 1, card)
@@ -203,8 +210,8 @@ class ChatPanelKiloBackgroundMixin:
         if not changed:
             self._finish_bg_run(run_id, True, "done (no changes to verify)")
             return
-        command, targets, verify_label = targeted_verify_command(changed, cwd)
-        if not command:
+        verify_steps = targeted_verify_commands(changed, cwd)
+        if not verify_steps:
             self._finish_bg_run(run_id, True, "done (no targeted tests)")
             return
         card.set_status("verifying…")
@@ -212,10 +219,11 @@ class ChatPanelKiloBackgroundMixin:
             getattr(self.state.config_service.config.ai, "test_daemon", True)
         )
         worker = _VerifyWorker(
-            command,
+            verify_steps[0][0],
             cwd,
-            targets=targets,
-            use_daemon=use_daemon and verify_label == "pytest",
+            targets=verify_steps[0][1],
+            use_daemon=use_daemon,
+            steps=verify_steps,
             parent=self,
         )
         worker.finished_with_result.connect(
@@ -262,6 +270,26 @@ class ChatPanelKiloBackgroundMixin:
         if self._autonomous_enabled():
             prompt = _AUTONOMOUS_PREAMBLE + prompt
         self._spawn_bg_worker(run_id, prompt)
+    def _create_background_change_set(self, run_id: str, entry: dict):
+        """Build a change set from a finished background worktree when possible."""
+        root = entry.get("workspace_root") or self.state.workspace.root
+        worktree = str(entry.get("worktree") or "")
+        service = self._change_set_service()
+        if not root or not worktree or service is None:
+            return None
+        changes = collect_worktree_changes(
+            root, worktree, str(entry.get("base_ref") or "")
+        )
+        if not changes:
+            return None
+        return service.create_change_set(
+            root,
+            changes,
+            task_id=f"bg-{run_id}",
+            summary=str(entry.get("title") or "Background agent changes"),
+            instruction="Changes produced by an isolated background agent.",
+        )
+
     def _finish_bg_run(self, run_id: str, ok: bool, detail: str) -> None:
         entry = self._bg_agents.pop(run_id, None)
         if entry is None:
@@ -269,6 +297,33 @@ class ChatPanelKiloBackgroundMixin:
         card = entry["card"]
         card.set_status(detail)
         card.finish(ok, detail)
+        worktree = str(entry.get("worktree") or "")
+        if ok and worktree:
+            change_set = None
+            review_error = ""
+            try:
+                change_set = self._create_background_change_set(run_id, entry)
+            except Exception as exc:
+                review_error = f"{type(exc).__name__}: {exc}"
+            if change_set is not None:
+                card.append_line(
+                    f"[review] Change set {change_set.change_set_id} is ready for review."
+                )
+                try:
+                    self._add_change_set_card(change_set)
+                    self.change_set_proposal_ready.emit(change_set)
+                except Exception:
+                    pass
+            elif review_error:
+                card.append_line(
+                    f"[review] Could not create a change set: {review_error}. "
+                    f"Changes remain on branch {Path(worktree).name} ({worktree})."
+                )
+            else:
+                card.append_line(
+                    f"[review] Changes are isolated on branch {Path(worktree).name} "
+                    f"({worktree}). Open the worktree to review the diff before merging."
+                )
         self._set_status(f"Background agent {run_id} {detail}")
         self.activity.emit(
             "done" if ok else "fail", f"Background agent {run_id}", detail[:160]

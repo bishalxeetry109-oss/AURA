@@ -42,15 +42,31 @@ def git_changed_paths(root: str | Path) -> list[str]:
 
 
 def _normalize_line(line: str) -> str:
-    text = line.strip()
-    text = re.sub(r"\(\d+(?:\.\d+)?s\)", "", text)  # timing noise
+    text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", line).strip()
+    text = re.sub(r"\(\d+(?:\.\d+)?\s*(?:ms|s)\)", "", text)  # timing noise
     text = re.sub(r"0x[0-9a-fA-F]+", "0x", text)  # object addresses
     return text
 
 
+def _js_failure_line(line: str) -> str:
+    """Normalize a Jest/Vitest/TAP failure line, or return '' if unrelated."""
+    if line.startswith("FAIL "):
+        return "FAIL " + line[5:].strip()
+    if line.startswith(("× ", "✕ ", "✗ ")):
+        return line[2:].strip()
+    if line.startswith("● "):
+        return line[2:].strip()
+    if line.startswith("not ok "):
+        return line[7:].strip()
+    if (line.startswith("Test Files ") or line.startswith("Tests ")) and "failed" in line.lower():
+        return line
+    return ""
+
+
 def failure_signature(output: str) -> str:
-    """Stable signature of the failing tests in pytest output ('' if none)."""
-    lines: list[str] = []
+    """Stable signature of failing pytest or JS test lines ('' if none)."""
+    pytest_lines: list[str] = []
+    js_lines: list[str] = []
     in_summary = False
     for raw in (output or "").splitlines():
         line = _normalize_line(raw)
@@ -60,9 +76,15 @@ def failure_signature(output: str) -> str:
         if line.startswith("==") and in_summary and "summary" not in line.lower():
             in_summary = False
         if in_summary and (line.startswith("FAILED") or line.startswith("ERROR")):
-            lines.append(line)
-        elif not in_summary and line.startswith("FAILED ") and "::" in line:
-            lines.append(line)
+            pytest_lines.append(line)
+            continue
+        if not in_summary and line.startswith("FAILED ") and "::" in line:
+            pytest_lines.append(line)
+            continue
+        js_line = _js_failure_line(line)
+        if js_line:
+            js_lines.append(js_line)
+    lines = pytest_lines or js_lines
     if not lines:
         return ""
     joined = "\n".join(sorted(set(lines)))

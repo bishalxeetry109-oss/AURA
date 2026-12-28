@@ -136,6 +136,25 @@ AMBIENT: dict[str, dict[str, Any]] = {
         "aurora": ("#88c0d0", "#81a1c1", "#b48ead"),
         "rim": ("#88c0d0", 0.52, 0.15),
     },
+    "obsidian": {
+        "canvas": "#08080c",
+        "glows": (
+            (0.86, 0.02, 0.64, "#e5b567", 0.15),
+            (0.04, 0.98, 0.54, "#8b5cf6", 0.13),
+            (0.00, 0.00, 0.34, "#22d3ee", 0.06),
+            (0.50, 0.55, 0.40, "#e5b567", 0.04),
+            (0.96, 0.86, 0.36, "#22d3ee", 0.05),
+        ),
+        "beams": (
+            (0.16, -0.05, 1.25, 0.22, 24.0, "#e5b567", 0.055),
+            (0.72, -0.10, 1.05, 0.18, -18.0, "#8b5cf6", 0.045),
+            (0.42, 1.05, 1.15, 0.16, 14.0, "#22d3ee", 0.030),
+        ),
+        "grid": ("#f0dfc0", 0.016),
+        "vignette": 0.36,
+        "aurora": ("#e5b567", "#8b5cf6", "#22d3ee"),
+        "rim": ("#e5b567", 0.55, 0.16),
+    },
     "light": {
         "canvas": "#f3f5fa",
         "glows": (
@@ -171,6 +190,24 @@ AMBIENT: dict[str, dict[str, Any]] = {
         "vignette": 0.0,
         "aurora": ("#d97706", "#e1574c", "#2a9d8f"),
         "rim": ("#d97706", 0.30, 0.10),
+    },
+    "sakura": {
+        "canvas": "#fbf4f6",
+        "glows": (
+            (0.86, 0.02, 0.64, "#e0467a", 0.070),
+            (0.04, 0.98, 0.54, "#a855f7", 0.050),
+            (0.00, 0.00, 0.34, "#6366f1", 0.030),
+            (0.50, 0.55, 0.40, "#e0467a", 0.022),
+            (0.96, 0.86, 0.36, "#a855f7", 0.032),
+        ),
+        "beams": (
+            (0.16, -0.05, 1.25, 0.22, 24.0, "#e0467a", 0.026),
+            (0.72, -0.10, 1.05, 0.18, -18.0, "#6366f1", 0.022),
+        ),
+        "grid": ("#4a2a38", 0.018),
+        "vignette": 0.0,
+        "aurora": ("#e0467a", "#a855f7", "#6366f1"),
+        "rim": ("#e0467a", 0.30, 0.10),
     },
 }
 
@@ -645,7 +682,6 @@ QLabel#kali-text-hero {{
     color: {text};
     font-size: 17pt;
     font-weight: 700;
-    letter-spacing: 0;
 }}
 QFrame#kali-empty-card QLabel#kali-chip-3d {{
     background: transparent;
@@ -1071,6 +1107,19 @@ QFrame#kali-message-bubble-3d[search="match"] {{
     border-radius: 12px;
 }}
 QFrame#kali-message-bubble-3d[search="active"] {{
+    border-color: {accent};
+    border-radius: 12px;
+    background: {_rgba(accent, 0.06)};
+}}
+QFrame#kali-tool-card-3d[search="match"],
+QFrame#kali-thought-3d[search="match"],
+QFrame#kali-code-block-3d[search="match"] {{
+    border-color: {accent_35};
+    border-radius: 12px;
+}}
+QFrame#kali-tool-card-3d[search="active"],
+QFrame#kali-thought-3d[search="active"],
+QFrame#kali-code-block-3d[search="active"] {{
     border-color: {accent};
     border-radius: 12px;
     background: {_rgba(accent, 0.06)};

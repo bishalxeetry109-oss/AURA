@@ -39,6 +39,7 @@ from aura.ui.qt import (
 )
 from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
 from aura.ui.widgets.ambient_backdrop import paint_ambient
+from aura.ui.widgets.art_assets import CRYSTAL_ORB, CRYSTAL_PRISM, art_pixmap, paint_centered_pixmap
 from aura.ui.widgets.file_icons import file_icon, ui_icon
 
 _TITLE_METRICS_CACHE: dict[str, tuple[int, int]] = {}
@@ -193,6 +194,20 @@ class AuroraOrb(QWidget):
 
         sphere = QPainterPath()
         sphere.addEllipse(QPointF(cx, cy), radius, radius)
+        orb_art = art_pixmap(CRYSTAL_ORB)
+        if not orb_art.isNull():
+            painter.save()
+            painter.setClipPath(sphere)
+            sway = math.sin(phase * 0.55) * 8.0
+            paint_centered_pixmap(painter, cx, cy, radius * 2.04, orb_art, rotation=sway, opacity=0.95)
+            wash = QLinearGradient(QPointF(cx - radius, cy - radius), QPointF(cx + radius, cy + radius))
+            wash.setColorAt(0.0, QColor(aurora[0]))
+            wash.setColorAt(0.5, QColor(aurora[1]))
+            wash.setColorAt(1.0, QColor(aurora[2]))
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceAtop)
+            painter.setOpacity(0.34)
+            painter.fillRect(QRectF(cx - radius, cy - radius, radius * 2.0, radius * 2.0), wash)
+            painter.restore()
         painter.save()
         painter.setClipPath(sphere)
         for index in range(2):
@@ -792,6 +807,7 @@ class WelcomeHero(QWidget):
         self._theme_name = "dark"
         self._animated = True
         self._ambient_enabled = True
+        self._depth_scale = 1.0
         self._phase = 0.0
         self._clock = QElapsedTimer()
         self._clock.start()
@@ -1017,6 +1033,14 @@ class WelcomeHero(QWidget):
                 break
         self._sessions_wrap.setVisible(shown > 0)
 
+    def set_depth_scale(self, scale: float) -> None:
+        """Follow the user's Depth Level for the hero's ambient stage."""
+        scale = max(0.4, min(1.6, float(scale)))
+        if abs(scale - self._depth_scale) < 0.001:
+            return
+        self._depth_scale = scale
+        self.update()
+
     def set_ambient_enabled(self, enabled: bool) -> None:
         """Follow the ambient-background setting: flat editor fill when off."""
         enabled = bool(enabled)
@@ -1177,6 +1201,21 @@ class WelcomeHero(QWidget):
             painter.restore()
         painter.restore()
 
+    def _paint_crystal(self, painter: QPainter, phase: float) -> None:
+        """A faceted crystal gem drifting beside the hero card grid."""
+        if self.width() < 560 or self.height() < 420:
+            return
+        gem = art_pixmap(CRYSTAL_PRISM)
+        if gem.isNull():
+            return
+        w, h = float(self.width()), float(self.height())
+        px, py = self._parallax
+        size = max(34.0, min(w, h) * 0.060)
+        cx = w * 0.845 + px * size * 0.35 + math.sin(phase * 0.35) * 8.0
+        cy = h * 0.235 + py * size * 0.25 + math.sin(phase * 0.6 + 1.1) * 9.0
+        spin = math.sin(phase * 0.42) * 12.0
+        paint_centered_pixmap(painter, cx, cy, size, gem, rotation=spin, opacity=0.92)
+
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
         painter = QPainter(self)
         if self._ambient_enabled:
@@ -1187,9 +1226,11 @@ class WelcomeHero(QWidget):
                 self._theme_name,
                 phase=self._phase,
                 parallax=stage_parallax,
+                intensity=self._depth_scale,
             )
             if self._animated:
                 self._paint_shards(painter, self._phase)
+                self._paint_crystal(painter, self._phase)
         else:
             flat = str(self._tokens.get("editor_bg") or self._tokens.get("bg") or "#121316")
             painter.fillRect(self.rect(), QColor(flat))

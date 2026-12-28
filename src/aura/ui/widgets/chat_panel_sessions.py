@@ -172,7 +172,15 @@ class ChatPanelSessionRegistryMixin:
         return ok
 
     def _regenerate_recovery_plan(self, task_id: str) -> None:
-        self._set_status("Request a fresh implementation plan from the accepted task context")
+        record = self._recovery_record(task_id)
+        title = str(getattr(record, "title", "") or task_id)
+        prompt = (
+            "Create a fresh implementation plan for the recovered task "
+            f"\"{title}\". Re-inspect the current workspace first, do not reuse "
+            "stale plan assumptions, and return a bounded file-level plan."
+        )
+        self.set_prefilled_prompt(prompt)
+        self._set_status("Fresh plan prompt ready in composer")
 
     def _open_recovery_proposal(self, change_set_id: str) -> None:
         if not hasattr(self, "state"):
@@ -237,9 +245,14 @@ class ChatPanelSessionRegistryMixin:
         )
 
     def _request_fresh_proposal(self, change_set_id: str) -> None:
+        prompt = (
+            "Generate a fresh KALI change proposal for the recovered change set "
+            f"{change_set_id}. Re-read the affected files from the current workspace; "
+            "do not reuse the stale proposal, and keep the scope bounded."
+        )
+        self.set_prefilled_prompt(prompt)
         self._set_status(
-            "Recovered ChangeSet metadata retained. Request a fresh proposal through "
-            "the normal explicit workflow; no stale proposal was applied."
+            "Fresh proposal prompt ready in composer; no stale proposal was applied."
         )
 
     def _abandon_recovery_task(self, task_id: str) -> bool:

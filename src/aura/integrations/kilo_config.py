@@ -30,6 +30,9 @@ LOCAL_AGENT_PROMPT = (
     "never claim a draft is applied. The user reviews and applies changes in KALI. "
     "Use `kali-ide-proposals_ide_list_proposals` to confirm pending drafts, and "
     "`kali-ide-context_ide_run_checks` only when a bounded check is useful. "
+    "When the workspace defines project tasks, call "
+    "`kali-ide-context_ide_list_tasks` to list them and "
+    "`kali-ide-context_ide_run_task` to run one (each run needs the user's approval). "
     "Never request or use direct file-write, shell, or Git-mutating tools. "
     "For answers: cite inspected files and line numbers, distinguish confirmed bugs "
     "from possible issues, and describe verification. Never invent files, APIs, "
@@ -266,6 +269,7 @@ class KiloConfigManager:
         agent_name: str = LOCAL_AGENT_NAME,
         output: int | None = None,
         mcp_read_only_tools: list[str] | None = None,
+        mcp_ask_tools: list[str] | None = None,
         allow_sidecar_for_jsonc: bool = False,
     ) -> KiloConfigChange:
         """Write a compact read-only Kilo agent for local Ollama models.
@@ -286,6 +290,10 @@ class KiloConfigManager:
             name = validate_kilo_tool_name(tool_name)
             tools[name] = True
             permission[name] = "allow"
+        for tool_name in mcp_ask_tools or []:
+            name = validate_kilo_tool_name(tool_name)
+            tools[name] = True
+            permission[name] = "ask"
         agents[agent_name] = {
             "mode": "primary",
             "description": "Compact read-only local Ollama agent used by KALI",

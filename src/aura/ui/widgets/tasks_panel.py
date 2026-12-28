@@ -35,6 +35,9 @@ from aura.ui.qt import (
     Signal,
 )
 from aura.ui.widgets.depth_empty import DepthEmptyState
+from aura.ui.widgets.sidebar_3d import CompactRowDelegate
+
+_TaskRowDelegate = CompactRowDelegate
 
 
 class TasksPanel(QWidget):
@@ -109,6 +112,8 @@ class TasksPanel(QWidget):
         left_layout.addWidget(tasks_label)
         self.tasks_list = QListWidget(left)
         self.tasks_list.setObjectName("tasksList")
+        self.tasks_list.setMouseTracking(True)
+        self.tasks_list.setItemDelegate(_TaskRowDelegate(self.tasks_list))
         self.tasks_list.itemDoubleClicked.connect(lambda _item: self.run_selected_task())
         left_layout.addWidget(self.tasks_list, 1)
         tests_label = QLabel("TESTS", left)
@@ -116,6 +121,8 @@ class TasksPanel(QWidget):
         left_layout.addWidget(tests_label)
         self.tests_tree = QTreeWidget(left)
         self.tests_tree.setObjectName("testsTree")
+        self.tests_tree.setMouseTracking(True)
+        self.tests_tree.setItemDelegate(_TaskRowDelegate(self.tests_tree))
         self.tests_tree.setHeaderLabels(["Test", "Line"])
         self.tests_tree.setRootIsDecorated(True)
         self.tests_tree.itemDoubleClicked.connect(self._on_test_activated)

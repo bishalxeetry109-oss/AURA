@@ -14,12 +14,13 @@ from aura.ui.theme.tokens import apply_app_font, build_qss, load_fonts, resolve_
 
 
 def app_icon() -> QIcon:
-    """Load the KALI mark if the Qt SVG plugin is available; else no icon."""
-    svg = Path(__file__).resolve().parent / "ui" / "assets" / "kali.svg"
-    if svg.is_file():
-        icon = QIcon(str(svg))
-        if not icon.isNull():
-            return icon
+    """Load the generated crystal app icon, falling back to the SVG mark."""
+    base = Path(__file__).resolve().parent / "ui" / "assets"
+    for candidate in (base / "images" / "kali-icon.ico", base / "images" / "kali-icon.png", base / "kali.svg"):
+        if candidate.is_file():
+            icon = QIcon(str(candidate))
+            if not icon.isNull():
+                return icon
     return QIcon()
 
 
@@ -38,6 +39,25 @@ def _write_crash(detail: str) -> None:
             handle.write(detail + "\n")
     except OSError:
         pass
+
+
+def reveal_shell(window, splash=None, animated: bool = False) -> None:
+    """Show the main window, cross-fading it in over the dissolving splash."""
+    if animated:
+        window.setWindowOpacity(0.0)
+    window.show()
+    if splash is not None:
+        splash.dismiss()
+    if not animated:
+        return
+    from aura.ui.qt import QEasingCurve, QPropertyAnimation
+
+    fade = QPropertyAnimation(window, b"windowOpacity", window)
+    fade.setDuration(240)
+    fade.setStartValue(0.0)
+    fade.setEndValue(1.0)
+    fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+    fade.start(QPropertyAnimation.DeletionPolicy.DeleteWhenStopped)
 
 
 def resolve_workspace_arg(argv: list[str]) -> str:
@@ -107,7 +127,13 @@ def main() -> int:
         from aura.ui.motion import motion_allowed
         from aura.ui.widgets.splash import SplashScreen
 
-        splash = SplashScreen(theme=theme, animated=motion_allowed(state.config_service))
+        depth_level = str(getattr(state.config_service.config, "depth_level", "balanced") or "balanced").lower()
+        depth_scale = {"subtle": 0.55, "balanced": 1.0, "cinematic": 1.35}.get(depth_level, 1.0)
+        splash = SplashScreen(
+            theme=theme,
+            animated=motion_allowed(state.config_service),
+            depth_scale=depth_scale,
+        )
         splash.show()
         app.processEvents()
     except Exception:
@@ -134,12 +160,12 @@ def main() -> int:
         except Exception:
             _write_crash(traceback.format_exc())
 
-    def _reveal() -> None:
-        window.show()
-        if splash is not None:
-            splash.dismiss()
+    animated = splash is not None and getattr(splash, "_animated", False)
 
-    if splash is not None and getattr(splash, "_animated", False):
+    def _reveal() -> None:
+        reveal_shell(window, splash, animated)
+
+    if animated:
         # Let the launch card animate for a beat before handing over to the shell.
         QTimer.singleShot(420, _reveal)
     else:

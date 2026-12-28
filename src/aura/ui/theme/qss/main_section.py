@@ -44,6 +44,7 @@ def main_section_qss(theme: str, t: dict[str, Any]) -> str:
     )
     accent_12 = _rgba(accent, 0.12)
     accent_16 = _rgba(accent, 0.16)
+    accent_25 = _rgba(accent, 0.25)
     accent_35 = _rgba(accent, 0.35)
     accent_45 = _rgba(accent, 0.45)
     accent_55 = _rgba(accent, 0.55)
@@ -110,17 +111,25 @@ QToolButton#editorToolButton {{
     padding: 3px;
 }}
 QToolButton#editorToolButton:hover {{
-    background: {accent_16};
-    border-color: {accent_45};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 {accent_35}, stop:0.55 {accent_16}, stop:1 {accent_12});
+    border: 1px solid {accent_45};
+    border-top-color: {specular};
+    border-bottom-color: {accent_25};
 }}
 QToolButton#editorToolButton:pressed {{
-    background: {accent_35};
-    border-color: {accent_55};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 {accent_12}, stop:1 {accent_35});
+    border: 1px solid {accent_55};
+    border-top-color: {accent_55};
+    border-bottom-color: {specular};
 }}
 QToolButton#editorToolButton:checked {{
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-        stop:0 {accent_35}, stop:1 {accent_12});
-    border-color: {accent_55};
+        stop:0 {accent_35}, stop:0.6 {accent_16}, stop:1 {accent_12});
+    border: 1px solid {accent_55};
+    border-top-color: {accent_45};
+    border-bottom-color: {specular};
 }}
 QFrame#editorToolbarSeparator {{
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
@@ -195,36 +204,50 @@ QWidget#breadcrumbBar {{
     max-height: 26px;
 }}
 QToolButton#breadcrumbSegment {{
-    background: transparent;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 {g["glass_a"]}, stop:1 {g["glass_b"]});
     color: {muted};
-    border: 1px solid transparent;
+    border: 1px solid {stroke_soft};
+    border-top-color: {specular};
+    border-bottom-color: {accent_25};
     border-radius: 6px;
     padding: 1px 6px;
     font-size: 8.25pt;
     font-weight: 500;
 }}
 QToolButton#breadcrumbSegment:hover {{
-    background: {accent_12};
-    border-color: {accent_35};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 {accent_35}, stop:1 {accent_12});
+    border-color: {accent_45};
+    border-top-color: {specular};
     color: {text};
 }}
 QLabel#breadcrumbFile {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 {g["glass_a"]}, stop:0.6 {g["glass_b"]}, stop:1 {g["glass_b"]});
     color: {text};
-    padding: 0 4px;
+    border: 1px solid {stroke_soft};
+    border-top-color: {specular};
+    border-bottom-color: {accent_25};
+    border-radius: 6px;
+    padding: 1px 6px;
     font-size: 8.25pt;
     font-weight: 600;
 }}
 QToolButton#breadcrumbSymbol {{
-    background: transparent;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 {g["glass_a"]}, stop:1 {g["glass_b"]});
     color: {muted};
-    border: 1px solid transparent;
+    border: 1px solid {stroke_soft};
+    border-top-color: {specular};
     border-radius: 6px;
     padding: 1px 6px;
     font-size: 8.25pt;
 }}
 QToolButton#breadcrumbSymbol:hover {{
-    background: {accent_12};
-    border-color: {accent_35};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 {accent_35}, stop:1 {accent_12});
+    border-color: {accent_45};
     color: {text};
 }}
 """

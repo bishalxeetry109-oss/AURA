@@ -19,7 +19,6 @@ from aura.core.editor_ai_api import (
 from aura.core.inline_completion import (
     DEFAULT_COMPLETION_BASE_URL,
     DEFAULT_COMPLETION_MODEL,
-    CompletionRequest,
     InlineCompletionController,
     make_ollama_fim_poster,
 )
@@ -47,9 +46,9 @@ from aura.ui.qt import (
     QPainter,
     QPainterPath,
     QPen,
-    QPixmap,
     QPlainTextEdit,
     QPoint,
+    QPointF,
     QPushButton,
     QRectF,
     QRegularExpression,
@@ -57,7 +56,6 @@ from aura.ui.qt import (
     Qt,
     QTextCursor,
     QTextDocument,
-    QThread,
     QTimer,
     QToolButton,
     QToolTip,
@@ -67,8 +65,17 @@ from aura.ui.qt import (
     Signal,
 )
 from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
-from aura.ui.theme.tokens import muted_color
-from aura.ui.widgets.diff_view import UnifiedDiffHighlighter
+from aura.ui.widgets.code_editor_breadcrumb import _BreadcrumbBar
+from aura.ui.widgets.code_editor_inline import (
+    PAIRS,
+    _InlineDiffPreview,
+    _InlinePromptBar,
+    _language_id,
+    _monaco_language,
+    _preserve_case,
+)
+from aura.ui.widgets.code_editor_workers import _CompletionWorker, _HoverWorker, _LineNumberArea
+from aura.ui.widgets.code_minimap import CodeMinimap
 from aura.ui.widgets.file_icons import file_icon, ui_icon
 from aura.ui.widgets.monaco_editor import MonacoEditorWidget, monaco_available, monaco_status
 
@@ -83,473 +90,6 @@ except Exception:  # pragma: no cover - PyQt6 fallback
 from aura.ui.widgets.highlighter import HAVE_PYGMENTS, PygmentsHighlighter
 
 MAX_HIGHLIGHT_BYTES = 2_000_000
-
-
-class _InlinePromptBar(QWidget):
-    """Cursor-style inline edit prompt, floating over the editor surface."""
-
-    submitted = Signal(str)
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setObjectName("inlinePromptBar")
-        self.setFixedHeight(36)
-        row = QHBoxLayout(self)
-        row.setContentsMargins(10, 4, 10, 4)
-        row.setSpacing(8)
-        key = QLabel("Ctrl+K")
-        key.setObjectName("inlinePromptKey")
-        row.addWidget(key)
-        self.input = QLineEdit()
-        self.input.setObjectName("inlinePromptInput")
-        self.input.setPlaceholderText("Edit selection with AI\u2026  (Enter to run, Esc to cancel)")
-        self.input.returnPressed.connect(self._submit)
-        row.addWidget(self.input, 1)
-        self.hide()
-
-    def _submit(self) -> None:
-        text = self.input.text().strip()
-        if text:
-            self.submitted.emit(text)
-            self.input.clear()
-
-    def keyPressEvent(self, event) -> None:  # noqa: N802 (Qt API)
-        if event.key() == Qt.Key.Key_Escape:
-            self.hide()
-            return
-        super().keyPressEvent(event)
-
-
-class _InlineDiffPreview(QWidget):
-    """In-place unified diff of the AI edit, with Accept / Reject."""
-
-    accepted = Signal()
-    rejected = Signal()
-
-    def __init__(self, tokens: dict, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setObjectName("inlineDiffPreview")
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(10, 6, 10, 8)
-        lay.setSpacing(6)
-        top = QHBoxLayout()
-        top.setSpacing(6)
-        title = QLabel("AI edit")
-        title.setObjectName("inlineDiffTitle")
-        top.addWidget(title)
-        top.addStretch(1)
-        reject_btn = QPushButton("Reject")
-        reject_btn.setObjectName("inlineRejectButton")
-        reject_btn.clicked.connect(self.rejected.emit)
-        top.addWidget(reject_btn)
-        accept_btn = QPushButton("Accept")
-        accept_btn.setObjectName("inlineAcceptButton")
-        accept_btn.clicked.connect(self.accepted.emit)
-        top.addWidget(accept_btn)
-        lay.addLayout(top)
-        self.diff_view = QPlainTextEdit()
-        self.diff_view.setObjectName("inlineDiffView")
-        self.diff_view.setReadOnly(True)
-        self.diff_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        self.diff_view.setFixedHeight(190)
-        mono = QFont("JetBrains Mono", 9)
-        mono.setStyleHint(QFont.StyleHint.Monospace)
-        self.diff_view.setFont(mono)
-        self._highlighter = UnifiedDiffHighlighter(self.diff_view.document(), tokens)
-        lay.addWidget(self.diff_view)
-        self.hide()
-
-    def set_diff(self, diff_text: str) -> None:
-        self.diff_view.setPlainText(diff_text)
-        self._highlighter.rehighlight()
-
-    def set_tokens(self, tokens: dict) -> None:
-        self._highlighter.set_tokens(tokens)
-
-    def keyPressEvent(self, event) -> None:  # noqa: N802 (Qt API)
-        if event.key() == Qt.Key.Key_Escape:
-            self.rejected.emit()
-            return
-        super().keyPressEvent(event)
-
-
-PAIRS = {"(": ")", "[": "]", "{": "}", '"': '"', "'": "'"}
-
-# File extension -> language id for LSP document sync.
-def _language_id(path: str | Path) -> str | None:
-    return language_id_for_path(path)
-
-
-def _preserve_case(matched: str, replacement: str) -> str:
-    """Mirror the matched text's letter case onto the replacement string."""
-    if not matched or not replacement:
-        return replacement
-    if matched.isupper():
-        return replacement.upper()
-    if matched.islower():
-        return replacement.lower()
-    if matched[0].isupper() and (len(matched) < 2 or matched[1:].islower()):
-        return replacement[:1].upper() + replacement[1:].lower()
-    if matched[0].isupper():
-        return replacement[:1].upper() + replacement[1:]
-    return replacement
-
-
-def _monaco_language(path: str | Path) -> str:
-    """Map a file to the Monaco language id used by the local bundle."""
-    suffix = Path(path or "").suffix.lower()
-    mapping = {
-        ".py": "python",
-        ".pyw": "python",
-        ".pyi": "python",
-        ".js": "javascript",
-        ".mjs": "javascript",
-        ".cjs": "javascript",
-        ".jsx": "javascript",
-        ".ts": "typescript",
-        ".tsx": "typescript",
-        ".json": "json",
-        ".jsonc": "json",
-        ".md": "markdown",
-        ".markdown": "markdown",
-        ".html": "html",
-        ".htm": "html",
-        ".css": "css",
-        ".scss": "scss",
-        ".less": "less",
-        ".xml": "xml",
-        ".yaml": "yaml",
-        ".yml": "yaml",
-        ".toml": "ini",
-        ".ini": "ini",
-        ".cfg": "ini",
-        ".sh": "shell",
-        ".bash": "shell",
-        ".zsh": "shell",
-        ".ps1": "powershell",
-        ".bat": "bat",
-        ".cmd": "bat",
-        ".c": "c",
-        ".h": "c",
-        ".cpp": "cpp",
-        ".cc": "cpp",
-        ".cxx": "cpp",
-        ".hpp": "cpp",
-        ".cs": "csharp",
-        ".java": "java",
-        ".go": "go",
-        ".rs": "rust",
-        ".rb": "ruby",
-        ".php": "php",
-        ".sql": "sql",
-        ".dockerfile": "dockerfile",
-        ".lua": "lua",
-        ".swift": "swift",
-        ".kt": "kotlin",
-        ".r": "r",
-        ".dart": "dart",
-    }
-    if Path(path or "").name.lower() == "dockerfile":
-        return "dockerfile"
-    return mapping.get(suffix, "plaintext")
-
-
-class CodeMinimap(QWidget):
-    """VS Code-style minimap: a density map that always fits the dock height.
-
-    The document is bucketed into one screen row per pixel (or 3 px rows for a
-    short document), drawing each row's content width in a muted tone. A
-    translucent viewport rectangle tracks the editor scroll position, and the
-    widget supports click-to-jump, drag-to-scroll and wheel scrolling.
-    """
-
-    def __init__(self, editor: QPlainTextEdit, tokens: dict, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setObjectName("codeMinimap")
-        self._editor = editor
-        self._tokens = tokens
-        self._pixmap: QPixmap | None = None
-        self._cache_key: tuple | None = None
-        self._markers: list[tuple[int, int]] = []
-        self._hover = False
-        self._dragging = False
-        self._drag_start_y = 0.0
-        self._drag_start_value = 0.0
-        self.setFixedWidth(84)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        sb = editor.verticalScrollBar()
-        sb.valueChanged.connect(lambda _v: self.update())
-        editor.textChanged.connect(self._invalidate)
-        self._invalidate()
-
-    def set_tokens(self, tokens: dict) -> None:
-        self._tokens = tokens
-        self._invalidate()
-
-    def set_markers(self, markers) -> None:
-        """Problem markers as (line, severity) pairs, 1 = error … 4 = hint."""
-        self._markers = []
-        for marker in markers or []:
-            try:
-                line, severity = marker
-                self._markers.append((int(line), int(severity)))
-            except (TypeError, ValueError):
-                continue
-        self.update()
-
-    def _invalidate(self) -> None:
-        self._cache_key = None
-        self.update()
-
-    def _render(self, height: int) -> QPixmap:
-        doc = self._editor.document()
-        lines = max(doc.blockCount(), 1)
-        w = max(self.width() - 8, 10)
-        # Short documents keep a readable 3 px rhythm; long documents are
-        # bucketed into one row per pixel so the whole file always fits.
-        if lines <= height // 3:
-            row_h, bucket, rows = 3, 1.0, lines
-        else:
-            rows = max(height, 1)
-            row_h = 1
-            bucket = lines / rows
-        pm = QPixmap(w, max(rows * row_h, 1))
-        pm.fill(QColor(str(self._tokens.get("editor_bg", "#121316"))))
-        painter = QPainter(pm)
-        base = QColor(str(self._tokens.get("text_muted", "#989aa3")))
-        base.setAlpha(96)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(base)
-        char_w = max(w / 100.0, 0.5)
-        for row in range(rows):
-            if bucket <= 1.0:
-                text = doc.findBlockByNumber(row).text().rstrip()
-                if not text:
-                    continue
-                indent = len(text) - len(text.lstrip())
-                left = min(indent * char_w, w - 2)
-                width = max(min((len(text) - indent) * char_w, w - left), 1.5)
-                painter.drawRect(QRectF(left, row * row_h + 1, width, max(row_h - 1, 1)))
-            else:
-                start = int(row * bucket)
-                end = min(int((row + 1) * bucket) + 1, lines)
-                left_sum = 0
-                width_sum = 0
-                count = 0
-                for line_no in range(start, end):
-                    text = doc.findBlockByNumber(line_no).text().rstrip()
-                    if text:
-                        indent = len(text) - len(text.lstrip())
-                        left_sum += indent
-                        width_sum += max(len(text) - indent, 1)
-                        count += 1
-                if count:
-                    left = min((left_sum / count) * char_w, w - 2)
-                    width = max(min((width_sum / count) * char_w, w - left), 1.5)
-                    painter.drawRect(QRectF(left, row, width, 1))
-        painter.end()
-        return pm
-
-    def _viewport_rect(self) -> QRectF:
-        sb = self._editor.verticalScrollBar()
-        h = max(self.height(), 1)
-        if sb.maximum() <= 0:
-            return QRectF(2, 0, max(self.width() - 4, 1), h)
-        total = sb.maximum() + sb.pageStep()
-        top = sb.value() / total * h
-        vp_h = max(sb.pageStep() / total * h, 6.0)
-        top = min(top, max(h - vp_h, 0.0))
-        return QRectF(2, top, max(self.width() - 4, 1), vp_h)
-
-    def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
-        painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(str(self._tokens.get("editor_bg", "#121316"))))
-        edge = QColor(str(self._tokens.get("border", "#26272d")))
-        edge.setAlpha(110)
-        painter.setPen(QPen(edge, 1.0))
-        painter.drawLine(0, 0, 0, self.height())
-        painter.setPen(Qt.PenStyle.NoPen)
-        key = (self._editor.document().revision(), self.width(), self.height())
-        if self._cache_key != key or self._pixmap is None or self._pixmap.isNull():
-            try:
-                self._pixmap = self._render(max(self.height(), 1))
-                self._cache_key = key
-            except Exception:
-                self._pixmap = None
-        if self._pixmap is not None:
-            painter.drawPixmap(4, 0, self._pixmap)
-        self._paint_markers(painter)
-        vp = self._viewport_rect()
-        active = self._hover or self._dragging
-        overlay = QColor(str(self._tokens.get("accent", "#6c94f5")))
-        overlay.setAlpha(46 if active else 30)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        thumb = QPainterPath()
-        thumb.addRoundedRect(vp, 3.0, 3.0)
-        painter.fillPath(thumb, overlay)
-        border = QColor(str(self._tokens.get("accent" if active else "border_strong", "#363a41")))
-        border.setAlpha(150 if active else 130)
-        painter.setPen(QPen(border, 1.0))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawPath(thumb)
-        painter.end()
-
-    def enterEvent(self, event) -> None:  # noqa: N802 (Qt API)
-        self._hover = True
-        self.update()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event) -> None:  # noqa: N802 (Qt API)
-        self._hover = False
-        self.update()
-        super().leaveEvent(event)
-
-    def _paint_markers(self, painter: QPainter) -> None:
-        if not self._markers:
-            return
-        lines = max(self._editor.document().blockCount(), 1)
-        h = max(self.height(), 1)
-        palette = {1: "error", 2: "warning", 3: "accent", 4: "text_muted"}
-        painter.setPen(Qt.PenStyle.NoPen)
-        for line, severity in self._markers:
-            y = min(max((line - 1) / max(lines - 1, 1), 0.0), 1.0) * (h - 3)
-            color = QColor(str(self._tokens.get(palette.get(severity, "text_muted"), "#6c94f5")))
-            painter.setBrush(color)
-            painter.drawRect(QRectF(self.width() - 4, y, 3, 3))
-
-    def _jump_to(self, y: float) -> None:
-        sb = self._editor.verticalScrollBar()
-        h = max(self.height(), 1)
-        frac = max(min((y - self._viewport_rect().height() / 2) / h, 1.0), 0.0)
-        sb.setValue(int(frac * sb.maximum()))
-
-    def mousePressEvent(self, event) -> None:  # noqa: N802 (Qt API)
-        y = event.position().y() if hasattr(event, "position") else float(event.pos().y())
-        self._jump_to(y)
-        self._dragging = True
-        self._drag_start_y = y
-        self._drag_start_value = float(self._editor.verticalScrollBar().value())
-        event.accept()
-
-    def mouseMoveEvent(self, event) -> None:  # noqa: N802 (Qt API)
-        if not self._dragging:
-            return
-        y = event.position().y() if hasattr(event, "position") else float(event.pos().y())
-        h = max(self.height(), 1)
-        sb = self._editor.verticalScrollBar()
-        delta = (y - self._drag_start_y) / h * sb.maximum()
-        sb.setValue(int(max(min(self._drag_start_value + delta, sb.maximum()), 0)))
-        event.accept()
-
-    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 (Qt API)
-        self._dragging = False
-        event.accept()
-
-    def wheelEvent(self, event) -> None:  # noqa: N802 (Qt API)
-        sb = self._editor.verticalScrollBar()
-        steps = event.angleDelta().y() // 120
-        sb.setValue(sb.value() - steps * 40)
-        event.accept()
-
-
-class _HoverWorker(QThread):
-    """Runs one LSP textDocument/hover request off the GUI thread."""
-
-    done = Signal(str)
-
-    def __init__(self, client, path: str, line: int, column: int, parent=None) -> None:
-        super().__init__(parent)
-        self._client = client
-        self._path = path
-        self._line = line
-        self._column = column
-
-    def run(self) -> None:  # noqa: N802
-        text = ""
-        try:
-            result = self._client.hover(self._path, self._line, self._column, timeout=3.0)
-            if isinstance(result, str):
-                text = result
-            elif isinstance(result, dict):
-                contents = result.get("contents")
-                if isinstance(contents, str):
-                    text = contents
-                elif isinstance(contents, dict):
-                    text = str(contents.get("value") or "")
-                elif isinstance(contents, list):
-                    parts = []
-                    for item in contents:
-                        if isinstance(item, str):
-                            parts.append(item)
-                        elif isinstance(item, dict):
-                            parts.append(str(item.get("value") or ""))
-                    text = "\n".join(part for part in parts if part)
-        except Exception:
-            text = ""
-        self.done.emit(text.strip())
-
-
-class _CompletionWorker(QThread):
-    """Runs one FIM request off the GUI thread (poster failures yield '')."""
-
-    finished_with_result = Signal(int, str)  # request id, raw completion
-
-    def __init__(
-        self,
-        controller: InlineCompletionController,
-        request: CompletionRequest,
-        parent: QWidget | None = None,
-        *,
-        coordinator: Any | None = None,
-        lease: Any | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self._controller = controller
-        self._request = request
-        self._coordinator = coordinator
-        self._lease = lease
-
-    def run(self) -> None:  # noqa: D102 (QThread API)
-        try:
-            if self._lease is not None and self._lease.cancelled.is_set():
-                self.finished_with_result.emit(self._request.request_id, "")
-                return
-            raw = self._controller.fetch(self._request)
-            if self._lease is not None and self._lease.cancelled.is_set():
-                raw = ""
-            self.finished_with_result.emit(self._request.request_id, raw)
-        finally:
-            if self._lease is not None and self._coordinator is not None:
-                try:
-                    self._coordinator.release_helper(
-                        self._lease.token,
-                        cancelled=bool(self._lease.cancelled.is_set()),
-                    )
-                except Exception:
-                    pass
-                self._lease = None
-
-
-class _LineNumberArea(QWidget):
-    def __init__(self, editor: CodeEditorWidget) -> None:
-        super().__init__(editor)
-        self._editor = editor
-
-    def sizeHint(self):  # noqa: N802
-        return self._editor.line_number_area_size()
-
-    def paintEvent(self, event):  # noqa: N802
-        self._editor.paint_line_numbers(event)
-
-    def mousePressEvent(self, event) -> None:  # noqa: N802
-        pos = event.position() if hasattr(event, "position") else event.pos()
-        block = self._editor.cursorForPosition(QPoint(0, int(pos.y()))).blockNumber()
-        if 12 <= pos.x() <= 26:
-            self._editor.toggle_fold(block)
-            event.accept()
-            return
-        self._editor.breakpoint_clicked.emit(block + 1)
-        event.accept()
 
 
 class CodeEditorWidget(QPlainTextEdit):
@@ -862,7 +402,36 @@ class CodeEditorWidget(QPlainTextEdit):
         if block.isValid():
             top = round(self.blockBoundingGeometry(block).translated(self.contentOffset()).top())
             height = round(self.blockBoundingRect(block).height())
-            painter.fillRect(0, top, self.viewport().width(), height, self._current_line_bg)
+            width = self.viewport().width()
+            line_rect = QRectF(0.0, float(top), float(width), float(height))
+            painter.fillRect(line_rect, self._current_line_bg)
+            accent = QColor(str(self._tokens.get("accent") or "#6c94f5"))
+            wash = QLinearGradient(0.0, float(top), float(width), float(top + height))
+            wash_top = QColor(accent)
+            wash_top.setAlpha(22)
+            wash_end = QColor(accent)
+            wash_end.setAlpha(0)
+            wash.setColorAt(0.0, wash_top)
+            wash.setColorAt(0.55, wash_end)
+            painter.fillRect(line_rect, wash)
+            lip = QColor(255, 255, 255, 26)
+            painter.setPen(QPen(lip, 1.0))
+            painter.drawLine(QPointF(0.0, top + 0.5), QPointF(float(width), top + 0.5))
+            bar = QColor(accent)
+            bar.setAlpha(155)
+            painter.fillRect(QRectF(0.0, float(top), 2.0, float(height)), bar)
+            cursor_rect = self.cursorRect()
+            if cursor_rect.isValid():
+                cx = float(cursor_rect.left())
+                beam = QLinearGradient(cx - 16.0, 0.0, cx + 16.0, 0.0)
+                clear = QColor(accent)
+                clear.setAlpha(0)
+                core = QColor(accent)
+                core.setAlpha(40)
+                beam.setColorAt(0.0, clear)
+                beam.setColorAt(0.5, core)
+                beam.setColorAt(1.0, clear)
+                painter.fillRect(QRectF(cx - 16.0, float(top), 32.0, float(height)), beam)
         self._paint_word_highlights(painter)
         self._paint_rulers(painter)
         self._paint_indent_guides(painter)
@@ -2586,190 +2155,6 @@ class CodeEditorWidget(QPlainTextEdit):
                 )
                 ai_menu.addAction(act)
         menu.exec(event.globalPos())
-
-
-class _BreadcrumbBar(QWidget):
-    """VS Code-style path + symbol breadcrumb above the editor surface."""
-
-    symbol_activated = Signal(int)
-    directory_clicked = Signal(str)
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setObjectName("breadcrumbBar")
-        self.setVisible(False)
-        self._symbol_provider = None
-        self._cursor_line = 1
-        self._symbol_button: QToolButton | None = None
-        self._symbol_menu: QMenu | None = None
-        self._row = QHBoxLayout(self)
-        self._row.setContentsMargins(12, 2, 12, 2)
-        self._row.setSpacing(4)
-        self._row.addStretch(1)
-
-    def set_symbol_provider(self, provider) -> None:
-        self._symbol_provider = provider
-        self._update_symbol_label()
-
-    def set_cursor_line(self, line: int) -> None:
-        self._cursor_line = max(1, int(line or 1))
-        self._update_symbol_label()
-
-    def _symbols(self) -> list[tuple[str, int, str]]:
-        provider = getattr(self, "_symbol_provider", None)
-        if not callable(provider):
-            return []
-        try:
-            return list(provider())
-        except Exception:
-            return []
-
-    def _current_symbol_name(self) -> str:
-        current = ""
-        for name, line, _kind in self._symbols():
-            if int(line) <= self._cursor_line:
-                current = str(name)
-            else:
-                break
-        return current
-
-    def _update_symbol_label(self) -> None:
-        button = getattr(self, "_symbol_button", None)
-        if button is None:
-            return
-        name = self._current_symbol_name()
-        button.setText(name if name else "Symbols")
-        button.setToolTip(
-            f"Current symbol: {name}\nClick to jump to a symbol (Ctrl+Shift+O)"
-            if name
-            else "Go to Symbol in Editor (Ctrl+Shift+O)"
-        )
-
-    def _populate_symbol_menu(self) -> None:
-        menu = getattr(self, "_symbol_menu", None)
-        if menu is None:
-            return
-        menu.clear()
-        symbols = self._symbols()
-        if not symbols:
-            action = menu.addAction("No symbols in this file")
-            action.setEnabled(False)
-            return
-        for name, line, kind in symbols:
-            indent = "    " if kind == "method" else ""
-            action = menu.addAction(f"{indent}{name}   :{line}")
-            action.triggered.connect(lambda _checked=False, ln=int(line): self.symbol_activated.emit(ln))
-
-    def show_symbol_menu(self) -> None:
-        button = getattr(self, "_symbol_button", None)
-        menu = getattr(self, "_symbol_menu", None)
-        if button is not None and menu is not None:
-            self._populate_symbol_menu()
-            menu.exec(button.mapToGlobal(button.rect().bottomLeft()))
-
-    def _add_symbol_button(self) -> None:
-        if self._symbol_button is not None:
-            try:
-                self._row.removeWidget(self._symbol_button)
-            except Exception:
-                pass
-            self._symbol_button.deleteLater()
-            self._symbol_button = None
-        sep = QLabel("")
-        sep.setFixedSize(10, 10)
-        sep_icon = ui_icon("chevron_right", muted_color(), size=10)
-        if not sep_icon.isNull():
-            sep.setPixmap(sep_icon.pixmap(10, 10))
-        self._row.insertWidget(self._row.count() - 1, sep)
-
-        button = QToolButton(self)
-        button.setObjectName("breadcrumbSymbol")
-        button.setCursor(Qt.CursorShape.PointingHandCursor)
-        button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        menu = QMenu(button)
-        menu.aboutToShow.connect(self._populate_symbol_menu)
-        button.setMenu(menu)
-        button.clicked.connect(self._populate_symbol_menu)
-        self._symbol_menu = menu
-        self._symbol_button = button
-        self._row.insertWidget(self._row.count() - 1, button)
-        self._update_symbol_label()
-
-    def set_path(self, path: str, root: str = "") -> None:
-        while self._row.count() > 1:
-            item = self._row.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.deleteLater()
-        self._symbol_button = None
-        self._symbol_menu = None
-        self.setVisible(bool(path))
-        if not path:
-            return
-        segments = self._segments(path, root)
-        for index, segment in enumerate(segments):
-            if index:
-                sep = QLabel("")
-                sep.setFixedSize(10, 10)
-                sep_icon = ui_icon("chevron_right", muted_color(), size=10)
-                if not sep_icon.isNull():
-                    sep.setPixmap(sep_icon.pixmap(10, 10))
-                self._row.insertWidget(self._row.count() - 1, sep)
-            is_file = index == len(segments) - 1
-            if is_file:
-                file_icon_pm = file_icon(path, 14).pixmap(14, 14)
-                if not file_icon_pm.isNull():
-                    holder = QWidget()
-                    holder_layout = QHBoxLayout(holder)
-                    holder_layout.setContentsMargins(0, 0, 0, 0)
-                    holder_layout.setSpacing(4)
-                    icon_label = QLabel("")
-                    icon_label.setPixmap(file_icon_pm)
-                    icon_label.setFixedSize(14, 14)
-                    holder_layout.addWidget(icon_label)
-                    name_label = QLabel(segment)
-                    name_label.setObjectName("breadcrumbFile")
-                    name_label.setToolTip(path)
-                    holder_layout.addWidget(name_label)
-                    self._row.insertWidget(self._row.count() - 1, holder)
-                    continue
-            if is_file:
-                label = QLabel(segment)
-                label.setObjectName("breadcrumbFile")
-                label.setToolTip(path)
-                self._row.insertWidget(self._row.count() - 1, label)
-                continue
-            depth = (len(segments) - 2) - index
-            try:
-                directory = Path(path).parents[max(0, depth)]
-            except (IndexError, ValueError):
-                directory = Path(path).parent
-            button = QToolButton()
-            button.setObjectName("breadcrumbSegment")
-            button.setText(segment)
-            button.setToolTip(str(directory))
-            button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.setAutoRaise(True)
-            button.clicked.connect(
-                lambda _checked=False, d=str(directory): self.directory_clicked.emit(d)
-            )
-            self._row.insertWidget(self._row.count() - 1, button)
-        self._add_symbol_button()
-
-    @staticmethod
-    def _segments(path: str, root: str) -> list[str]:
-        target = Path(path)
-        rel = None
-        if root:
-            try:
-                rel = target.resolve().relative_to(Path(root).resolve())
-            except (OSError, ValueError):
-                rel = None
-        if rel is not None and rel.parts:
-            return list(rel.parts)
-        anchor = target.anchor
-        parts = [part for part in target.parts if part not in (anchor, "")]
-        return parts[-4:] if len(parts) > 4 else parts
 
 
 class CodeEditor(QWidget):

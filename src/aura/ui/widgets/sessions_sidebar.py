@@ -867,6 +867,9 @@ class SessionsSidebar(QWidget):
         self.scroll_layout.setSpacing(4)
         self.scroll_layout.addStretch(1)
         self.scroll.setWidget(self.scroll_content)
+        from aura.ui.widgets.scroll_edge_shade import ScrollEdgeShade
+
+        self._scroll_shade = ScrollEdgeShade(self.scroll)
         self.scroll.verticalScrollBar().valueChanged.connect(self._update_sticky_headers)
         self._sticky = _StickyGroupHeader(self.scroll.viewport())
         self._sticky.setVisible(False)

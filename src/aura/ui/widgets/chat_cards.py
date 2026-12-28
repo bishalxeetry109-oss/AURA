@@ -12,6 +12,7 @@ from aura.ui.motion import single_shot
 from aura.ui.qt import (
     QApplication,
     QCheckBox,
+    QDesktopServices,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -26,6 +27,7 @@ from aura.ui.qt import (
     QTextEdit,
     QTimer,
     QToolButton,
+    QUrl,
     QVBoxLayout,
     QWidget,
     Signal,
@@ -42,6 +44,18 @@ def set_active_tokens(tokens: dict | None) -> None:
     """Point card status icon colours at the active theme palette."""
     global _ACTIVE_TOKENS
     _ACTIVE_TOKENS = tokens or DEFAULT_TOKENS
+
+
+def _set_widget_search_state(widget: QWidget, state: str) -> None:
+    state = state or ""
+    if widget.property("search") == state:
+        return
+    widget.setProperty("search", state)
+    style = widget.style()
+    if style is not None:
+        style.unpolish(widget)
+        style.polish(widget)
+    widget.update()
 
 
 def _tone(tone: str) -> str:
@@ -120,6 +134,12 @@ class _CodeBlock(ChatSlab):
             cb.setText(self._code_text)
         self.copy_btn.setText("Copied")
         single_shot(self, 1400, lambda: self.copy_btn.setText("Copy"))
+
+    def search_text(self) -> str:
+        return f"{self.title.text()} {self._code_text}"
+
+    def set_search_state(self, state: str) -> None:
+        _set_widget_search_state(self, state)
 _PLAN_STEP_ICONS = {
     "completed": ("check", "success"),
     "done": ("check", "success"),
@@ -176,6 +196,13 @@ class _ToolCard(ChatSlab):
         self.preview_label.setObjectName("kali-text-muted")
         header.addWidget(self.preview_label)
 
+        self.copy_btn = QPushButton("Copy")
+        self.copy_btn.setObjectName("kali-btn-ghost-3d")
+        self.copy_btn.setToolTip("Copy tool details")
+        self.copy_btn.setVisible(bool(detail.strip()))
+        self.copy_btn.clicked.connect(self._copy_detail)
+        header.addWidget(self.copy_btn)
+
         self.toggle_btn = QPushButton("")
         self.toggle_btn.setObjectName("kali-btn-ghost-3d")
         self._set_toggle_icon(False)
@@ -194,6 +221,7 @@ class _ToolCard(ChatSlab):
 
     def apply_state(self, state: str, detail: str = "") -> None:
         """Refresh badge/glyph/preview without rebuilding the card."""
+        self._state = state
         self.setProperty("state", state)
         self.set_state(state)
         icon_name, tone = {
@@ -216,10 +244,26 @@ class _ToolCard(ChatSlab):
         one_line = " ".join((self._detail or "").split())[:72]
         self.preview_label.setText(one_line)
         self.preview_label.setVisible(bool(one_line))
-        self.toggle_btn.setVisible(bool((self._detail or "").strip()))
+        has_detail = bool((self._detail or "").strip())
+        self.toggle_btn.setVisible(has_detail)
+        self.copy_btn.setVisible(has_detail)
         style = self.style()
         style.unpolish(self)
         style.polish(self)
+        parent = self.parentWidget()
+        while parent is not None and not hasattr(parent, "_refresh_header"):
+            parent = parent.parentWidget()
+        if parent is not None:
+            parent._refresh_header()
+
+    def state(self) -> str:
+        return getattr(self, "_state", "done")
+
+    def search_text(self) -> str:
+        return f"{self._title} {self._detail}"
+
+    def set_search_state(self, state: str) -> None:
+        _set_widget_search_state(self, state)
 
     def set_running(self, detail: str = "") -> None:
         self._title = self._title.split(" · started")[0]
@@ -243,6 +287,13 @@ class _ToolCard(ChatSlab):
         self._expanded = not self._expanded
         self.detail_view.setVisible(self._expanded)
         self._set_toggle_icon(self._expanded)
+
+    def _copy_detail(self) -> None:
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self._detail or self._title)
+        self.copy_btn.setText("Copied")
+        single_shot(self, 1400, lambda: self.copy_btn.setText("Copy"))
 
 
 class _ToolActivityGroup(QFrame):
@@ -284,6 +335,12 @@ class _ToolActivityGroup(QFrame):
     def is_expanded(self) -> bool:
         return self.header.isChecked()
 
+    def collapse(self) -> None:
+        if self.header.isChecked():
+            self.header.setChecked(False)
+            self.body.setVisible(False)
+            self._refresh_header()
+
     def _on_header_clicked(self, checked: bool) -> None:
         self.body.setVisible(bool(checked))
         self._refresh_header()
@@ -292,7 +349,14 @@ class _ToolActivityGroup(QFrame):
         n = len(self._cards)
         chevron = "▾" if self.header.isChecked() else "▸"
         noun = "step" if n == 1 else "steps"
-        self.header.setText(f"{chevron}  Activity · {n} {noun}")
+        running = sum(1 for card in self._cards if card.state() == "running")
+        failed = sum(1 for card in self._cards if card.state() == "fail")
+        summary = ""
+        if running:
+            summary = f" · {running} running"
+        elif failed:
+            summary = f" · {failed} failed"
+        self.header.setText(f"{chevron}  Activity · {n} {noun}{summary}")
         self.header.setToolTip(
             "Collapse tool activity" if self.header.isChecked() else "Expand tool activity"
         )
@@ -319,6 +383,12 @@ class _ThoughtCard(ChatSlab):
         self.title_label = QLabel("Thinking…")
         self.title_label.setObjectName("chatThoughtTitle")
         header.addWidget(self.title_label, 1)
+
+        self.copy_btn = QPushButton("Copy")
+        self.copy_btn.setObjectName("kali-btn-ghost-3d")
+        self.copy_btn.setToolTip("Copy reasoning text")
+        self.copy_btn.clicked.connect(self._copy_thought)
+        header.addWidget(self.copy_btn)
 
         self.toggle_btn = QPushButton("Show")
         self.toggle_btn.setObjectName("kali-btn-ghost-3d")
@@ -358,6 +428,21 @@ class _ThoughtCard(ChatSlab):
         self._expanded = not self._expanded
         self.body.setVisible(self._expanded)
         self.toggle_btn.setText("Hide" if self._expanded else "Show")
+
+    def search_text(self) -> str:
+        return self._text
+
+    def set_search_state(self, state: str) -> None:
+        _set_widget_search_state(self, state)
+
+    def _copy_thought(self) -> None:
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self._text)
+        self.copy_btn.setText("Copied")
+        single_shot(self, 1400, lambda: self.copy_btn.setText("Copy"))
+
+
 class _BackgroundAgentCard(ChatSlab):
     """Live card for a parallel ``kilo run`` background agent."""
 
@@ -430,10 +515,12 @@ class _PlanCard(ChatSlab):
     """Live plan checklist updated from Kilo ACP PlanUpdate events."""
 
     execute_requested = Signal()
+    steps_edited = Signal(list)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent, kind="card")
         self.setObjectName("kali-card-3d")
+        self._steps: list[dict] = []
         layout = QVBoxLayout(self)
         layout.setContentsMargins(
             12 + int(SLAB_PAD), 8 + int(SLAB_PAD), 12 + int(SLAB_PAD), 8 + int(SLAB_PAD)
@@ -460,20 +547,41 @@ class _PlanCard(ChatSlab):
         self.steps_layout.setSpacing(3)
         layout.addLayout(self.steps_layout)
 
+    def steps(self) -> list[dict]:
+        return [dict(step) for step in self._steps]
+
+    def _toggle_step(self, index: int) -> None:
+        if not (0 <= index < len(self._steps)):
+            return
+        status = str(self._steps[index].get("status", "pending")).lower()
+        self._steps[index]["status"] = (
+            "pending" if status in {"completed", "done"} else "completed"
+        )
+        updated = [dict(step) for step in self._steps]
+        self.set_steps(updated)
+        self.steps_edited.emit(updated)
+
     def set_steps(self, steps: tuple[dict[str, object], ...] | list[dict[str, object]]) -> None:
         while self.steps_layout.count():
             item = self.steps_layout.takeAt(0)
             w = item.widget()
             if w is not None:
                 w.deleteLater()
-        done_count = 0
+        normalized: list[dict] = []
         for step in steps:
+            if not isinstance(step, dict):
+                continue
             content = str(
                 step.get("content") or step.get("title") or step.get("text") or ""
             ).strip()
             if not content:
                 continue
-            status = str(step.get("status", "pending")).lower()
+            normalized.append({"content": content, "status": str(step.get("status", "pending")).lower()})
+        self._steps = normalized
+        done_count = 0
+        for index, step in enumerate(normalized):
+            content = step["content"]
+            status = step["status"]
             if status in {"completed", "done"}:
                 done_count += 1
             row = QWidget()
@@ -481,21 +589,28 @@ class _PlanCard(ChatSlab):
             row_layout = QHBoxLayout(row)
             row_layout.setContentsMargins(0, 0, 0, 0)
             row_layout.setSpacing(6)
-            icon_label = QLabel("")
-            icon_label.setFixedSize(16, 16)
+            toggle = QToolButton(row)
+            toggle.setObjectName("planStepToggle")
+            toggle.setFixedSize(18, 18)
+            toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+            toggle.setToolTip("Mark step complete or pending")
             step_icon = _plan_step_icon(status)
             if not step_icon.isNull():
-                icon_label.setPixmap(step_icon.pixmap(13, 13))
-            row_layout.addWidget(icon_label, 0, Qt.AlignmentFlag.AlignTop)
+                toggle.setIcon(step_icon)
+                toggle.setIconSize(QSize(13, 13))
+            toggle.clicked.connect(lambda _=False, i=index: self._toggle_step(i))
+            row_layout.addWidget(toggle, 0, Qt.AlignmentFlag.AlignTop)
             text_label = QLabel(content)
             text_label.setObjectName("planStepRow")
             text_label.setProperty("state", status)
             text_label.setWordWrap(True)
             row_layout.addWidget(text_label, 1)
             self.steps_layout.addWidget(row)
-        total = self.steps_layout.count()
+        total = len(normalized)
         self.count_label.setText(f"{done_count}/{total}" if total else "")
         self.setVisible(total > 0)
+
+
 class _ExecutionTrace(QFrame):
     """One collapsible execution trace per assistant turn (D5/G8).
 
@@ -626,6 +741,28 @@ class _SubagentFanOutCard(ChatSlab):
             self.body.addWidget(row)
 
         self.count_label.setText(f"{len(self._subagents)} subagent{'s' if len(self._subagents) != 1 else ''}")
+
+    def subagent_info(self, subagent_id: str) -> dict | None:
+        entry = self._subagents.get(subagent_id)
+        if entry is None:
+            return None
+        return {
+            "id": subagent_id,
+            "title": str(entry.get("title") or ""),
+            "status": str(entry.get("status") or "running"),
+        }
+
+    def clear(self) -> None:
+        """Drop all rows so the card can be reused for the next task."""
+        while self.body.count():
+            item = self.body.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self._subagents.clear()
+        self.count_label.setText("0 subagents")
+        self.toggle_btn.setChecked(False)
+        self.body_host.setVisible(False)
 
     def _create_subagent_row(self, subagent_id: str, title: str, status: str) -> QWidget:
         from aura.ui.qt import QFrame, QHBoxLayout, QLabel, QToolButton
@@ -800,6 +937,9 @@ class _CheckpointChipBar(QFrame):
         self.chips_layout.addStretch(1)
 
         self.scroll.setWidget(self.chips_host)
+        from aura.ui.widgets.scroll_edge_shade import ScrollEdgeShade
+
+        self._scroll_shade = ScrollEdgeShade(self.scroll, axis="horizontal")
         lay.addWidget(self.scroll, 1)
 
         self._checkpoints: list[dict] = []
@@ -859,6 +999,9 @@ class _MessageBubble(QFrame):
     select_all_requested = Signal()
     selection_clicked = Signal(bool)
     select_kind_requested = Signal(str)
+    edit_requested = Signal(str)
+    retry_requested = Signal()
+    delete_requested = Signal()
 
     _AVATAR_GLYPHS = {
         "user": "U",
@@ -940,8 +1083,14 @@ class _MessageBubble(QFrame):
                 self.copy_msg_btn.setObjectName("kali-btn-ghost-3d")
                 self.copy_msg_btn.clicked.connect(self._copy_message)
                 meta.addWidget(self.copy_msg_btn)
+                self.retry_msg_btn = QPushButton("Retry")
+                self.retry_msg_btn.setObjectName("kali-btn-ghost-3d")
+                self.retry_msg_btn.setToolTip("Re-send the previous prompt")
+                self.retry_msg_btn.clicked.connect(self.retry_requested.emit)
+                meta.addWidget(self.retry_msg_btn)
             else:
                 self.copy_msg_btn = None
+                self.retry_msg_btn = None
             col.addLayout(meta)
 
             # The routing/model badge gets its own wrapping row so a long
@@ -975,7 +1124,11 @@ class _MessageBubble(QFrame):
         self.body = QLabel(body)
         self.body.setObjectName("kali-message-body")
         self.body.setWordWrap(True)
-        self.body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.body.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+            | Qt.TextInteractionFlag.LinksAccessibleByMouse
+        )
+        self.body.linkActivated.connect(self._open_link)
         self.body.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.body.setTextFormat(Qt.TextFormat.PlainText)
         self.body.setVisible(False)
@@ -991,6 +1144,11 @@ class _MessageBubble(QFrame):
             footer.setContentsMargins(0, 0, 0, 0)
             footer.setSpacing(6)
             footer.addStretch(1)
+            self.edit_msg_btn = QPushButton("Edit")
+            self.edit_msg_btn.setObjectName("kali-btn-ghost-3d")
+            self.edit_msg_btn.setToolTip("Load this message back into the composer")
+            self.edit_msg_btn.clicked.connect(lambda: self.edit_requested.emit(self.raw_text))
+            footer.addWidget(self.edit_msg_btn)
             self.copy_msg_btn = QPushButton("Copy")
             self.copy_msg_btn.setObjectName("kali-btn-ghost-3d")
             self.copy_msg_btn.clicked.connect(self._copy_message)
@@ -1044,6 +1202,18 @@ class _MessageBubble(QFrame):
             parts.append(f"{prompt_tokens} in · {eval_tokens} out tok")
             self.usage_label.setText(" · ".join(parts))
             self.usage_label.setVisible(True)
+
+    def set_context_usage(self, used: int, size: int) -> None:
+        """Show the Kilo-reported context window usage for this turn."""
+        if used <= 0 or size <= 0:
+            return
+        self.usage_label.setText(f"ctx {used / 1000:.1f}k / {size / 1000:.0f}k")
+        self.usage_label.setVisible(True)
+
+    def _open_link(self, url: str) -> None:
+        target = str(url or "").strip()
+        if target.startswith(("http://", "https://", "mailto:")):
+            QDesktopServices.openUrl(QUrl(target))
 
     def _copy_message(self) -> None:
         cb = QApplication.clipboard()
@@ -1135,7 +1305,11 @@ class _MessageBubble(QFrame):
                 lbl.setWordWrap(True)
                 lbl.setTextFormat(Qt.TextFormat.RichText)
                 lbl.setOpenExternalLinks(False)
-                lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                lbl.setTextInteractionFlags(
+                    Qt.TextInteractionFlag.TextSelectableByMouse
+                    | Qt.TextInteractionFlag.LinksAccessibleByMouse
+                )
+                lbl.linkActivated.connect(self._open_link)
                 lbl.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
                 self._layout.addWidget(lbl)
                 self._segment_widgets.append(("prose", lbl))
@@ -1179,6 +1353,12 @@ class _MessageBubble(QFrame):
 
     def contextMenuEvent(self, event) -> None:  # noqa: N802 (Qt API)
         menu = QMenu(self)
+        if self.kind == "user" and self.raw_text:
+            menu.addAction(
+                "Edit in composer",
+                lambda: self.edit_requested.emit(self.raw_text),
+            )
+            menu.addSeparator()
         menu.addAction(
             "Unselect message" if self._selected else "Select message",
             lambda: self.select_check.setChecked(not self._selected),
@@ -1195,6 +1375,9 @@ class _MessageBubble(QFrame):
         if self.raw_text:
             menu.addSeparator()
             menu.addAction("Copy message", self._copy_message)
+        if self.kind == "assistant":
+            menu.addAction("Retry response", self.retry_requested.emit)
+        menu.addAction("Delete message", self.delete_requested.emit)
         menu.exec(event.globalPos())
 
     def select_all_text(self) -> None:
@@ -1217,17 +1400,12 @@ class _MessageBubble(QFrame):
             if length > 0:
                 label.setSelection(0, length)
 
+    def search_text(self) -> str:
+        return self.raw_text or ""
+
     def set_search_state(self, state: str) -> None:
         """Tint this turn when it matches the in-conversation find bar."""
-        state = state or ""
-        if self.property("search") == state:
-            return
-        self.setProperty("search", state)
-        style = self.style()
-        if style is not None:
-            style.unpolish(self)
-            style.polish(self)
-        self.update()
+        _set_widget_search_state(self, state)
 
     def append_text(self, text: str) -> None:
         self.set_text(self.raw_text + text, streaming=True)

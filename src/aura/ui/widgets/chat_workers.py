@@ -41,10 +41,12 @@ from aura.ui.qt import (
 
 
 class _VerifyWorker(QThread):
-    """Runs auto-verify targeted tests off the GUI thread.
+    """Runs auto-verify checks off the GUI thread.
 
-    Uses the warm test daemon when available (reuses a persistent pytest
-    worker) and falls back to a cold subprocess otherwise.
+    Accepts one command for backward compatibility, or an ordered ``steps``
+    list of ``(command, targets, label)`` checks for mixed-language changes.
+    Uses the warm test daemon for pytest steps when available and falls back
+    to a cold subprocess otherwise.
     """
 
     finished_with_result = Signal(int, str, str)  # exit code, command, output tail
@@ -55,6 +57,7 @@ class _VerifyWorker(QThread):
         cwd: str,
         targets: list[str] | None = None,
         use_daemon: bool = True,
+        steps: list[tuple[str, list[str], str]] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -62,46 +65,69 @@ class _VerifyWorker(QThread):
         self._cwd = cwd
         self._targets = targets or []
         self._use_daemon = use_daemon
+        self._steps = [(str(c), list(t or []), str(label)) for c, t, label in (steps or [])] or None
         self._cancelled = False
 
     def cancel(self) -> None:
         self._cancelled = True
 
-    def run(self) -> None:  # noqa: D102 (QThread API)
-        code, output = -1, ""
-        if self._targets and self._use_daemon:
+    def _run_step(self, command: str, targets: list[str], label: str) -> tuple[int, str]:
+        if self._cancelled:
+            return -999, "[verify cancelled]"
+        if targets and self._use_daemon and label in ("", "pytest"):
             try:
                 from aura.core.test_daemon import get_daemon
 
-                code, output = get_daemon().run(self._targets, self._cwd)
+                code, output = get_daemon().run(targets, self._cwd)
+                if code != -1:
+                    return code, output
             except Exception:
-                code, output = -1, ""
-        if (code == -1 or not self._targets) and not self._cancelled:
-            try:
-                argv = shlex.split(self._command, posix=os.name != "nt")
-                proc = subprocess.Popen(
-                    argv,
-                    cwd=self._cwd or None,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                )
-                deadline = time.monotonic() + 600
-                while proc.poll() is None:
-                    if self._cancelled or time.monotonic() > deadline:
-                        proc.kill()
-                        break
-                    time.sleep(0.05)
-                out, err = proc.communicate()
-                output = (out or "") + (("\n" + err) if err else "")
-                code = -999 if self._cancelled else proc.returncode
-            except (OSError, ValueError) as exc:
-                output, code = f"{type(exc).__name__}: {exc}", -1
-        if self._cancelled and code != -999:
-            code, output = -999, "[verify cancelled]"
-        self.finished_with_result.emit(code, self._command, output[-20000:])
+                pass
+        try:
+            argv = shlex.split(command, posix=os.name != "nt")
+            proc = subprocess.Popen(
+                argv,
+                cwd=self._cwd or None,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            deadline = time.monotonic() + 600
+            while proc.poll() is None:
+                if self._cancelled or time.monotonic() > deadline:
+                    proc.kill()
+                    break
+                time.sleep(0.05)
+            out, err = proc.communicate()
+            output = (out or "") + (("\n" + err) if err else "")
+            code = -999 if self._cancelled else proc.returncode
+            return code, output
+        except (OSError, ValueError) as exc:
+            return -1, f"{type(exc).__name__}: {exc}"
+
+    def run(self) -> None:  # noqa: D102 (QThread API)
+        if self._steps:
+            steps = self._steps
+        else:
+            label = "pytest" if self._targets else ""
+            steps = [(self._command, self._targets, label)]
+        code, parts, labels = 0, [], []
+        for command, targets, label in steps:
+            code, output = self._run_step(command, targets, label)
+            if output:
+                parts.append(output)
+            labels.append(label or command)
+            if code != 0:
+                break
+        if self._cancelled:
+            code = -999
+        combined = "\n\n".join(parts)
+        if self._cancelled and "[verify cancelled]" not in combined:
+            combined = (combined + "\n[verify cancelled]").strip()
+        display = steps[0][0] if len(steps) == 1 else " + ".join(labels or [self._command])
+        self.finished_with_result.emit(code, display, combined[-20000:])
 class _BackgroundAgentWorker(QThread):
     """Runs ``kilo run`` in its own process for a parallel background agent.
 

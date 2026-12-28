@@ -25,6 +25,7 @@ from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
 from aura.ui.widgets.diff_view import DiffView, Hunk, apply_hunks, diff_hunks, diff_lines
 from aura.ui.widgets.file_icons import ui_icon
 from aura.ui.widgets.primitives import SectionHeader
+from aura.ui.widgets.sidebar_3d import CompactRowDelegate
 
 _CHANGE_ICONS = {
     "pending": ("activity", "text_muted"),
@@ -98,6 +99,8 @@ class ChangesPanel(QWidget):
 
         splitter = QSplitter(Qt.Orientation.Vertical)
         self.change_list = QListWidget()
+        self.change_list.setMouseTracking(True)
+        self.change_list.setItemDelegate(CompactRowDelegate(self.change_list))
         self.change_list.setIconSize(QSize(14, 14))
         self.change_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.change_list.currentItemChanged.connect(self._on_selection_changed)

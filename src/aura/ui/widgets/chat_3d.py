@@ -15,11 +15,16 @@ from __future__ import annotations
 from typing import Any
 
 from aura.ui.qt import (
+    QColor,
     QEasingCurve,
+    QElapsedTimer,
     QFrame,
+    QLinearGradient,
     QPainter,
+    QPointF,
     QRectF,
     Qt,
+    QTimer,
     QVariantAnimation,
     QWidget,
 )
@@ -185,4 +190,93 @@ class ChatSlab(QFrame):
             lift=self._hover,
             sheen=self._sheen,
         )
+        painter.end()
+
+
+class ChatHeaderBar(QFrame):
+    """Agent dock header with a living aurora underline.
+
+    The QSS layer still paints the bar body through ``chatHeaderBar``; this
+    widget layers a soft theme-aurora hairline along the bottom edge with a
+    slow travelling spark so the dock header matches the shell chrome.
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("chatHeaderBar")
+        self._tokens: dict[str, Any] = {}
+        self._animated = True
+        self._phase = 0.0
+        self._clock = QElapsedTimer()
+        self._clock.start()
+        self._timer = QTimer(self)
+        self._timer.setInterval(45)
+        self._timer.timeout.connect(self._tick)
+
+    def set_tokens(self, tokens: dict[str, Any] | None) -> None:
+        self._tokens = dict(tokens or {})
+        self.update()
+
+    def set_animated(self, on: bool) -> None:
+        self._animated = bool(on)
+        if self._animated and self.isVisible():
+            self._timer.start()
+        else:
+            self._timer.stop()
+        self.update()
+
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().showEvent(event)
+        if self._animated:
+            self._timer.start()
+
+    def hideEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().hideEvent(event)
+        self._timer.stop()
+
+    def _tick(self) -> None:
+        self._phase = self._clock.elapsed() / 1000.0
+        self.update()
+
+    def _aurora(self) -> tuple[str, str, str]:
+        colors = (self._tokens or active_tokens()).get("aurora")
+        if isinstance(colors, (list, tuple)) and len(colors) >= 3:
+            return (str(colors[0]), str(colors[1]), str(colors[2]))
+        return ("#4d6bff", "#8b5cf6", "#22d3ee")
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().paintEvent(event)
+        w = float(self.width())
+        if w <= 1.0:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        aurora = self._aurora()
+        y = float(self.height()) - 1.6
+        line = QLinearGradient(QPointF(0.0, 0.0), QPointF(w, 0.0))
+        for stop, index, alpha in ((0.0, 0, 0.10), (0.35, 1, 0.48), (0.7, 2, 0.36), (1.0, 0, 0.10)):
+            color = QColor(aurora[index])
+            color.setAlphaF(alpha)
+            line.setColorAt(stop, color)
+        painter.fillRect(QRectF(0.0, y, w, 1.4), line)
+
+        glow = QLinearGradient(QPointF(0.0, y - 6.0), QPointF(0.0, y))
+        gc = QColor(aurora[1])
+        gc.setAlphaF(0.16)
+        glow.setColorAt(0.0, QColor(gc.red(), gc.green(), gc.blue(), 0))
+        glow.setColorAt(1.0, gc)
+        painter.fillRect(QRectF(0.0, y - 6.0, w, 6.0), glow)
+
+        if self._animated:
+            travel = (self._phase * 0.12) % 1.0
+            center = travel * w
+            span = max(56.0, w * 0.16)
+            left = max(0.0, center - span)
+            right = min(w, center + span)
+            if right > left:
+                streak = QLinearGradient(QPointF(left, 0.0), QPointF(right, 0.0))
+                streak.setColorAt(0.0, QColor(255, 255, 255, 0))
+                streak.setColorAt(0.5, QColor(255, 255, 255, 190))
+                streak.setColorAt(1.0, QColor(255, 255, 255, 0))
+                painter.fillRect(QRectF(left, y, right - left, 1.6), streak)
         painter.end()

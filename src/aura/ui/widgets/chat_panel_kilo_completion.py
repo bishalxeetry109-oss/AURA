@@ -113,24 +113,28 @@ class ChatPanelKiloCompletionMixin:
             return
         try:
             root = Path(self.state.workspace.root)
-            # Use git status to get changed files
+            # Use git status so untracked/new files are snapshotted too.
             import subprocess
             result = subprocess.run(
-                ["git", "diff", "--name-only"],
+                ["git", "status", "--porcelain"],
                 cwd=root, capture_output=True, text=True, timeout=5
             )
             if result.returncode != 0:
                 return
-            changed_files = [f.strip() for f in result.stdout.splitlines() if f.strip()]
+            changed_files = []
+            for line in result.stdout.splitlines():
+                path = line[3:].strip()
+                if " -> " in path:
+                    path = path.split(" -> ", 1)[1]
+                if path:
+                    changed_files.append(path)
             if not changed_files:
                 return
 
-            # Create checkpoint using CheckpointManager
-            data_dir = (
-                self.state.storage.data_dir
-                if self.state.storage
-                else root / ".aura" / "checkpoints"
-            )
+            # Create checkpoint using CheckpointManager (under the state dir)
+            storage = getattr(self.state, "storage", None)
+            storage_path = getattr(storage, "path", None) if storage is not None else None
+            data_dir = Path(storage_path).parent if storage_path else (root / ".aura")
             manager = CheckpointManager(data_dir)
             label = f"Turn: {self._kilo_task_title[:40]} ({task_state})"
             checkpoint_id = manager.create(label=label, project_root=root, files=changed_files)
@@ -147,6 +151,15 @@ class ChatPanelKiloCompletionMixin:
                 self._checkpoint_bar.add_checkpoint(
                     checkpoint_id, label, len(changed_files), time.time()
                 )
+            self._append_session_message(
+                "checkpoint",
+                label,
+                meta={
+                    "checkpoint_id": checkpoint_id,
+                    "file_count": len(changed_files),
+                    "timestamp": time.time(),
+                },
+            )
 
             self._append_html(
                 f"<i style='color:{self._tokens['success']}'>Checkpoint created: {_esc(label)}</i><br>"

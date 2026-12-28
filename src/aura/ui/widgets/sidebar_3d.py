@@ -13,21 +13,73 @@ from aura.ui.qt import (
     QBrush,
     QColor,
     QEasingCurve,
+    QEvent,
     QIcon,
     QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
+    QPoint,
     QPointF,
     QPolygonF,
     QRadialGradient,
     QRectF,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     Qt,
     QToolButton,
     QVariantAnimation,
     QWidget,
 )
 from aura.ui.theme.tokens import active_tokens
+
+
+class CompactRowDelegate(QStyledItemDelegate):
+    """One compact raised glass slab for hovered or selected list/tree rows."""
+
+    def __init__(self, parent=None, *, radius: float = 8.0) -> None:
+        super().__init__(parent)
+        self._radius = float(radius)
+
+    def paint(self, painter: QPainter, option, index) -> None:  # noqa: N802 (Qt API)
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        if selected or hovered:
+            view = self.parent()
+            multi_column = False
+            try:
+                multi_column = bool(view is not None and view.columnCount() > 1)
+            except AttributeError:
+                multi_column = False
+            if multi_column:
+                if index.column() == 0:
+                    try:
+                        width = float(view.viewport().width() - 8.0)
+                    except AttributeError:
+                        width = float(option.rect.width())
+                    rect = QRectF(4.0, option.rect.top() + 1.0, max(8.0, width), option.rect.height() - 2.0)
+                else:
+                    rect = QRectF()
+            else:
+                rect = QRectF(option.rect).adjusted(2.0, 1.0, -2.0, -1.0)
+            if rect.width() > 8.0 and rect.height() > 8.0:
+                painter.save()
+                paint_glass_slab(
+                    painter,
+                    rect,
+                    active_tokens(),
+                    radius=self._radius,
+                    lift=0.8 if hovered and not selected else 0.0,
+                    active=selected,
+                    sheen=0.42 if hovered and not selected else None,
+                )
+                painter.restore()
+            quiet = QStyleOptionViewItem(option)
+            quiet.state &= ~(QStyle.StateFlag.State_MouseOver | QStyle.StateFlag.State_Selected)
+            super().paint(painter, quiet, index)
+            return
+        super().paint(painter, option, index)
 
 
 def qcolor(value: Any, fallback: str = "#ffffff") -> QColor:
@@ -242,6 +294,117 @@ def paint_accent_bar(painter: QPainter, body: QRectF, accent: QColor, *, height_
     painter.fillPath(rounded_path(bar, 1.6), accent)
 
 
+class RailActiveIndicator(QWidget):
+    """Sliding accent bar that glides between activity-rail tiles."""
+
+    def __init__(self, rail: QWidget, tokens: dict | None = None) -> None:
+        super().__init__(rail)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._tokens = dict(tokens or {})
+        self._button: QToolButton | None = None
+        self._start = QPointF()
+        self._end = QPointF()
+        self._size = self.size()
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(210)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.valueChanged.connect(self._on_value)
+        self._anim.finished.connect(self._settle)
+        rail.installEventFilter(self)
+        self.hide()
+
+    def set_tokens(self, tokens: dict | None) -> None:
+        self._tokens = dict(tokens or {})
+        self.update()
+
+    def button(self) -> QToolButton | None:
+        return self._button
+
+    def is_sliding(self) -> bool:
+        return self._anim.state() == QVariantAnimation.State.Running
+
+    def _rect_for(self, button: QToolButton) -> QRectF:
+        rail = self.parentWidget()
+        if rail is None:
+            return QRectF()
+        origin = button.mapTo(rail, QPoint(0, 0))
+        return QRectF(float(origin.x()), float(origin.y()), float(button.width()), float(button.height()))
+
+    def track(self, button: QToolButton | None, animate: bool = True) -> None:
+        from aura.ui.motion import motion_allowed
+
+        rail = self.parentWidget()
+        if rail is None:
+            return
+        if button is None or not button.isVisible():
+            self._anim.stop()
+            self._button = None
+            self.hide()
+            return
+        target = self._rect_for(button)
+        first = self._button is None or not self.isVisible()
+        self._button = button
+        self._anim.stop()
+        if first or not animate or not motion_allowed():
+            self.setGeometry(target.toRect())
+            self.show()
+            self.raise_()
+            self.update()
+            return
+        self._start = QPointF(self.pos())
+        self._end = QPointF(target.topLeft())
+        self._size = target.size().toSize()
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.start()
+        self.raise_()
+
+    def reposition(self) -> None:
+        if self._button is None:
+            return
+        rail = self.parentWidget()
+        if rail is None or not self._button.isVisible():
+            return
+        self._anim.stop()
+        self.setGeometry(self._rect_for(self._button).toRect())
+        self.raise_()
+
+    def _on_value(self, value: object) -> None:
+        t = float(value)  # type: ignore[arg-type]
+        x = self._start.x() + (self._end.x() - self._start.x()) * t
+        y = self._start.y() + (self._end.y() - self._start.y()) * t
+        self.setGeometry(int(round(x)), int(round(y)), self._size.width(), self._size.height())
+        self.update()
+
+    def _settle(self) -> None:
+        if self._button is not None and self.isVisible():
+            self.setGeometry(self._rect_for(self._button).toRect())
+        self.update()
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802 (Qt API)
+        if event.type() == QEvent.Type.Resize:
+            self.reposition()
+        return super().eventFilter(watched, event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        tokens = active_tokens() if not self._tokens else {**active_tokens(), **self._tokens}
+        accent = qcolor(tokens.get("accent"), "#6c94f5")
+        body = QRectF(self.rect()).adjusted(2.0, 1.5, -2.0, -1.5)
+        if self.is_sliding():
+            for i in range(5, 2, -1):
+                painter.fillPath(
+                    rounded_path(body.adjusted(0.0, -i * 0.6, 0.0, i * 0.6), 9.0),
+                    with_alpha(accent, 0.055 / max(1, i - 3)),
+                )
+        paint_accent_bar(painter, body, accent, height_ratio=0.42)
+        painter.end()
+
+
 class RailButton3D(QToolButton):
     """Activity-bar button painted as a bevelled 3D glass tile."""
 
@@ -263,7 +426,16 @@ class RailButton3D(QToolButton):
         self._sheen_anim.setEndValue(1.0)
         self._sheen_anim.valueChanged.connect(self._on_sheen_value)
         self._sheen_anim.finished.connect(self._clear_sheen)
+        self._show_active_bar = True
         self.toggled.connect(lambda _checked=False: self.update())
+
+    def set_active_bar_visible(self, visible: bool) -> None:
+        """Let an outer rail indicator own the accent bar."""
+        visible = bool(visible)
+        if self._show_active_bar == visible:
+            return
+        self._show_active_bar = visible
+        self.update()
 
     def _on_hover_value(self, value: Any) -> None:
         self._hover = float(value)
@@ -278,12 +450,22 @@ class RailButton3D(QToolButton):
         self.update()
 
     def _animate_hover(self, target: float) -> None:
+        from aura.ui.motion import motion_allowed
+
         self._hover_anim.stop()
+        if not motion_allowed():
+            self._hover = target
+            self.update()
+            return
         self._hover_anim.setStartValue(self._hover)
         self._hover_anim.setEndValue(target)
         self._hover_anim.start()
 
     def _pulse_sheen(self) -> None:
+        from aura.ui.motion import motion_allowed
+
+        if not motion_allowed():
+            return
         self._sheen = 0.0
         self._sheen_anim.stop()
         self._sheen_anim.start()
@@ -443,7 +625,7 @@ class RailButton3D(QToolButton):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(rounded_path(body.adjusted(0.5, 0.5, -0.5, -0.5), radius - 0.5))
 
-        if checked:
+        if checked and self._show_active_bar:
             paint_accent_bar(painter, body, accent, height_ratio=0.42)
 
         if checked or hover > 0.02:

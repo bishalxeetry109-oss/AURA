@@ -14,6 +14,7 @@ be unit-tested headlessly and reused by any panel.
 from __future__ import annotations
 
 import os
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -208,6 +209,108 @@ def session_digest(
     if len(text) > total_chars:
         text = text[-total_chars:]
     return text
+
+
+_SESSION_FILE_RE = re.compile(
+    r"(?<![\w/.-])(?:[\w.-]+/)*[\w.-]+\.(?:py|pyi|js|jsx|ts|tsx|json|toml|ya?ml|md"
+    r"|html|css|rs|go|java|c|h|cpp|rb|sh)\b"
+)
+_SESSION_FAILURE_HINTS = (
+    "traceback",
+    "error",
+    "failed",
+    "failing",
+    "exception",
+    "assertionerror",
+)
+
+
+def _session_files(turns: list[tuple[str, str]]) -> list[str]:
+    found: list[str] = []
+    for prompt, reply in turns:
+        for match in _SESSION_FILE_RE.findall(f"{prompt or ''} {reply or ''}"):
+            if match not in found:
+                found.append(match)
+    return found
+
+
+def _session_failures(turns: list[tuple[str, str]]) -> list[str]:
+    failures: list[str] = []
+    for _prompt, reply in reversed(turns):
+        for raw in str(reply or "").splitlines():
+            line = " ".join(raw.split())
+            if not line:
+                continue
+            lowered = line.lower()
+            if any(hint in lowered for hint in _SESSION_FAILURE_HINTS):
+                failures.append(line[:120])
+                break
+        if len(failures) >= 3:
+            break
+    return failures
+
+
+def compact_session_digest(
+    turns: list[tuple[str, str]],
+    *,
+    max_tokens: int = 240,
+    min_turns: int = 5,
+    max_turns: int = 12,
+    per_turn_chars: int = 160,
+) -> str:
+    """Token-measured, structured compaction of earlier chat turns.
+
+    Keeps the session objective, files touched, recent failures, the next step
+    and as many recent turns as fit inside ``max_tokens`` (measured with
+    ``estimate_tokens``). Returns an empty string while the session is short.
+    """
+    if max_tokens <= 0:
+        return ""
+    turns = list(turns or [])
+    if len(turns) < min_turns:
+        return ""
+    recent = turns[-max_turns:]
+    lines: list[str] = []
+
+    def fits(candidate: str) -> bool:
+        return estimate_tokens(candidate) <= max_tokens
+
+    objective = " ".join(str(recent[0][0] or "").split())[:200]
+    if objective:
+        line = f"Session objective: {objective}"
+        if fits(line):
+            lines.append(line)
+    files = _session_files(recent)
+    if files:
+        line = "Files touched: " + ", ".join(files[:8])
+        if fits("\n".join([*lines, line])):
+            lines.append(line)
+    failures = _session_failures(recent)
+    if failures:
+        line = "Recent failures: " + " | ".join(failures)
+        if fits("\n".join([*lines, line])):
+            lines.append(line)
+    next_step = " ".join(str(recent[-1][1] or "").split())[:200]
+    if next_step:
+        line = f"Next step: {next_step}"
+        if fits("\n".join([*lines, line])):
+            lines.append(line)
+
+    rows: list[tuple[int, str]] = []
+    for index in range(len(recent), 0, -1):
+        prompt, reply = recent[index - 1]
+        clean_prompt = " ".join(str(prompt or "").split())[:per_turn_chars]
+        clean_reply = " ".join(str(reply or "").split())[:per_turn_chars]
+        row = f"{index}. User: {clean_prompt}"
+        if clean_reply:
+            row += f" | Assistant: {clean_reply}"
+        candidate_rows = sorted([*rows, (index, row)])
+        candidate = "\n".join([*lines, *(text for _, text in candidate_rows)])
+        if not fits(candidate):
+            continue
+        rows = candidate_rows
+    lines.extend(text for _, text in rows)
+    return "\n".join(lines)
 
 
 def format_bytes(num: int) -> str:
