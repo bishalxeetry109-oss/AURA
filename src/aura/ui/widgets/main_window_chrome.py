@@ -15,14 +15,6 @@ from aura.ui.qt import (
     Qt,
 )
 
-try:
-    from PySide6.QtSvg import QSvgRenderer  # type: ignore
-except Exception:  # pragma: no cover - PyQt6 fallback
-    try:
-        from PyQt6.QtSvg import QSvgRenderer  # type: ignore
-    except Exception:
-        QSvgRenderer = None  # type: ignore
-
 _WINDOW_CONTROL_ICONS: dict[tuple[str, str], QIcon] = {}
 
 
@@ -142,22 +134,10 @@ class MainWindowChromeMixin:
 
 
     def _brand_logo_pixmap(self, size: int = 22) -> QPixmap:
-        """Render the bundled Kali logo SVG to a crisp pixmap for the header."""
-        icon_path = Path(__file__).resolve().parent.parent / "assets" / "kali.svg"
-        if not icon_path.exists() or QSvgRenderer is None:
-            return QPixmap()
-        renderer = QSvgRenderer(str(icon_path))
-        if not renderer.isValid():
-            return QPixmap()
-        scale = 2
-        image = QImage(size * scale, size * scale, QImage.Format.Format_ARGB32)
-        image.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(image)
-        renderer.render(painter, QRectF(0, 0, size * scale, size * scale))
-        painter.end()
-        pixmap = QPixmap.fromImage(image)
-        pixmap.setDevicePixelRatio(float(scale))
-        return pixmap
+        """Render the KALI mark to a crisp pixmap for the header."""
+        from aura.ui.widgets.kali_mark import mark_pixmap
+
+        return mark_pixmap(size, getattr(self, "_tokens", None))
 
     def _toggle_maximize(self) -> None:
         if self.isMaximized():

@@ -39,8 +39,8 @@ from aura.ui.qt import (
 )
 from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
 from aura.ui.widgets.ambient_backdrop import paint_ambient
-from aura.ui.widgets.art_assets import CRYSTAL_ORB, CRYSTAL_PRISM, art_pixmap, paint_centered_pixmap
 from aura.ui.widgets.file_icons import file_icon, ui_icon
+from aura.ui.widgets.kali_mark import paint_kali_mark
 
 _TITLE_METRICS_CACHE: dict[str, tuple[int, int]] = {}
 _ORBIT_PERIOD_MS = 33
@@ -147,9 +147,9 @@ class AuroraOrb(QWidget):
             QPointF(cx + px * radius * 0.28, cy + py * radius * 0.28), min(w, h) * 0.52
         )
         hc = QColor(aurora[1])
-        hc.setAlphaF(0.30)
+        hc.setAlphaF(min(1.0, 0.30 * spec_scale))
         hm = QColor(aurora[0])
-        hm.setAlphaF(0.14)
+        hm.setAlphaF(min(1.0, 0.14 * spec_scale))
         he = QColor(aurora[2])
         he.setAlphaF(0.0)
         halo.setColorAt(0.0, hc)
@@ -165,7 +165,7 @@ class AuroraOrb(QWidget):
             tilt = -24.0 + index * 48.0 + 9.0 * math.sin(0.55 * phase + index * 1.3) + px * 9.0
             painter.rotate(tilt)
             ring = QColor(aurora[2] if index == 0 else aurora[1])
-            ring.setAlphaF(0.55)
+            ring.setAlphaF(min(1.0, 0.55 * spec_scale))
             painter.setPen(QPen(ring, 1.6))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawEllipse(QRectF(-radius * 1.44, -radius * 0.40, radius * 2.88, radius * 0.80))
@@ -179,68 +179,17 @@ class AuroraOrb(QWidget):
             painter.drawEllipse(QPointF(mx, my), 2.6, 2.6)
             painter.restore()
 
-        light_x = cx - radius * 0.34 + px * radius * 0.20
-        light_y = cy - radius * 0.40 + py * radius * 0.20
-        body = QRadialGradient(QPointF(light_x, light_y), radius * 1.75)
-        top = QColor(aurora[0]).lighter(150)
-        mid = QColor(aurora[0])
-        deep = QColor(aurora[1]).darker(150)
-        body.setColorAt(0.0, top)
-        body.setColorAt(0.48, mid)
-        body.setColorAt(1.0, deep)
+        side = min(w, h) * 0.72
+        bob = math.sin(phase * 0.8) * min(w, h) * 0.014
+        shadow = QRadialGradient(QPointF(cx, cy + side * 0.56), side * 0.62)
+        shadow.setColorAt(0.0, QColor(0, 0, 0, 88))
+        shadow.setColorAt(1.0, QColor(0, 0, 0, 0))
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QBrush(body))
-        painter.drawEllipse(QPointF(cx, cy), radius, radius)
+        painter.setBrush(QBrush(shadow))
+        painter.drawEllipse(QPointF(cx, cy + side * 0.56), side * 0.56, side * 0.15)
 
-        sphere = QPainterPath()
-        sphere.addEllipse(QPointF(cx, cy), radius, radius)
-        orb_art = art_pixmap(CRYSTAL_ORB)
-        if not orb_art.isNull():
-            painter.save()
-            painter.setClipPath(sphere)
-            sway = math.sin(phase * 0.55) * 8.0
-            paint_centered_pixmap(painter, cx, cy, radius * 2.04, orb_art, rotation=sway, opacity=0.95)
-            wash = QLinearGradient(QPointF(cx - radius, cy - radius), QPointF(cx + radius, cy + radius))
-            wash.setColorAt(0.0, QColor(aurora[0]))
-            wash.setColorAt(0.5, QColor(aurora[1]))
-            wash.setColorAt(1.0, QColor(aurora[2]))
-            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceAtop)
-            painter.setOpacity(0.34)
-            painter.fillRect(QRectF(cx - radius, cy - radius, radius * 2.0, radius * 2.0), wash)
-            painter.restore()
-        painter.save()
-        painter.setClipPath(sphere)
-        for index in range(2):
-            painter.save()
-            painter.translate(cx, cy)
-            painter.rotate(math.degrees(phase * 0.35 + index * 1.7))
-            ribbon = QColor(
-                255, 255, 255, min(255, int((36 if index == 0 else 22) * spec_scale))
-            )
-            painter.setPen(QPen(ribbon, radius * 0.18, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawEllipse(QRectF(-radius * 0.95, -radius * 0.52, radius * 1.90, radius * 1.04))
-            painter.restore()
-        painter.restore()
-
-        gloss_center = QPointF(light_x - radius * 0.02, light_y + radius * 0.02)
-        gloss = QRadialGradient(gloss_center, radius * 0.62)
-        gl0 = QColor(255, 255, 255, min(255, int(175 * spec_scale)))
-        gl1 = QColor(255, 255, 255, 0)
-        gloss.setColorAt(0.0, gl0)
-        gloss.setColorAt(1.0, gl1)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QBrush(gloss))
-        painter.drawEllipse(gloss_center, radius * 0.36, radius * 0.24)
-
-        rim = QColor(aurora[2])
-        rim.setAlphaF(min(1.0, 0.75 * spec_scale))
-        arc = QPainterPath()
-        arc.arcMoveTo(QRectF(cx - radius, cy - radius, radius * 2.0, radius * 2.0), -38.0)
-        arc.arcTo(QRectF(cx - radius, cy - radius, radius * 2.0, radius * 2.0), -38.0, 86.0)
-        painter.setPen(QPen(rim, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawPath(arc)
+        box = QRectF(cx - side / 2.0, cy - side / 2.0 + bob, side, side)
+        paint_kali_mark(painter, box, self._tokens, tile=True, phase=phase)
         painter.end()
 
 
@@ -1202,19 +1151,26 @@ class WelcomeHero(QWidget):
         painter.restore()
 
     def _paint_crystal(self, painter: QPainter, phase: float) -> None:
-        """A faceted crystal gem drifting beside the hero card grid."""
+        """A small KALI mark drifting beside the hero card grid."""
         if self.width() < 560 or self.height() < 420:
-            return
-        gem = art_pixmap(CRYSTAL_PRISM)
-        if gem.isNull():
             return
         w, h = float(self.width()), float(self.height())
         px, py = self._parallax
-        size = max(34.0, min(w, h) * 0.060)
+        size = max(34.0, min(w, h) * 0.062)
         cx = w * 0.845 + px * size * 0.35 + math.sin(phase * 0.35) * 8.0
         cy = h * 0.235 + py * size * 0.25 + math.sin(phase * 0.6 + 1.1) * 9.0
-        spin = math.sin(phase * 0.42) * 12.0
-        paint_centered_pixmap(painter, cx, cy, size, gem, rotation=spin, opacity=0.92)
+        spin = math.sin(phase * 0.42) * 5.0
+        painter.save()
+        painter.translate(cx, cy)
+        painter.rotate(spin)
+        paint_kali_mark(
+            painter,
+            QRectF(-size / 2.0, -size / 2.0, size, size),
+            self._tokens,
+            tile=True,
+            phase=phase,
+        )
+        painter.restore()
 
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
         painter = QPainter(self)
