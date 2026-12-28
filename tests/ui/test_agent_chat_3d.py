@@ -208,6 +208,18 @@ def test_context_sidebar_info_card_is_a_painted_slab(qapp) -> None:
         sidebar.close()
 
 
+def test_git_commit_box_is_a_painted_slab(qapp) -> None:
+    from aura.ui.widgets.git_panel import GitPanel
+
+    panel = GitPanel()
+    try:
+        box = panel.findChild(ChatSlab, "gitCommitBox")
+        assert box is not None
+        assert box.kind() == "card"
+    finally:
+        panel.close()
+
+
 def test_theme_change_flows_into_live_slabs(qapp, app_state) -> None:
     panel = ChatPanel(app_state)
     panel.show()

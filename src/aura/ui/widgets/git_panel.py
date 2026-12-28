@@ -38,6 +38,7 @@ from aura.ui.qt import (
     Signal,
 )
 from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
+from aura.ui.widgets.chat_3d import SLAB_PAD, ChatSlab
 from aura.ui.widgets.depth_empty import DepthEmptyState
 from aura.ui.widgets.diff_view import UnifiedDiffHighlighter
 from aura.ui.widgets.file_icons import file_icon, ui_icon
@@ -230,10 +231,12 @@ class GitPanel(QWidget):
 
     def _build_commit_row(self) -> QWidget:
         """VS Code-style commit box: message field above a slim action row."""
-        box = QWidget()
+        box = ChatSlab(kind="card")
         box.setObjectName("gitCommitBox")
         box_layout = QVBoxLayout(box)
-        box_layout.setContentsMargins(8, 4, 8, 5)
+        box_layout.setContentsMargins(
+            8 + int(SLAB_PAD), 4 + int(SLAB_PAD), 8 + int(SLAB_PAD), 5 + int(SLAB_PAD)
+        )
         box_layout.setSpacing(5)
 
         self.commit_input = QLineEdit()
