@@ -66,7 +66,9 @@ CREATE TABLE IF NOT EXISTS symbols (
     line_start INTEGER NOT NULL,
     line_end INTEGER NOT NULL,
     signature TEXT NOT NULL,
-    file_hash TEXT NOT NULL
+    file_hash TEXT NOT NULL,
+    mtime_ns INTEGER NOT NULL DEFAULT 0,
+    size INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_symbols_path ON symbols(project_root, path);
 CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(project_root, name);
@@ -277,7 +279,20 @@ class SymbolIndex:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.executescript(_SCHEMA)
+            self._ensure_stat_columns()
             self._conn.commit()
+
+    def _ensure_stat_columns(self) -> None:
+        """Add the mtime/size fast-path columns to an existing symbol database."""
+        try:
+            columns = {row[1] for row in self._conn.execute("PRAGMA table_info(symbols)")}
+            for name in ("mtime_ns", "size"):
+                if name not in columns:
+                    self._conn.execute(
+                        f"ALTER TABLE symbols ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0"
+                    )
+        except sqlite3.Error:
+            pass
 
     def rebuild_fts(self) -> None:
         """Rebuild the FTS5 index after a batch of index_file calls."""
@@ -289,7 +304,14 @@ class SymbolIndex:
         with self._lock:
             self._conn.close()
 
-    def index_file(self, root: str | Path, path: str | Path, *, rebuild_fts: bool = True) -> int:
+    def index_file(
+        self,
+        root: str | Path,
+        path: str | Path,
+        *,
+        rebuild_fts: bool = True,
+        commit: bool = True,
+    ) -> int:
         """Index one file; returns symbol count (0 = unchanged or skipped)."""
         base = Path(root).resolve()
         target = Path(path)
@@ -302,19 +324,36 @@ class SymbolIndex:
         if _is_secret(target.name) or target.suffix.lower() not in _LANG_BY_SUFFIX:
             return 0
         try:
+            stat = target.stat()
+        except OSError:
+            return 0
+        root_key = str(base)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT file_hash, mtime_ns, size FROM symbols "
+                "WHERE project_root=? AND path=? LIMIT 1",
+                (root_key, rel),
+            ).fetchone()
+        # Fast path: unchanged mtime+size skips reading and hashing the file.
+        if row is not None and row["mtime_ns"] == stat.st_mtime_ns and row["size"] == stat.st_size:
+            return 0
+        if stat.st_size > MAX_SYMBOL_FILE_BYTES:
+            return 0
+        try:
             data = target.read_bytes()
         except OSError:
             return 0
         if len(data) > MAX_SYMBOL_FILE_BYTES or b"\0" in data[:8192]:
             return 0
         file_hash = hashlib.sha256(data).hexdigest()
-        root_key = str(base)
         with self._lock:
-            row = self._conn.execute(
-                "SELECT file_hash FROM symbols WHERE project_root=? AND path=? LIMIT 1",
-                (root_key, rel),
-            ).fetchone()
             if row is not None and row["file_hash"] == file_hash:
+                self._conn.execute(
+                    "UPDATE symbols SET mtime_ns=?, size=? WHERE project_root=? AND path=?",
+                    (stat.st_mtime_ns, stat.st_size, root_key, rel),
+                )
+                if commit:
+                    self._conn.commit()
                 return 0
             self._conn.execute(
                 "DELETE FROM symbols WHERE project_root=? AND path=?", (root_key, rel)
@@ -323,17 +362,19 @@ class SymbolIndex:
             symbols = extract_symbols(text, rel)
             self._conn.executemany(
                 "INSERT INTO symbols(project_root,path,name,qualified,kind,language,"
-                "line_start,line_end,signature,file_hash)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "line_start,line_end,signature,file_hash,mtime_ns,size)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 [
                     (root_key, s.path, s.name, s.qualified, s.kind, s.language,
-                     s.line_start, s.line_end, s.signature, file_hash)
+                     s.line_start, s.line_end, s.signature, file_hash,
+                     stat.st_mtime_ns, stat.st_size)
                     for s in symbols
                 ],
             )
             if rebuild_fts:
                 self._conn.execute("INSERT INTO symbols_fts(symbols_fts) VALUES('rebuild')")
-            self._conn.commit()
+            if commit:
+                self._conn.commit()
         return len(symbols)
 
     def index_project(self, root: str | Path, *, max_files: int = MAX_INDEX_FILES) -> dict[str, int]:
@@ -353,7 +394,7 @@ class SymbolIndex:
                 if path.suffix.lower() not in _LANG_BY_SUFFIX or _is_secret(name):
                     continue
                 scanned += 1
-                count = self.index_file(base, path, rebuild_fts=False)
+                count = self.index_file(base, path, rebuild_fts=False, commit=False)
                 if count:
                     indexed += 1
                     symbols_total += count
@@ -404,10 +445,11 @@ class SymbolIndex:
         if not base.is_dir():
             return {"changed": [], "deleted": []}
         with self._lock:
-            indexed: dict[str, str] = {
-                r["path"]: r["file_hash"]
+            indexed: dict[str, tuple[str, int, int]] = {
+                r["path"]: (r["file_hash"], int(r["mtime_ns"] or 0), int(r["size"] or 0))
                 for r in self._conn.execute(
-                    "SELECT path, file_hash FROM symbols WHERE project_root=? GROUP BY path",
+                    "SELECT path, file_hash, mtime_ns, size FROM symbols"
+                    " WHERE project_root=? GROUP BY path",
                     (str(base),),
                 )
             }
@@ -421,16 +463,27 @@ class SymbolIndex:
                     continue
                 scanned += 1
                 rel = path.resolve().relative_to(base).as_posix()
-                disk_hash = self.hash_file(path)
                 known = indexed.get(rel)
+                if known is not None:
+                    try:
+                        stat = path.stat()
+                    except OSError:
+                        continue
+                    if known[1] == stat.st_mtime_ns and known[2] == stat.st_size:
+                        continue
+                disk_hash = self.hash_file(path)
                 if known is None:
                     if disk_hash:
                         changed.append(rel)
-                elif disk_hash != known:
+                elif disk_hash != known[0]:
+                    changed.append(rel)
+                else:
+                    # Metadata-only drift (touch / chmod): re-run index_file so
+                    # the stored mtime/size catch up without re-extracting.
                     changed.append(rel)
             if scanned >= max_files:
                 break
-        for rel, file_hash in indexed.items():
+        for rel, (file_hash, _mtime, _size) in indexed.items():
             if file_hash and not (base / rel).is_file():
                 deleted.append(rel)
         return {"changed": changed, "deleted": deleted}

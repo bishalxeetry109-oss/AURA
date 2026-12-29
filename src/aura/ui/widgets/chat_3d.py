@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from aura.ui.motion import decorative_update
 from aura.ui.qt import (
     QColor,
     QEasingCurve,
@@ -121,10 +122,6 @@ class ChatSlab(QFrame):
 
     def state(self) -> str:
         return self._state
-
-    def set_kind(self, kind: str) -> None:
-        self._kind = kind
-        self.update()
 
     def set_state(self, state: str) -> None:
         self._state = state
@@ -236,7 +233,8 @@ class ChatHeaderBar(QFrame):
 
     def _tick(self) -> None:
         self._phase = self._clock.elapsed() / 1000.0
-        self.update()
+        if decorative_update(self):
+            self.update()
 
     def _aurora(self) -> tuple[str, str, str]:
         colors = (self._tokens or active_tokens()).get("aurora")

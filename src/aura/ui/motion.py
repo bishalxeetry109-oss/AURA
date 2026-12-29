@@ -7,6 +7,7 @@ entrances. Every helper is a no-op when the user asked for reduced motion
 from __future__ import annotations
 
 import os
+import time
 import weakref
 from typing import Any
 
@@ -53,10 +54,74 @@ def easing(name: str = "enter") -> QEasingCurve.Type:
     return EASING.get(str(name), EASING["enter"])
 
 
+# The shell publishes the user's "Reduce motion" preference here so widgets
+# that animate on their own (swatch hovers, palettes, toasts) honour it without
+# being handed the config service.
+_GLOBAL_MOTION_OK = True
+
+# Decorative timers pause briefly after keyboard/mouse input so their repaints
+# never queue ahead of typing or clicks in the GUI event loop.
+_INPUT_QUIET_SECONDS = 0.35
+_LAST_INPUT_AT = 0.0
+_INPUT_WATCHER: Any = None
+
+
+class _InputPulse(QObject):
+    """App-wide filter that timestamps typing and clicks."""
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 (Qt API)
+        global _LAST_INPUT_AT
+        try:
+            et = event.type()
+            if et in (
+                QEvent.Type.KeyPress,
+                QEvent.Type.MouseButtonPress,
+                QEvent.Type.Wheel,
+            ):
+                _LAST_INPUT_AT = time.monotonic()
+        except Exception:
+            pass
+        return False
+
+
+def install_input_pulse(app: Any = None) -> None:
+    global _INPUT_WATCHER
+    if _INPUT_WATCHER is not None:
+        return
+    try:
+        from aura.ui.qt import QApplication
+
+        instance = app or QApplication.instance()
+        if instance is None:
+            return
+        watcher = _InputPulse()
+        instance.installEventFilter(watcher)
+        _INPUT_WATCHER = watcher
+    except Exception:
+        _INPUT_WATCHER = None
+
+
+def input_recently_active(seconds: float = _INPUT_QUIET_SECONDS) -> bool:
+    return (time.monotonic() - _LAST_INPUT_AT) < seconds
+
+
+def set_global_motion(enabled: bool) -> None:
+    """Record the shell's reduced-motion state for widgets without a config."""
+    global _GLOBAL_MOTION_OK
+    _GLOBAL_MOTION_OK = not bool(enabled)
+    install_input_pulse()
+
+
+def global_motion_enabled() -> bool:
+    return _GLOBAL_MOTION_OK
+
+
 def motion_allowed(config_service: Any = None) -> bool:
     """False when the user asked for reduced motion via config or environment."""
     if os.environ.get(_REDUCED_ENV, "").strip().lower() in _TRUTHY:
         return False
+    if config_service is None:
+        return _GLOBAL_MOTION_OK
     config = getattr(config_service, "config", None)
     return not bool(getattr(config, "reduce_motion", False))
 
@@ -97,6 +162,49 @@ def stop_animation(widget: Any, key: str = "_kali_fade_animation") -> None:
         widget._kali_fade_effect = None
     except RuntimeError:
         pass
+
+
+_DECORATIVE_MIN_INTERVAL = 0.22
+# Shared frame cadence for decorative painting (~8 fps). Widgets are aligned to
+# the same frame buckets so every animation advances together at a steady rate
+# instead of taking turns one widget per interval (which starved most of them).
+_DECORATIVE_FRAME_INTERVAL = 0.12
+
+
+def decorative_update(widget: Any, min_interval: float = _DECORATIVE_MIN_INTERVAL) -> bool:
+    """True when a decorative widget should repaint on this timer tick.
+
+    Decorative glow/shimmer loops run on many widgets at 20-25 fps each, which
+    adds up to constant full-window repaints. All of them share one low frame
+    cadence, skip hidden widgets, and pause while the window is not focused or
+    reduced motion is on.
+    """
+    if os.environ.get(_REDUCED_ENV, "").strip().lower() in _TRUTHY:
+        return False
+    if not global_motion_enabled():
+        return False
+    try:
+        if not widget.isVisible():
+            return False
+        window = widget.window()
+        if window is not None and window.isVisible() and not window.isActiveWindow():
+            return False
+    except RuntimeError:
+        return False
+    if input_recently_active():
+        return False
+    now = time.monotonic()
+    frame = int(now / _DECORATIVE_FRAME_INTERVAL)
+    if getattr(widget, "_decorative_frame", -1) == frame:
+        return False
+    if now - getattr(widget, "_decorative_update_at", 0.0) < min_interval:
+        return False
+    try:
+        widget._decorative_update_at = now
+        widget._decorative_frame = frame
+    except RuntimeError:
+        return False
+    return True
 
 
 def single_shot(owner: Any, msec: int, callback: Any) -> None:

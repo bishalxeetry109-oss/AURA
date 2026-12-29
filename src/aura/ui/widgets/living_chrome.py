@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import math
 
+from aura.ui.motion import decorative_update
 from aura.ui.qt import (
     QBrush,
     QColor,
@@ -439,7 +440,8 @@ class ChromeSweep(QWidget):
     def _tick(self) -> None:
         self._phase = self._clock.elapsed() / 1000.0
         self._tick_pointer()
-        self.update()
+        if decorative_update(self):
+            self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
         painter = QPainter(self)
@@ -870,7 +872,8 @@ class StatusBeacon(QWidget):
 
     def _tick(self) -> None:
         self._phase = self._clock.elapsed() / 1000.0
-        self.update()
+        if decorative_update(self):
+            self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
         painter = QPainter(self)
@@ -1222,7 +1225,8 @@ class StatusAuroraLine(QWidget):
 
     def _tick(self) -> None:
         self._phase = self._clock.elapsed() / 1000.0
-        self.update()
+        if decorative_update(self):
+            self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
         painter = QPainter(self)

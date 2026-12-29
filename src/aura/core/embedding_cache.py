@@ -7,7 +7,7 @@ line-based) with embeddings and supports cosine-nearest-neighbour search so
 Embeddings come from one of two backends, chosen by config:
   - Ollama ``/api/embed`` with ``embed_model`` (real semantics; requires the
     model pulled locally).
-  - A deterministic local embedder (SHA-1-seeded random projection over token
+  - A deterministic local embedder (BLAKE2b-seeded random projection over token
     n-grams) with no dependencies and no model. Lower fidelity than a real
     embedding model but useful offline and stable across runs, so the cache is
     still incremental and testable.
@@ -18,6 +18,7 @@ Pure Python + stdlib (sqlite3, hashlib, array) plus optional numpy if present.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import math
 import os
@@ -32,6 +33,8 @@ from aura.core.symbol_index import _LANG_BY_SUFFIX
 MAX_EMBED_FILE_BYTES = 1_000_000
 MAX_CHUNKS_PER_FILE = 500
 EMBEDDING_DIM = 256
+# Bumped when the local hash projection changes so stale vectors re-index.
+_LOCAL_HASH_MODEL = "local-hash-v2"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS embeddings (
@@ -46,6 +49,8 @@ CREATE TABLE IF NOT EXISTS embeddings (
     vector BLOB NOT NULL,
     line_start INTEGER NOT NULL,
     line_end INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL DEFAULT 0,
+    size INTEGER NOT NULL DEFAULT 0,
     UNIQUE(project_root, path, chunk_idx)
 );
 CREATE INDEX IF NOT EXISTS idx_emb_path ON embeddings(project_root, path);
@@ -70,16 +75,66 @@ def _tokenize(text: str) -> list[str]:
     return [t for t in re.split(r"[^a-zA-Z0-9]+", text.lower()) if t]
 
 
+# Common English words carry almost no retrieval signal and their FTS prefix
+# queries (`"the"*`, `"how"*`, ...) match a large share of the corpus, forcing
+# FTS5 to score thousands of rows on every prompt. Drop them before matching.
+_KEYWORD_STOPWORDS = frozenset(
+    {
+        "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "is",
+        "are", "was", "were", "be", "been", "being", "it", "its", "this",
+        "that", "these", "those", "with", "as", "by", "at", "from", "into",
+        "about", "how", "why", "what", "when", "where", "which", "who",
+        "does", "do", "did", "can", "could", "should", "would", "will",
+        "i", "you", "we", "they", "he", "she", "my", "our", "your", "their",
+    }
+)
+
+
+def _keyword_terms(query: str) -> list[str]:
+    terms = [t for t in _tokenize(query) if len(t) > 1]
+    salient = [t for t in terms if t not in _KEYWORD_STOPWORDS]
+    return salient or terms
+
+
+_NP_READY: bool | None = None
+_NP = None
+
+
+def _numpy_module():
+    """Import numpy lazily; it is an optional speedup, never a dependency."""
+    global _NP_READY, _NP
+    if _NP_READY is None:
+        try:
+            import numpy as _np
+        except Exception:
+            _np = None
+        _NP = _np
+        _NP_READY = True
+    return _NP
+
+
+@functools.lru_cache(maxsize=65536)
+def _gram_projection(gram: str, dim: int) -> tuple[tuple[int, float], ...]:
+    """Project one n-gram onto 12 signed dimensions (cached across chunks)."""
+    state = int.from_bytes(
+        hashlib.blake2b(gram.encode("utf-8", "replace"), digest_size=24).digest(), "big"
+    )
+    out: list[tuple[int, float]] = []
+    for _ in range(12):
+        state, idx = divmod(state, dim)
+        state, sign = divmod(state, 2)
+        out.append((idx, 1.0 if sign else -1.0))
+    return tuple(out)
+
+
 def _hash_embed(text: str, dim: int = EMBEDDING_DIM) -> list[float]:
     """Deterministic bag-of-n-grams sparse projection (no deps).
 
     Unigrams, bigrams and trigrams are each projected onto a fixed number of
-    dimensions via SHA-1-seeded random signs. More nonzeros per gram and
+    dimensions via BLAKE2b-seeded random signs. More nonzeros per gram and
     trigrams reduce the cancellation that plagues very sparse embeddings, so
     related code gets a clearly positive cosine.
     """
-    import random
-
     tokens = _tokenize(text)
     if not tokens:
         return [0.0] * dim
@@ -92,11 +147,8 @@ def _hash_embed(text: str, dim: int = EMBEDDING_DIM) -> list[float]:
     )
     vec = [0.0] * dim
     for gram in grams:
-        seed = int(hashlib.sha1(gram.encode("utf-8", "replace")).hexdigest(), 16) % (2**31)
-        rng = random.Random(seed)
-        for _ in range(12):  # denser projection per gram
-            idx = rng.randrange(dim)
-            vec[idx] += rng.choice((-1.0, 1.0))
+        for idx, sign in _gram_projection(gram, dim):
+            vec[idx] += sign
     norm = math.sqrt(sum(v * v for v in vec)) or 1.0
     return [v / norm for v in vec]
 
@@ -138,7 +190,7 @@ class EmbeddingCache:
     ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.model = model or "local-hash"
+        self.model = model or _LOCAL_HASH_MODEL
         self.chunk_lines = max(5, chunk_lines)
         self.dim = dim
         self._lock = threading.Lock()
@@ -149,12 +201,26 @@ class EmbeddingCache:
         try:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA busy_timeout=30000")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
         except sqlite3.Error:
             pass
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(_SCHEMA)
+            self._ensure_stat_columns()
             self._conn.commit()
+
+    def _ensure_stat_columns(self) -> None:
+        """Add the mtime/size fast-path columns to an existing index database."""
+        try:
+            columns = {row[1] for row in self._conn.execute("PRAGMA table_info(embeddings)")}
+            for name in ("mtime_ns", "size"):
+                if name not in columns:
+                    self._conn.execute(
+                        f"ALTER TABLE embeddings ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0"
+                    )
+        except sqlite3.Error:
+            pass
 
     def close(self) -> None:
         with self._lock:
@@ -183,7 +249,7 @@ class EmbeddingCache:
 
     # -- embedding backend -------------------------------------------------
     async def _aembed(self, texts: list[str]) -> list[list[float]] | None:
-        if not self.model or self.model == "local-hash":
+        if not self.model or self.model.startswith("local-hash"):
             return None
         try:
             from aura.ai.providers.ollama import OllamaProvider
@@ -198,7 +264,7 @@ class EmbeddingCache:
 
     def _embed_sync(self, texts: list[str]) -> list[list[float]]:
         """Embed via Ollama when configured (blocking, short) else hash embedder."""
-        if self.model and self.model != "local-hash":
+        if self.model and not self.model.startswith("local-hash"):
             try:
                 import asyncio
 
@@ -212,7 +278,14 @@ class EmbeddingCache:
         return [_hash_embed(t, self.dim) for t in texts]
 
     # -- indexing ----------------------------------------------------------
-    def index_file(self, root: str | Path, path: str | Path) -> int:
+    def index_file(
+        self,
+        root: str | Path,
+        path: str | Path,
+        *,
+        rebuild_fts: bool = True,
+        commit: bool = True,
+    ) -> int:
         """Index (or re-index) one file. Returns chunk count added/changed."""
         base = Path(root).resolve()
         target = Path(path)
@@ -225,27 +298,51 @@ class EmbeddingCache:
         if _is_secret(target.name) or target.suffix.lower() not in _LANG_BY_SUFFIX:
             return 0
         try:
+            stat = target.stat()
+        except OSError:
+            return 0
+        root_key = str(base)
+        # Fast path: unchanged mtime+size skips reading and hashing the file.
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT file_hash, model, mtime_ns, size FROM embeddings "
+                "WHERE project_root=? AND path=? LIMIT 1",
+                (root_key, rel),
+            ).fetchone()
+        if (
+            row is not None
+            and row["model"] == self.model
+            and row["mtime_ns"] == stat.st_mtime_ns
+            and row["size"] == stat.st_size
+        ):
+            return 0
+        if stat.st_size > MAX_EMBED_FILE_BYTES:
+            return 0
+        try:
             data = target.read_bytes()
         except OSError:
             return 0
         if len(data) > MAX_EMBED_FILE_BYTES or b"\0" in data[:8192]:
             return 0
         file_hash = hashlib.sha256(data).hexdigest()
+        # Only chunk and embed when the file hash or model changed for this path.
+        if row is not None and row["file_hash"] == file_hash and row["model"] == self.model:
+            with self._lock:
+                self._conn.execute(
+                    "UPDATE embeddings SET mtime_ns=?, size=? WHERE project_root=? AND path=?",
+                    (stat.st_mtime_ns, stat.st_size, root_key, rel),
+                )
+                if commit:
+                    self._conn.commit()
+            return 0
         text = data.decode("utf-8", errors="replace")
         chunks = self._chunk_file(text, rel)
         if not chunks:
             return 0
-        # Only embed when the file hash or model changed for this path.
         with self._lock:
-            row = self._conn.execute(
-                "SELECT file_hash, model FROM embeddings WHERE project_root=? AND path=? LIMIT 1",
-                (str(base), rel),
-            ).fetchone()
-            if row is not None and row["file_hash"] == file_hash and row["model"] == self.model:
-                return 0
             # Delete stale chunks for this file, then insert fresh ones.
             self._conn.execute(
-                "DELETE FROM embeddings WHERE project_root=? AND path=?", (str(base), rel)
+                "DELETE FROM embeddings WHERE project_root=? AND path=?", (root_key, rel)
             )
             texts = [c[3] for c in chunks]
             vectors = self._embed_sync(texts)
@@ -253,7 +350,7 @@ class EmbeddingCache:
             for (idx, line_start, line_end, body), vec in zip(chunks, vectors, strict=False):
                 rows.append(
                     (
-                        str(base),
+                        root_key,
                         rel,
                         idx,
                         file_hash,
@@ -263,15 +360,22 @@ class EmbeddingCache:
                         _blob(vec),
                         line_start,
                         line_end,
+                        stat.st_mtime_ns,
+                        stat.st_size,
                     )
                 )
             self._conn.executemany(
                 "INSERT INTO embeddings(project_root,path,chunk_idx,file_hash,model,dim,"
-                "text,vector,line_start,line_end) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "text,vector,line_start,line_end,mtime_ns,size)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 rows,
             )
-            self._conn.execute("INSERT INTO embeddings_fts(embeddings_fts) VALUES('rebuild')")
-            self._conn.commit()
+            if rebuild_fts:
+                self._conn.execute(
+                    "INSERT INTO embeddings_fts(embeddings_fts) VALUES('rebuild')"
+                )
+            if commit:
+                self._conn.commit()
         return len(rows)
 
     def index_project(self, root: str | Path, *, max_files: int = 2500) -> dict[str, int]:
@@ -290,12 +394,18 @@ class EmbeddingCache:
                 if path.suffix.lower() not in _LANG_BY_SUFFIX or _is_secret(name):
                     continue
                 scanned += 1
-                n = self.index_file(base, path)
+                n = self.index_file(base, path, rebuild_fts=False, commit=False)
                 if n:
                     changed += 1
                     chunks += n
             if scanned >= max_files:
                 break
+        with self._lock:
+            if changed:
+                self._conn.execute(
+                    "INSERT INTO embeddings_fts(embeddings_fts) VALUES('rebuild')"
+                )
+            self._conn.commit()
         return {"files": scanned, "chunks": chunks, "changed": changed}
 
     # -- search ------------------------------------------------------------
@@ -305,15 +415,20 @@ class EmbeddingCache:
         """BM25-ish keyword ranking via FTS5; returns (rowid, rank_score)."""
         # Build an FTS5 query from the user's terms (quoted, OR'd) so a single
         # missing keyword doesn't zero the whole result.
-        terms = [t for t in _tokenize(query) if len(t) > 1]
+        terms = _keyword_terms(query)
         if not terms:
             return []
         match = " OR ".join(f'"{t}"*' for t in terms[:32])
         try:
+            # A JOIN keeps SQLite on its FTS index + primary-key lookup path.
+            # The equivalent ``rowid IN (SELECT ... WHERE project_root=?)``
+            # filter makes the planner score the whole FTS corpus and was
+            # measured ~80x slower on a 6k-chunk workspace.
             rows = self._conn.execute(
-                "SELECT rowid, bm25(embeddings_fts) AS bm FROM embeddings_fts"
-                " WHERE embeddings_fts MATCH ? AND rowid IN"
-                " (SELECT id FROM embeddings WHERE project_root=?)"
+                "SELECT e.id AS rowid, bm25(embeddings_fts) AS bm"
+                " FROM embeddings_fts"
+                " JOIN embeddings e ON e.id = embeddings_fts.rowid"
+                " WHERE embeddings_fts MATCH ? AND e.project_root=?"
                 " ORDER BY bm LIMIT ?",
                 (match, base, max(1, limit) * 4),
             ).fetchall()
@@ -334,6 +449,34 @@ class EmbeddingCache:
                 "SELECT id, vector, dim FROM embeddings WHERE project_root=?",
                 (base,),
             ).fetchall()
+        np = _numpy_module()
+        if np is not None and rows:
+            try:
+                dim = len(query_vec)
+                ids: list[int] = []
+                vectors = []
+                for r in rows:
+                    if int(r["dim"]) != dim:
+                        continue
+                    vec = np.frombuffer(r["vector"], dtype=np.float64)
+                    if vec.size != dim:
+                        continue
+                    ids.append(int(r["id"]))
+                    vectors.append(vec)
+                if not ids:
+                    return []
+                matrix = np.vstack(vectors)
+                query = np.asarray(query_vec, dtype=np.float64)
+                norms = np.linalg.norm(matrix, axis=1)
+                qnorm = float(np.linalg.norm(query)) or 1.0
+                denom = np.where(norms > 0, norms, 1.0) * qnorm
+                scores = (matrix @ query) / denom
+                return [
+                    (rid, float(score))
+                    for rid, score in zip(ids, scores.tolist(), strict=True)
+                ]
+            except Exception:
+                pass  # fall through to the pure-Python implementation
         scored: list[tuple[int, float]] = []
         for r in rows:
             dim = int(r["dim"])
@@ -468,9 +611,9 @@ def get_embedding_cache(
         ) else Path.home() / ".aura" / "embeddings.db"
     with _EMB_LOCK:
         existing = _EMB_CACHE.get(key)
-        if existing is not None and existing.model == (model or "local-hash"):
+        if existing is not None and existing.model == (model or _LOCAL_HASH_MODEL):
             return existing
-        cache = EmbeddingCache(db, model=model or "local-hash", chunk_lines=chunk_lines)
+        cache = EmbeddingCache(db, model=model or _LOCAL_HASH_MODEL, chunk_lines=chunk_lines)
         _EMB_CACHE[key] = cache
         return cache
 

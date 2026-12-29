@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
+from aura.ui.motion import decorative_update
 from aura.ui.qt import (
     QApplication,
     QBrush,
@@ -727,7 +728,8 @@ class _DepthRim(QWidget):
         if self._pulsing:
             return
         self._phase += 0.17
-        self._apply_level()
+        if decorative_update(self):
+            self._apply_level()
 
     def _on_level(self, value) -> None:
         self._level = max(0.0, min(1.0, float(value)))
@@ -808,6 +810,7 @@ class _DepthRim(QWidget):
 
 class EditorTabs(QTabWidget):
     current_file_changed = Signal(str)
+    file_opened = Signal(str)
     cursor_position_changed = Signal(int, int)
     file_saved = Signal(str)
     file_closed = Signal(str)
@@ -907,15 +910,17 @@ class EditorTabs(QTabWidget):
 
     def set_recent_files(self, paths: list[str]) -> None:
         """Feed the hero's recent-file chips from the app's recent files list."""
+        self._recent_files = list(paths or [])
         welcome = getattr(self, "_welcome", None)
-        if welcome is not None:
-            welcome.set_recents(list(paths or []))
+        if welcome is not None and welcome.isVisible():
+            welcome.set_recents(self._recent_files)
 
     def set_recent_sessions(self, sessions: list[tuple[str, str]]) -> None:
         """Feed the hero's recent-session chips from the session store."""
+        self._recent_sessions = list(sessions or [])
         welcome = getattr(self, "_welcome", None)
-        if welcome is not None:
-            welcome.set_recent_sessions(list(sessions or []))
+        if welcome is not None and welcome.isVisible():
+            welcome.set_recent_sessions(self._recent_sessions)
 
     def set_motion_enabled(self, enabled: bool) -> None:
         """Start or stop the hero orb and tab-lift animations."""
@@ -1030,6 +1035,9 @@ class EditorTabs(QTabWidget):
         if welcome is not None:
             was_visible = welcome.isVisible()
             visible = self.count() == 0
+            if visible and not was_visible:
+                welcome.set_recents(getattr(self, "_recent_files", []))
+                welcome.set_recent_sessions(getattr(self, "_recent_sessions", []))
             welcome.setVisible(visible)
             welcome.set_animated(self._motion_enabled and visible)
             welcome.raise_()
@@ -1195,6 +1203,7 @@ class EditorTabs(QTabWidget):
                     self.promote_preview(editor)
                 if line:
                     editor.goto_line(line)
+                self.file_opened.emit(normalized)
                 return editor
         replace_index = -1
         replaced = self._preview_editor if preview else None
@@ -1225,6 +1234,7 @@ class EditorTabs(QTabWidget):
         self.setCurrentIndex(index)
         self.setTabToolTip(index, normalized)
         self.current_file_changed.emit(normalized)
+        self.file_opened.emit(normalized)
         if line:
             editor.goto_line(line)
         self.tabs_changed.emit()
@@ -1370,10 +1380,6 @@ class EditorTabs(QTabWidget):
         widget = self.widget(index)
         if isinstance(widget, CodeEditor):
             self.promote_preview(widget)
-
-    # -- tab pinning / closed stack / split / restore -------------------
-    def is_tab_pinned(self, editor: CodeEditor) -> bool:
-        return editor in self._pinned
 
     def set_tab_pinned(self, editor: CodeEditor, pinned: bool = True) -> None:
         if pinned:
@@ -1746,11 +1752,12 @@ class EditorTabs(QTabWidget):
         editor.set_rulers(self._rulers)
         editor.set_indent_guides(self._indent_guides)
         editor.set_auto_closing_brackets(self._auto_closing_brackets)
-        editor.set_bracket_colorization(self._bracket_colorization)
+        editor.set_bracket_colorization(self._bracket_colorization, rehighlight=False)
         editor.set_minimap_visible(self._minimap_visible)
         editor.set_line_numbers_visible(self._line_numbers_visible)
         family, size, tab_width, word_wrap = self._editor_preferences
-        editor.set_font(family, size)
+        editor.set_font(family, size, rehighlight=False)
+        editor.refresh_highlight()
         editor.set_tab_width(tab_width)
         editor.set_word_wrap(word_wrap)
         editor.set_sticky_scroll(self._sticky_scroll)
@@ -1976,9 +1983,6 @@ class EditorTabs(QTabWidget):
             self._definition_to_side = False
         return True
 
-    def any_dirty(self) -> bool:
-        return any(e.is_dirty() for e in self._editors())
-
     # -- external changes ----------------------------------------------
     def handle_external_change(self, path: str) -> None:
         """Reload a tab if the file changed on disk and the buffer is clean."""
@@ -2115,12 +2119,6 @@ class EditorTabs(QTabWidget):
                 self._nav_suppress = False
             return True
         return False
-
-    def can_go_back(self) -> bool:
-        return self._nav_index > 0
-
-    def can_go_forward(self) -> bool:
-        return 0 <= self._nav_index < len(self._nav_history) - 1
 
     def go_back(self) -> bool:
         return self._navigate(-1)

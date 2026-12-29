@@ -5,6 +5,7 @@ keeps only Kilo's legacy text-streaming path for versions without ACP.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -62,6 +63,74 @@ def _cache_put(cache: dict, path: str, value) -> None:
         )
 
 
+_DISK_CACHE_FILE = "kilo_discovery.json"
+
+
+def _disk_cache_enabled() -> bool:
+    return not os.environ.get("PYTEST_CURRENT_TEST")
+
+
+def _disk_cache_path():
+    try:
+        from aura.core.config import data_dir
+
+        return data_dir() / _DISK_CACHE_FILE
+    except Exception:
+        return None
+
+
+def _disk_cache_read() -> dict:
+    path = _disk_cache_path()
+    if path is None or not _disk_cache_enabled():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _disk_cache_write(data: dict) -> None:
+    path = _disk_cache_path()
+    if path is None or not _disk_cache_enabled():
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _disk_get(kind: str, path: str):
+    """Return a persisted probe result when the binary and TTL still match."""
+    with _cache_lock:
+        entry = _disk_cache_read().get(kind, {}).get(path)
+        if not isinstance(entry, dict):
+            return None
+        if float(entry.get("mtime", -1.0)) != _binary_mtime(path):
+            return None
+        if time.time() > float(entry.get("expires", 0.0)):
+            return None
+        return entry.get("value")
+
+
+def _disk_put(kind: str, path: str, value) -> None:
+    with _cache_lock:
+        data = _disk_cache_read()
+        bucket = data.setdefault(kind, {})
+        if not isinstance(bucket, dict):
+            bucket = {}
+            data[kind] = bucket
+        bucket[path] = {
+            "mtime": _binary_mtime(path),
+            "expires": time.time() + _DISCOVERY_TTL_SECONDS,
+            "value": value,
+        }
+        _disk_cache_write(data)
+
+
 def strip_ansi(text: str) -> str:
     return ANSI_RE.sub("", text)
 
@@ -94,9 +163,30 @@ class KiloCLI:
         cached = _cache_get(_status_cache, path)
         if cached is not None:
             return cached
+        persisted = _disk_get("status", path)
+        if isinstance(persisted, dict):
+            try:
+                stored = KiloStatus(**persisted)
+            except TypeError:
+                stored = None
+            if stored is not None:
+                _cache_put(_status_cache, path, stored)
+                return stored
         result = self._status_uncached(path, timeout)
         if result.available and not result.acp_probe_inconclusive:
             _cache_put(_status_cache, path, result)
+            _disk_put(
+                "status",
+                path,
+                {
+                    "available": result.available,
+                    "path": result.path,
+                    "version": result.version,
+                    "error": result.error,
+                    "acp_supported": result.acp_supported,
+                    "acp_probe_inconclusive": result.acp_probe_inconclusive,
+                },
+            )
         return result
 
     def _status_uncached(self, path: str, timeout: float) -> KiloStatus:
@@ -157,9 +247,14 @@ class KiloCLI:
         cached = _cache_get(_models_cache, path)
         if cached is not None:
             return cached
+        persisted = _disk_get("models", path)
+        if isinstance(persisted, list):
+            _cache_put(_models_cache, path, persisted)
+            return persisted
         result = self._available_models_uncached(path, timeout)
         if result:
             _cache_put(_models_cache, path, result)
+            _disk_put("models", path, result)
         return result
 
     def _available_models_uncached(self, path: str, timeout: float) -> list[str]:
@@ -191,14 +286,6 @@ class KiloCLI:
             name for name in self.available_models(timeout=timeout)
             if "free" in name.lower()
         ]
-
-    def discover_models_grouped(self, timeout: float = 30.0) -> dict[str, list[str]]:
-        """Return Kilo models grouped into free, local Ollama, other, and all lists."""
-        all_models = self.available_models(timeout=timeout)
-        free = [m for m in all_models if "free" in m.lower()]
-        local = [m for m in all_models if m.startswith("ollama/")]
-        other = [m for m in all_models if m not in free and m not in local]
-        return {"free": free, "local": local, "other": other, "all": all_models}
 
     def auth_status(self, timeout: float = 10.0) -> dict[str, str | bool]:
         """Probe Kilo CLI authentication status safely without mutating credentials."""

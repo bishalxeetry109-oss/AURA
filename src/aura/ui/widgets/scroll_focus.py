@@ -81,8 +81,10 @@ def pulse_scroll_thumbs(widget: Any, duration_ms: int = 420) -> list:
         if bar is not None and bar not in bars:
             bars.append(bar)
     for bar in bars:
+        was_pulsing = bool(bar.property(PULSE_PROPERTY))
         bar.setProperty(PULSE_PROPERTY, True)
-        _repolish(bar)
+        if not was_pulsing:
+            _repolish(bar)
         timer = getattr(bar, "_depth_pulse_timer", None)
         if timer is None:
             timer = QTimer(bar)
@@ -97,8 +99,9 @@ def pulse_scroll_thumbs(widget: Any, duration_ms: int = 420) -> list:
 
         def _clear(target=bar) -> None:
             try:
-                target.setProperty(PULSE_PROPERTY, False)
-                _repolish(target)
+                if target.property(PULSE_PROPERTY):
+                    target.setProperty(PULSE_PROPERTY, False)
+                    _repolish(target)
             except RuntimeError:
                 pass
 

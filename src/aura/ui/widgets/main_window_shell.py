@@ -12,7 +12,7 @@ from aura.ui.widgets.living_chrome import ChromePointerLight
 
 class MainWindowShellMixin:
     def _apply_window_icon(self) -> None:
-        assets = Path(__file__).resolve().parents[1] / "assets"
+        assets = Path(__file__).absolute().parents[1] / "assets"
         candidates = (assets / "images" / "kali-icon.ico", assets / "images" / "kali-icon.png", assets / "kali.svg")
         for icon_path in candidates:
             if not icon_path.exists():
@@ -166,11 +166,15 @@ class MainWindowShellMixin:
                 pass
 
     def _sync_aurora(self) -> None:
-        """Run the live aurora clock only while visible and motion is allowed."""
+        """Run the live aurora clock only while visible, focused and motion is allowed."""
         timer = getattr(self, "_aurora_timer", None)
         if timer is None:
             return
-        live = bool(getattr(self, "_ambient_enabled", True) and getattr(self, "_motion_ok", True))
+        live = bool(
+            getattr(self, "_ambient_enabled", True)
+            and getattr(self, "_motion_ok", True)
+            and getattr(self, "_window_active", True)
+        )
         if live and self.isVisible() and not self.isMinimized():
             self._aurora_started = time.monotonic()
             self._aurora_phase = 0.0
@@ -194,6 +198,11 @@ class MainWindowShellMixin:
 
     def _tick_aurora(self) -> None:
         if not self.isVisible() or self.isMinimized():
+            return
+        # Skip the ambient repaint while the person is typing or clicking.
+        from aura.ui.motion import input_recently_active
+
+        if input_recently_active():
             return
         # Keep streaming replies smooth on ARM64: hold the last ambient frame
         # and pause the welcome hero clocks while the agent is generating.

@@ -222,6 +222,10 @@ class ChatPanel(
         self._task_started: float | None = None
         self._pending_kilo_permission: PermissionRequest | None = None
         self._cancel_requested = False
+        self._kilo_steer_prompt = ""
+        self._kilo_fallback_retries = 0
+        self._kilo_fallback_retry: tuple[str, str] | None = None
+        self._kilo_last_full_prompt = ""
         self._kilo = KiloCLI()
         self._kilo_discovery_worker: KiloDiscoveryWorker | None = None
         self._kilo_discovery_status: KiloStatus | None = None
@@ -229,6 +233,7 @@ class ChatPanel(
         self._kilo_ollama_probe_pending = False
         self._kilo_ollama_probe_payload: tuple | None = None
         self._kilo_ollama_probe_at = 0.0
+        self._kilo_ollama_keep_alive_at: dict[str, float] = {}
         self._fullscreen = False
         self._pre_fullscreen_sidebar_visible = True
         self._kilo_pending_prompt = ""
@@ -356,9 +361,14 @@ class ChatPanel(
         self._apply_responsive_layout()
 
     def eventFilter(self, obj, event) -> bool:
+        # Installed on the QApplication, so this runs for every event in the
+        # app; bail out on the common types before touching widget state.
+        et = event.type()
+        if et != QEvent.Type.KeyPress and et != QEvent.Type.MouseButtonDblClick:
+            return False
         if (
             obj is getattr(self, "header_title", None)
-            and event.type() == QEvent.Type.MouseButtonDblClick
+            and et == QEvent.Type.MouseButtonDblClick
         ):
             self.rename_current_session()
             return True
@@ -485,13 +495,39 @@ class ChatPanel(
         self._set_status("Ready")
 
     @staticmethod
-    def _preferred_default_ollama_model(models: list[str]) -> str:
-        for model in models:
-            name = str(model).removeprefix("ollama/").strip().lower()
-            if name.startswith("qwen3:") or name.startswith("qwen3-"):
-                continue
-            return str(model)
-        return str(models[0]) if models else ""
+    def _preferred_default_ollama_model(models: list[str], store: object | None = None) -> str:
+        """Pick the default local model, preferring tool-verified records."""
+        candidates = [str(model) for model in models if str(model).strip()]
+        if not candidates:
+            return ""
+        non_thinking = [
+            model
+            for model in candidates
+            if not str(model)
+            .removeprefix("ollama/")
+            .strip()
+            .lower()
+            .startswith(("qwen3:", "qwen3-"))
+        ]
+        pool = non_thinking or candidates
+        if store is None:
+            try:
+                from aura.ai.model_capabilities import ModelCapabilityStore
+
+                store = ModelCapabilityStore()
+            except Exception:
+                store = None
+        if store is not None:
+            try:
+                from aura.ai.model_capabilities import is_tool_verified
+
+                for model in pool:
+                    record = store.get(str(model).removeprefix("ollama/"), "ollama")
+                    if is_tool_verified(record):
+                        return model
+            except Exception:
+                pass
+        return pool[0]
 
     @Slot(object, object, object, str)
     def _on_kilo_discovery_complete(
@@ -529,14 +565,26 @@ class ChatPanel(
                     present.add(name)
                     self.kilo_model.addItem(name, name)
 
-        # Prefer the configured local coding model when present.
+        # Prefer the configured model for the active KALI provider when present.
         preferred = ""
         try:
             cfg = getattr(self.state.model_manager, "config", None)
             ai = getattr(cfg, "ai", None)
             model = str(getattr(ai, "model_name", "") or getattr(ai, "model_path", "") or "").strip()
+            provider = str(getattr(ai, "provider", "ollama") or "ollama").strip().lower()
             if model:
-                preferred = model if model.startswith("ollama/") else f"ollama/{model}"
+                if "/" in model:
+                    preferred = model
+                else:
+                    try:
+                        from aura.ai.provider_env import KILO_PROVIDER_IDS
+
+                        kilo_provider = KILO_PROVIDER_IDS.get(provider, "")
+                    except Exception:
+                        kilo_provider = ""
+                    preferred = (
+                        f"{kilo_provider}/{model}" if kilo_provider else f"ollama/{model}"
+                    )
         except Exception:
             preferred = ""
         if preferred:
@@ -558,6 +606,10 @@ class ChatPanel(
             else:
                 self._start_kilo_task(prompt, status)
         elif status.available:
+            try:
+                self._prewarm_kilo_client()
+            except Exception:
+                pass
             self._set_status(
                 "Kilo ready"
                 if not ollama_error
@@ -980,10 +1032,21 @@ class ChatPanel(
         from aura.core.prompt_layout import assemble_prompt
 
         self._refresh_stale_attachments()
+        direct_local = False
+        try:
+            direct_local = self._should_use_direct_local_chat(self._routed_kilo_model_id())
+        except Exception:
+            direct_local = False
+        try:
+            ai_cfg = getattr(self.state.config_service.config, "ai", None)
+            lean_explicit = bool(getattr(ai_cfg, "lean_local_tools", False))
+        except Exception:
+            lean_explicit = False
+        skip_auto_context = direct_local or lean_explicit
         static: list[tuple[str, str]] = []
         dynamic: list[tuple[str, str]] = []
         root = self._project_memory_root()
-        store = self._symbol_store_ready(root)
+        store = None if skip_auto_context else self._symbol_store_ready(root, allow_refresh=False)
         if store is not None and root:
             try:
                 repo_map = store.repo_map(root, raw_text, limit=20)
@@ -991,7 +1054,7 @@ class ChatPanel(
                 repo_map = ""
             if repo_map:
                 static.append(("repo-map", repo_map))
-        cache = self._embedding_store_ready(root)
+        cache = None if skip_auto_context else self._embedding_store_ready(root, allow_refresh=False)
         if cache is not None and root:
             try:
                 snippets = cache.repo_map_snippet(root, raw_text, limit=12)
@@ -1006,15 +1069,18 @@ class ChatPanel(
         editor_context = self._editor_context_for_prompt()
         if editor_context:
             static.append(("editor-context", f"```\n{editor_context}\n```"))
-        diagnostics = self._auto_diagnostics_context(raw_text)
+        diagnostics = "" if skip_auto_context else self._auto_diagnostics_context(raw_text)
         if diagnostics:
             static.append(("diagnostics", f"```\n{diagnostics}\n```"))
-        git_context = self._git_context_for_prompt()
+        git_context = "" if skip_auto_context else self._git_context_for_prompt()
         if git_context:
             static.append(("git-context", f"```\n{git_context}\n```"))
-        digest = self._session_digest_block()
+        digest = "" if skip_auto_context else self._session_digest_block()
         if digest:
             static.append(("session-digest", f"```\n{digest}\n```"))
+        memory = "" if skip_auto_context else self._project_memory_block(query=raw_text)
+        if memory:
+            static.append(("project-memory", f"```\n{memory}\n```"))
         return assemble_prompt(static, dynamic, user_text=raw_text)
 
     def _send_kilo(
@@ -1518,6 +1584,8 @@ class ChatPanel(
 
     @Slot(int, str, str)
     def _on_kilo_done(self, code: int, session_id: str, stop_reason: str) -> None:
+        direct_fast = bool(getattr(self, "_local_fast_task", False))
+        self._local_fast_task = False
         if self._kilo_task_belongs_to_other_workspace():
             self._discard_retired_kilo_turn(session_id)
             return
@@ -1609,7 +1677,7 @@ class ChatPanel(
                 state = "failed"
                 failure_reason = blocking[0].message
                 code = code or 1
-            if state == "completed" and response_text:
+            if not direct_fast and state == "completed" and response_text:
                 if (
                     known_session_id
                     and session_id
@@ -1656,11 +1724,12 @@ class ChatPanel(
             self._fail_coding_task(failure_reason or "Kilo turn failed")
         if state == "completed" and response_text:
             self._append_session_message("assistant", response_text)
-        if state == "completed" and "kali_change_proposal" not in response_text:
+        if not direct_fast and state == "completed" and "kali_change_proposal" not in response_text:
             self._consume_proposal_drafts(session_id)
-        self._finalize_kilo_changes(state, failure_reason)
-        # Create a checkpoint for this turn's changes (for rollback)
-        self._create_turn_checkpoint(state)
+        if not direct_fast:
+            self._finalize_kilo_changes(state, failure_reason)
+            # Create a checkpoint for this turn's changes (for rollback)
+            self._create_turn_checkpoint(state)
         self._set_saved_kilo_session_status(session_id, state)
         if stopped:
             self._set_status("Stopped")
@@ -1675,15 +1744,18 @@ class ChatPanel(
                 f"Kilo did not complete the turn (stop reason: {stop_reason or 'unknown'}).",
             )
         self._sync_kilo_session_actions()
-        self._maybe_auto_verify(code, stopped)
-        self._maybe_title_session(
-            session_id,
-            shown_title=self._kilo_task_title or getattr(self, "_last_prompt", ""),
-        )
+        self._record_turn_telemetry(state, stop_reason)
+        if not direct_fast:
+            self._maybe_auto_verify(code, stopped)
+            self._maybe_title_session(
+                session_id,
+                shown_title=self._kilo_task_title or getattr(self, "_last_prompt", ""),
+            )
         self.run_finished.emit()
 
     @Slot(str)
     def _on_kilo_failed(self, err: str) -> None:
+        self._local_fast_task = False
         if self._kilo_task_belongs_to_other_workspace():
             self._discard_retired_kilo_turn(
                 str(getattr(self, "_kilo_session_id", "") or "")
@@ -1724,8 +1796,64 @@ class ChatPanel(
         self._set_status("Kilo timeout" if self._kilo_timeout_stage else "Kilo error")
         self._append_html(f"<pre>[error] {_esc(err)}</pre>")
         self._finish_task("Failed", err[:200])
+        try:
+            self._maybe_schedule_failure_fallback(err)
+        except Exception:
+            pass
         self._sync_kilo_session_actions()
+        self._record_turn_telemetry("failed", err)
         self.run_finished.emit()
+
+    def _record_turn_telemetry(self, outcome: str, stop_reason: str = "") -> None:
+        """Persist a secret-free latency summary for the completed turn."""
+        try:
+            from aura.core.agent_telemetry import record_turn
+            from aura.integrations.ollama_tool_bridge import snapshot_native_stats
+        except Exception:
+            return
+        try:
+            client = getattr(self, "_kilo_acp_client", None)
+            diag = client.diagnostics() if client is not None else {}
+        except Exception:
+            diag = {}
+        try:
+            stats = snapshot_native_stats(reset=True)
+        except Exception:
+            stats = {}
+        usage = getattr(self, "_kilo_context_usage", None) or (0, 0)
+        budget = getattr(self, "_kilo_prompt_budget", {}) or {}
+        started = getattr(self, "_task_started", None)
+        duration = max(0.0, time.monotonic() - started) if started is not None else None
+        prompt_ns = int(stats.get("prompt_eval_duration_ns", 0) or 0)
+        eval_ns = int(stats.get("eval_duration_ns", 0) or 0)
+        completion = int(stats.get("completion_tokens", 0) or 0)
+        record = {
+            "session_id": str(getattr(self, "_kilo_session_id", "") or ""),
+            "model": self._kilo_model_id(),
+            "outcome": outcome,
+            "duration_s": duration,
+            "first_response_s": diag.get("first_response_seconds"),
+            "first_tool_call_s": diag.get("first_tool_call_seconds"),
+            "tool_calls": diag.get("tool_call_started_count", 0),
+            "tools_completed": diag.get("tool_completed_count", 0),
+            "tools_failed": diag.get("tool_failed_count", 0),
+            "prompt_tokens_estimated": budget.get("estimated_prompt_tokens", 0),
+            "context_used": usage[0] if isinstance(usage, (tuple, list)) and usage else 0,
+            "context_size": usage[1] if isinstance(usage, (tuple, list)) and len(usage) > 1 else 0,
+            "input_tokens": stats.get("prompt_tokens", 0),
+            "output_tokens": completion,
+            "prefill_s": prompt_ns / 1e9 if prompt_ns else None,
+            "decode_s": eval_ns / 1e9 if eval_ns else None,
+            "decode_tokens_per_s": (
+                completion / (eval_ns / 1e9) if completion and eval_ns else None
+            ),
+            "request_rounds": stats.get("requests", 0),
+            "stop_reason": str(stop_reason or "")[:40],
+        }
+        try:
+            record_turn(record)
+        except Exception:
+            pass
 
     def _report_response_issues(self, issues: list[ResponseIssue]) -> None:
         for issue in issues:
@@ -1938,17 +2066,57 @@ class ChatPanel(
             self.input.clear()
             self._forget_project_memory(arg)
             return True
+        if cmd == "/remember":
+            self.input.clear()
+            self._remember_project_memory(arg)
+            return True
+        if cmd == "/steer":
+            if not arg:
+                self.input.clear()
+                self._set_status("Usage: /steer <correction for the running agent>")
+                return True
+            if not self.is_running():
+                self.input.setPlainText(arg)
+                return False
+            self.input.clear()
+            self._kilo_steer_prompt = arg
+            self._append_html(
+                f"<i style='color:{self._tokens['text_muted']}'>"
+                f"Steering: cancelling the current turn, then applying: {_esc(arg)}</i><br>"
+            )
+            self._set_status("Steering the running agent...")
+            self.cancel()
+            return True
         if cmd == "/mcp":
             self.input.clear()
             self._show_mcp_status(arg)
+            return True
+        if cmd == "/undo":
+            self.input.clear()
+            self._undo_last_checkpoint()
+            return True
+        if cmd == "/stop":
+            self.input.clear()
+            self._stop_all_bg_agents()
+            self.cancel()
+            return True
+        if cmd == "/export":
+            self.input.clear()
+            self._export_transcript(arg)
+            return True
+        if cmd == "/fanout":
+            self.input.clear()
+            self._fanout_background_tasks(arg)
             return True
         if cmd == "/help":
             self.input.clear()
             self._add_bubble(
                 "System",
                 "Slash commands: /kilo, /code, /plan, /ask, /debug, /review, /diff, "
-                "/context, /memory, /forget, /mcp, /diagnostics, /enhance, /new, /fork, /clear. "
-                "Type / in the composer for autocomplete.",
+                "/context, /memory, /remember, /forget, /mcp, /diagnostics, /enhance, "
+                "/steer, /fanout, /undo, /stop, /export, /new, /fork, /clear. Type / in the composer for autocomplete. "
+                "Use /steer <correction> to interrupt and redirect a running agent, "
+                "/fanout task one --- task two to run tasks in parallel worktrees.",
                 kind="tool",
             )
             return True
@@ -2064,6 +2232,8 @@ class ChatPanel(
         self._verify_retries = 0
         self._verify_last_signature = ""
         self._verify_turns_without_change = 0
+        self._kilo_fallback_retries = 0
+        self._kilo_fallback_retry = None
         if raw_text.startswith("/"):
             if self._handle_slash_command(raw_text):
                 return
@@ -2141,6 +2311,13 @@ class ChatPanel(
         self._cancel_requested = True
         self._set_agent_phase("cancelling")
         self._request_active_check_cancel()
+        verify_worker = getattr(self, "_verify_worker", None)
+        if verify_worker is not None:
+            try:
+                if verify_worker.isRunning():
+                    verify_worker.cancel()
+            except Exception:
+                pass
         task_id = str(getattr(self, "_kilo_task_id", "") or "")
         if task_id:
             try:
@@ -2462,54 +2639,6 @@ class ChatPanel(
         label.setText(text)
         label.setVisible(bool(text) and self.task_card.isVisible())
 
-    def _advance_coding_task(
-        self,
-        state: str,
-        *,
-        workspace_root: str | None = None,
-        reason: str = "",
-        allow_create: bool = False,
-    ):
-        from aura.core.coding_tasks import (
-            CodingTaskState,
-            CodingTaskWorkspaceMismatch,
-        )
-
-        task_id = str(getattr(self, "_kilo_task_id", "") or "")
-        if not task_id:
-            return None
-        service = self._coding_task_service()
-        task = service.get(task_id)
-        if task is None:
-            if not allow_create:
-                return None
-            root = workspace_root or str(self.state.workspace.root or "")
-            if not root:
-                return None
-            task = service.create_task(
-                task_id=task_id,
-                workspace_root=root,
-                conversation_id=str(
-                    getattr(self, "_ide_session_id", "")
-                    or getattr(self, "_kilo_project_id", "")
-                    or ""
-                ),
-                session_id=str(getattr(self, "_kilo_session_id", "") or ""),
-                title=str(getattr(self, "_kilo_task_title", "") or ""),
-                request_summary=str(getattr(self, "_last_prompt", "") or ""),
-            )
-        try:
-            task = service.transition(
-                task.task_id,
-                CodingTaskState(state),
-                workspace_root=workspace_root,
-                reason=reason,
-            )
-        except (CodingTaskWorkspaceMismatch, Exception):
-            return task
-        self._update_coding_task_label(task.state.value)
-        return task
-
     def _ensure_coding_task_validating(self, workspace_root: str):
         from aura.core.coding_tasks import CodingTaskState
 
@@ -2686,6 +2815,25 @@ class ChatPanel(
             self._update_queue_label()
         except Exception:
             pass
+        # Verification state is workspace-specific; never rerun an old project's command.
+        verify_worker = getattr(self, "_verify_worker", None)
+        if verify_worker is not None:
+            try:
+                verify_worker.finished_with_result.disconnect(self._on_verify_finished)
+            except Exception:
+                pass
+            try:
+                verify_worker.cancel()
+            except Exception:
+                pass
+            self._verify_worker = None
+        self._verify_running = False
+        self._last_verify_result = None
+        self._last_verify_steps = []
+        self._last_verify_root = ""
+        self._verify_retries = 0
+        self._verify_last_signature = ""
+        self._verify_turns_without_change = 0
         try:
             self.clear_contexts()
         except Exception:

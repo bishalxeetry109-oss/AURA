@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 
+from aura.ui.motion import decorative_update
 from aura.ui.qt import (
     QBrush,
     QColor,
@@ -26,6 +27,7 @@ from aura.ui.qt import (
     QTimer,
     QVariantAnimation,
     QWidget,
+    Signal,
 )
 from aura.ui.widgets.kali_mark import paint_kali_mark
 
@@ -36,6 +38,8 @@ _DEFAULT_AURORA = ("#4d6bff", "#8b5cf6", "#22d3ee")
 
 class GlowLogo(QLabel):
     """Menu-bar brand mark with a rotating aurora ring and pulsing halo."""
+
+    clicked = Signal()
 
     def __init__(
         self,
@@ -50,6 +54,8 @@ class GlowLogo(QLabel):
         self.setFixedSize(MARK_SIZE + MARK_CLEARANCE, MARK_SIZE)
         self.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         if pixmap is not None and not pixmap.isNull():
             self.setPixmap(pixmap)
         self._tokens = dict(tokens or {})
@@ -111,9 +117,22 @@ class GlowLogo(QLabel):
         self._animate_hover(0.0)
         super().leaveEvent(event)
 
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def _tick(self) -> None:
         self._phase = self._clock.elapsed() / 1000.0
-        self.update()
+        if decorative_update(self):
+            self.update()
 
     def _aurora(self) -> tuple[str, str, str]:
         colors = self._tokens.get("aurora")
@@ -184,6 +203,15 @@ class GlowLogo(QLabel):
         painter.drawArc(ring, start + 180 * 16, int(72 * 16))
         painter.end()
         super().paintEvent(event)
+        if self.hasFocus():
+            focus = QPainter(self)
+            focus.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            accent = QColor(str(self._tokens.get("accent_soft") or self._tokens.get("accent") or "#8b5cf6"))
+            accent.setAlpha(220)
+            focus.setBrush(Qt.BrushStyle.NoBrush)
+            focus.setPen(QPen(accent, 1.4))
+            focus.drawRoundedRect(QRectF(0.8, 0.8, side - 1.6, side - 1.6), 8.0, 8.0)
+            focus.end()
 
 
 class HoloMark(QWidget):
@@ -237,7 +265,8 @@ class HoloMark(QWidget):
 
     def _tick(self) -> None:
         self._phase = self._clock.elapsed() / 1000.0
-        self.update()
+        if decorative_update(self):
+            self.update()
 
     def _aurora(self) -> tuple[str, str, str]:
         colors = self._tokens.get("aurora")
@@ -305,11 +334,12 @@ class HoloMark(QWidget):
 
 
 class CrystalMark(QWidget):
-    """Faceted crystal emblem painted from the generated prism artwork.
+    """Splash emblem: the KALI prism-K mark inside a living aura.
 
-    Wraps the crystal in a breathing aurora halo, a tilted orbit ring and a
-    slow 3D sway so the splash reads as a lit product gem instead of a flat
-    glyph. Honours reduced motion by holding the rest pose.
+    Wraps the mark in a breathing aurora halo, a tilted orbit ring, a ground
+    shadow and a slow bob with a glint sweep so the splash reads as a lit
+    product mark instead of a flat glyph. Honours reduced motion by holding
+    the rest pose.
     """
 
     def __init__(
@@ -353,7 +383,8 @@ class CrystalMark(QWidget):
 
     def _tick(self) -> None:
         self._phase = self._clock.elapsed() / 1000.0
-        self.update()
+        if decorative_update(self):
+            self.update()
 
     def _aurora(self) -> tuple[str, str, str]:
         colors = self._tokens.get("aurora")

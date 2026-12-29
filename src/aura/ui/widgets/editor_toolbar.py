@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 
+from aura.ui.motion import decorative_update
 from aura.ui.qt import (
     QColor,
     QElapsedTimer,
@@ -69,7 +70,8 @@ class _Beacon(QWidget):
 
     def _tick(self) -> None:
         self._phase = self._clock.elapsed() / 1000.0
-        self.update()
+        if decorative_update(self):
+            self.update()
 
     def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
         super().showEvent(event)
@@ -235,9 +237,6 @@ class EditorToolbar(QFrame):
             self._path_label.text() if not self._path_label.isHidden() else "",
             self._badge.text() if not self._badge.isHidden() else "",
         )
-
-    def set_label(self, text: str) -> None:
-        self.breadcrumb_spacer.setText(text)
 
     # -- action groups --------------------------------------------------
     def add_group(self) -> QFrame:

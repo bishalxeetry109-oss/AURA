@@ -37,6 +37,17 @@ _CACHE_LIMIT = 6
 _SPRITES: dict[tuple[str, str], QPixmap] = {}
 _ROOM_CACHE: dict[tuple[str, int, int, int], QPixmap] = {}
 _ROOM_OVERSCAN = 1.07
+# The live ambient frame is expensive to paint (glows, lattice, glass panes,
+# ribbons) while it only changes a few times a second. Cache the last rendered
+# frame per surface and blit it for repeated paint events.
+_FRAME_CACHE: dict[tuple, tuple[int, QPixmap]] = {}
+_FRAME_CACHE_LIMIT = 2
+_FRAME_INTERVAL = 0.40
+# The live layer is soft glows and slow drift; rasterizing it at full desktop
+# resolution costs 60-100 ms per frame on CPU-backed Windows laptops. Render it
+# into a capped-size pixmap and let the blit upscale it, which cuts the pixel
+# work by 3-4x with no visible difference at this softness.
+_FRAME_MAX_DIM = 960
 
 # fx, fy, radius (fraction of the long side), rise per second, phase offset,
 # aurora colour index. Deterministic so the drift is repeatable across frames.
@@ -66,6 +77,7 @@ def clear_ambient_cache() -> None:
     _CACHE.clear()
     _SPRITES.clear()
     _ROOM_CACHE.clear()
+    _FRAME_CACHE.clear()
 
 
 def _grid_tile(color: QColor, logical: int = 24) -> QPixmap:
@@ -725,8 +737,36 @@ def paint_ambient(
         return False
     device = painter.device()
     dpr = float(device.devicePixelRatioF()) if device is not None else 1.0
-    painter.drawPixmap(rect.topLeft(), ambient_pixmap(rect.width(), rect.height(), theme, dpr))
-    _paint_room_plate(painter, rect, theme, phase=phase, parallax=parallax, intensity=intensity)
-    if phase is not None:
-        _paint_live_aurora(painter, rect, theme, float(phase), parallax, intensity)
+    if phase is None:
+        painter.drawPixmap(rect.topLeft(), ambient_pixmap(rect.width(), rect.height(), theme, dpr))
+        _paint_room_plate(painter, rect, theme, phase=None, parallax=parallax, intensity=intensity)
+        return True
+    seconds = float(phase)
+    px = round(max(-1.0, min(1.0, float(parallax[0]))) * 12.0) / 12.0
+    py = round(max(-1.0, min(1.0, float(parallax[1]))) * 12.0) / 12.0
+    bucket = int(max(0.0, seconds) / _FRAME_INTERVAL)
+    key = (rect.width(), rect.height(), theme, round(dpr, 3), round(float(intensity), 2), px, py)
+    cached = _FRAME_CACHE.get(key)
+    if cached is not None and cached[0] == bucket:
+        painter.drawPixmap(rect.topLeft(), cached[1])
+        return True
+    physical = max(rect.width() * dpr, rect.height() * dpr)
+    scale = min(1.0, _FRAME_MAX_DIM / physical) if physical > 0 else 1.0
+    pixmap = QPixmap(
+        max(1, int(round(rect.width() * dpr * scale))),
+        max(1, int(round(rect.height() * dpr * scale))),
+    )
+    pixmap.setDevicePixelRatio(dpr * scale)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    frame_painter = QPainter(pixmap)
+    local = QRect(0, 0, rect.width(), rect.height())
+    frame_painter.drawPixmap(0, 0, ambient_pixmap(rect.width(), rect.height(), theme, dpr))
+    _paint_room_plate(frame_painter, local, theme, phase=seconds, parallax=(px, py), intensity=intensity)
+    _paint_live_aurora(frame_painter, local, theme, seconds, (px, py), intensity)
+    frame_painter.end()
+    if len(_FRAME_CACHE) >= _FRAME_CACHE_LIMIT:
+        _FRAME_CACHE.pop(next(iter(_FRAME_CACHE)))
+    _FRAME_CACHE[key] = (bucket, pixmap)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    painter.drawPixmap(rect.topLeft(), pixmap)
     return True

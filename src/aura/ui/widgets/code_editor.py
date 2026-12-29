@@ -74,7 +74,12 @@ from aura.ui.widgets.code_editor_inline import (
     _monaco_language,
     _preserve_case,
 )
-from aura.ui.widgets.code_editor_workers import _CompletionWorker, _HoverWorker, _LineNumberArea
+from aura.ui.widgets.code_editor_workers import (
+    _CompletionWorker,
+    _GitBaselineWorker,
+    _HoverWorker,
+    _LineNumberArea,
+)
 from aura.ui.widgets.code_minimap import CodeMinimap
 from aura.ui.widgets.file_icons import file_icon, ui_icon
 from aura.ui.widgets.monaco_editor import MonacoEditorWidget, monaco_available, monaco_status
@@ -90,6 +95,9 @@ except Exception:  # pragma: no cover - PyQt6 fallback
 from aura.ui.widgets.highlighter import HAVE_PYGMENTS, PygmentsHighlighter
 
 MAX_HIGHLIGHT_BYTES = 2_000_000
+
+
+_GIT_WORKERS: set[_GitBaselineWorker] = set()
 
 
 class CodeEditorWidget(QPlainTextEdit):
@@ -361,6 +369,7 @@ class CodeEditorWidget(QPlainTextEdit):
         over the app-level QSS font-size."""
         self._font_size = size
         self.apply_theme(self._tokens)
+        self._update_gutter_width(0)
 
     # -- gutter --------------------------------------------------------
     def line_number_area_size(self):
@@ -379,15 +388,17 @@ class CodeEditorWidget(QPlainTextEdit):
             self._gutter.update()
 
     def _update_gutter_width(self, _count: int) -> None:
-        self.setViewportMargins(self.line_number_area_size().width(), 0, 0, 0)
+        width = self.line_number_area_size().width()
+        if width == getattr(self, "_gutter_width_px", -1):
+            return
+        self._gutter_width_px = width
+        self.setViewportMargins(width, 0, 0, 0)
 
     def _on_update_request(self, rect, dy: int) -> None:
         if dy:
             self._gutter.scroll(0, dy)
         else:
             self._gutter.update(0, rect.y(), self._gutter.width(), rect.height())
-        if rect.contains(self.viewport().rect()):
-            self._update_gutter_width(0)
 
     def resizeEvent(self, event):  # noqa: N802
         super().resizeEvent(event)
@@ -677,12 +688,15 @@ class CodeEditorWidget(QPlainTextEdit):
         color.setAlpha(135)
         pattern = re.compile(rf"(?<![A-Za-z0-9_$]){re.escape(word)}(?![A-Za-z0-9_$])")
         offset = self.contentOffset()
+        viewport_h = self.viewport().height()
         block = self.firstVisibleBlock()
         count = 0
         while block.isValid() and count < 500:
             top = round(self.blockBoundingGeometry(block).translated(offset).top())
+            if top > viewport_h * 2:
+                break
             bottom = top + round(self.blockBoundingRect(block).height())
-            if block.isVisible() and top >= -self.viewport().height() and bottom <= self.viewport().height() * 2:
+            if block.isVisible() and top >= -viewport_h and bottom <= viewport_h * 2:
                 text = block.text()
                 if word in text:
                     for match in pattern.finditer(text):
@@ -2202,6 +2216,8 @@ class CodeEditor(QWidget):
             "endColumn": 1,
             "text": "",
         }
+        self._symbol_cache_key: tuple | None = None
+        self._symbol_cache: list[Any] = []
         self._pending_ai_edits: list[dict[str, Any]] = []
         self._completion_settings = {
             "enabled": True,
@@ -2227,6 +2243,7 @@ class CodeEditor(QWidget):
         self._hover_timer.timeout.connect(self._request_lsp_hover)
         self._git_baseline: str | None = None
         self._git_baseline_path = ""
+        self._git_worker: _GitBaselineWorker | None = None
         self._git_gutter_timer = QTimer(self)
         self._git_gutter_timer.setSingleShot(True)
         self._git_gutter_timer.setInterval(350)
@@ -2447,29 +2464,6 @@ class CodeEditor(QWidget):
         self._inline_prompt.hide()
         self.inline_edit_requested.emit(instruction, self._inline_old or "")
 
-    def show_inline_diff(self, new_text: str) -> None:
-        """Show the in-place unified diff for the pending AI edit."""
-        import difflib
-
-        self._ensure_inline_widgets()
-        self._inline_new = new_text
-        old_lines = (self._inline_old or "").splitlines() or [""]
-        new_lines = (new_text or "").splitlines() or [""]
-        diff = chr(10).join(
-            difflib.unified_diff(
-                old_lines, new_lines, fromfile="current", tofile="ai edit", lineterm=""
-            )
-        )
-        if not diff.strip():
-            self._dismiss_inline()
-            return
-        preview = self._inline_preview
-        preview.set_diff(diff)
-        preview.resize(max(self.width() - 24, 320), preview.sizeHint().height())
-        preview.move(12, self.editor.y() + 6)
-        preview.show()
-        preview.raise_()
-
     def _accept_inline_edit(self) -> None:
         if self.engine_name() == "monaco":
             selection = getattr(self, "_inline_selection", None) or {}
@@ -2540,7 +2534,7 @@ class CodeEditor(QWidget):
         self._root_layout = layout
 
         self.breadcrumb = _BreadcrumbBar(self)
-        self.breadcrumb.set_symbol_provider(self._breadcrumb_symbols)
+        self.breadcrumb.set_symbol_provider(self._breadcrumb_bar_symbols)
         self.breadcrumb.symbol_activated.connect(self.goto_line)
         self.breadcrumb.directory_clicked.connect(self._show_breadcrumb_directory)
         layout.addWidget(self.breadcrumb)
@@ -2841,7 +2835,7 @@ class CodeEditor(QWidget):
             if event.key() == Qt.Key.Key_Escape:
                 bar = getattr(self, "find_bar", None)
                 if bar is not None:
-                    bar.setVisible(False)
+                    self._hide_find_bar()
                 self.editor.setFocus()
                 return True
             if (
@@ -2938,7 +2932,7 @@ class CodeEditor(QWidget):
         if not close_icon.isNull():
             close_btn.setIcon(close_icon)
             close_btn.setIconSize(QSize(14, 14))
-        close_btn.clicked.connect(lambda: self.find_bar.setVisible(False))
+        close_btn.clicked.connect(self._hide_find_bar)
 
         for w in (
             self.find_edit,
@@ -2989,13 +2983,25 @@ class CodeEditor(QWidget):
         except re.error:
             return None
 
+    def _show_find_bar(self) -> None:
+        self.find_bar.setVisible(True)
+        from aura.ui.motion import fade_in
+
+        fade_in(self.find_bar, 140)
+
+    def _hide_find_bar(self) -> None:
+        self.find_bar.setVisible(False)
+
     # -- public API ----------------------------------------------------
     def toggle_find(self) -> None:
         if self.engine_name() == "monaco" and self._monaco is not None:
             self._monaco.run_action("actions.find")
             return
         visible = not self.find_bar.isVisible()
-        self.find_bar.setVisible(visible)
+        if visible:
+            self._show_find_bar()
+        else:
+            self._hide_find_bar()
         if visible:
             cursor = self.editor.textCursor()
             if cursor.hasSelection():
@@ -3008,7 +3014,7 @@ class CodeEditor(QWidget):
         if self.engine_name() == "monaco" and self._monaco is not None:
             self._monaco.run_action("editor.action.startFindReplaceAction")
             return
-        self.find_bar.setVisible(True)
+        self._show_find_bar()
         cursor = self.editor.textCursor()
         if cursor.hasSelection():
             self.find_edit.setText(cursor.selectedText())
@@ -3199,6 +3205,15 @@ class CodeEditor(QWidget):
         self._eol = "\r\n" if "\r\n" in text else "\n"
         text = text.replace("\r\n", "\n")
         self._text_cache = text
+        # Detach the highlighter while replacing the document text, then
+        # reattach once with the final lexer. Otherwise Qt highlights the whole
+        # file against the old language and set_path highlights it again.
+        highlighter = self._highlighter
+        if highlighter is not None:
+            wanted_path = path if size <= MAX_HIGHLIGHT_BYTES else None
+            if getattr(highlighter, "_path", None) != wanted_path:
+                highlighter.set_path(wanted_path, rehighlight=False)
+            highlighter.setDocument(None)
         if self._should_use_monaco():
             monaco = self._ensure_monaco()
             if monaco is not None:
@@ -3207,8 +3222,8 @@ class CodeEditor(QWidget):
                 self.editor.setPlainText(text)
         else:
             self.editor.setPlainText(text)
-        if self._highlighter is not None:
-            self._highlighter.set_path(path if size <= MAX_HIGHLIGHT_BYTES else None)
+        if highlighter is not None:
+            highlighter.setDocument(self.editor.document())
         self._dirty = False
         self.editor.document().setModified(False)
         # Monaco starts language servers lazily on the first editor request so
@@ -3253,19 +3268,37 @@ class CodeEditor(QWidget):
         self.refresh_git_gutter()
 
     # -- git gutter markers ------------------------------------------------
-    def refresh_git_gutter(self) -> None:
+    def refresh_git_gutter(self, *, asynchronous: bool = True) -> None:
+        """Refresh gutter diff markers without blocking file opens on git.
+
+        The baseline lookup spawns ``git`` subprocesses, so it runs on a
+        background thread by default; the markers appear as soon as it
+        finishes. Pass ``asynchronous=False`` only in synchronous contexts.
+        """
         path = self.path or ""
         if not path or not Path(path).is_file():
-            self._git_baseline = None
-            self._git_baseline_path = ""
-            self.editor.set_git_diff({})
+            self._apply_git_baseline(path, False, "")
             return
-        try:
-            from aura.core.git_gutter import git_original_for_file
+        if not asynchronous:
+            try:
+                from aura.core.git_gutter import git_original_for_file
 
-            inside, original = git_original_for_file(path, self._workspace_root)
-        except Exception:
-            inside, original = False, ""
+                inside, original = git_original_for_file(path, self._workspace_root)
+            except Exception:
+                inside, original = False, ""
+            self._apply_git_baseline(path, inside, original)
+            return
+        worker = _GitBaselineWorker(path, self._workspace_root)
+        worker.done.connect(self._apply_git_baseline)
+        worker.finished.connect(lambda: _GIT_WORKERS.discard(worker))
+        worker.finished.connect(worker.deleteLater)
+        _GIT_WORKERS.add(worker)
+        self._git_worker = worker
+        worker.start()
+
+    def _apply_git_baseline(self, path: str, inside: bool, original: str) -> None:
+        if path != (self.path or ""):
+            return
         self._git_baseline = original if inside else None
         self._git_baseline_path = path if inside else ""
         self._update_git_markers()
@@ -3288,9 +3321,28 @@ class CodeEditor(QWidget):
         if bar is not None:
             bar.set_path(self.path or "", self._workspace_root)
 
-    def _breadcrumb_symbols(self) -> list[tuple[str, int, str]]:
+    def outline_symbols(self, *, allow_stale: bool = False) -> list[Any]:
+        """Cached symbol outline for breadcrumbs and the Outline panel.
+
+        Parsing runs on the full module, so the cache is keyed by the
+        document revision (a cheap counter) and the breadcrumb tolerates the
+        last parsed list until the debounced outline refresh catches up.
+        """
         if not self.path:
             return []
+        try:
+            revision = int(self.editor.document().revision())
+        except Exception:
+            revision = -1
+        key = (self.path, revision)
+        if self._symbol_cache_key == key:
+            return list(self._symbol_cache)
+        if (
+            allow_stale
+            and self._symbol_cache
+            and getattr(self, "_symbol_cache_path", None) == self.path
+        ):
+            return list(self._symbol_cache)
         try:
             text = self.text()[:400_000]
         except Exception:
@@ -3301,7 +3353,20 @@ class CodeEditor(QWidget):
             symbols = extract_symbols(text, Path(self.path).name)
         except Exception:
             return []
-        return [(item.name, int(item.line_start), item.kind) for item in symbols[:200]]
+        result = list(symbols[:200])
+        self._symbol_cache_key = key
+        self._symbol_cache_path = self.path
+        self._symbol_cache = result
+        return list(result)
+
+    def _breadcrumb_symbols(self, *, allow_stale: bool = False) -> list[tuple[str, int, str]]:
+        return [
+            (item.name, int(item.line_start), item.kind)
+            for item in self.outline_symbols(allow_stale=allow_stale)
+        ]
+
+    def _breadcrumb_bar_symbols(self) -> list[tuple[str, int, str]]:
+        return self._breadcrumb_symbols(allow_stale=True)
 
     def show_symbol_menu(self) -> None:
         bar = getattr(self, "breadcrumb", None)
@@ -3736,23 +3801,6 @@ class CodeEditor(QWidget):
             )
         return rows
 
-    def show_hover(self, line: int, column: int) -> str | None:
-        """Send textDocument/hover and return the plain-text contents, or None."""
-        if self._lsp_client is None or not self.path:
-            return None
-        try:
-            result = self._lsp_client.hover(self.path, line, column, timeout=5.0)
-        except Exception:
-            return None
-        if not result:
-            return None
-        contents = result.get("contents")
-        if isinstance(contents, str):
-            return contents
-        if isinstance(contents, dict):
-            return contents.get("value")
-        return None
-
     def save(self, path: str | None = None) -> str:
         target = path or self.path
         if not target:
@@ -3827,15 +3875,20 @@ class CodeEditor(QWidget):
         self.editor.setFocus()
 
     # -- settings ------------------------------------------------------
-    def set_font(self, family: str, size: int) -> None:
+    def set_font(self, family: str, size: int, *, rehighlight: bool = True) -> None:
         font = QFont(family, size)
         font.setStyleHint(QFont.StyleHint.Monospace)
         self.editor.setFont(font)
         self.editor.set_font_size(size)
         self.editor.setTabStopDistance(self.tab_width() * self.editor.fontMetrics().horizontalAdvance(" "))
         if self._highlighter is not None:
-            self._highlighter.set_font(font)
+            self._highlighter.set_font(font, rehighlight=rehighlight)
         self._send_editor_preferences()
+
+    def refresh_highlight(self) -> None:
+        """Run one full-document highlight after a batch of style changes."""
+        if self._highlighter is not None:
+            self._highlighter.rehighlight()
 
     def set_tab_width(self, width: int) -> None:
         self.editor.setTabStopDistance(width * self.editor.fontMetrics().horizontalAdvance(" "))
@@ -3879,10 +3932,13 @@ class CodeEditor(QWidget):
         "plaintext": None,
     }
 
-    def set_bracket_colorization(self, enabled: bool) -> None:
-        self._bracket_colorization = bool(enabled)
+    def set_bracket_colorization(self, enabled: bool, *, rehighlight: bool = True) -> None:
+        value = bool(enabled)
+        if value == self._bracket_colorization:
+            return
+        self._bracket_colorization = value
         if self._highlighter is not None:
-            self._highlighter.set_bracket_colors(self._bracket_colorization)
+            self._highlighter.set_bracket_colors(self._bracket_colorization, rehighlight=rehighlight)
 
     def bracket_colorization_enabled(self) -> bool:
         return self._bracket_colorization
@@ -4099,7 +4155,9 @@ class CodeEditor(QWidget):
             return
         if not self.editor.document().isModified():
             return
-        self._text_cache = self.editor.toPlainText()
+        # The cache is only a Monaco fallback; clearing it avoids copying the
+        # whole document on every keystroke in the native editor.
+        self._text_cache = ""
         self._dirty = True
         self.text_changed.emit()
         self._lsp_change_timer.start()

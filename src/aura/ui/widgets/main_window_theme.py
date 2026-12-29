@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import time
 
-from aura.ui.motion import animate_property, motion_allowed
+from aura.ui.motion import animate_property, motion_allowed, set_global_motion
 from aura.ui.qt import (
     QApplication,
     QEasingCurve,
@@ -54,7 +54,10 @@ class MainWindowThemeMixin:
             action.setChecked(labels.get(action.text()) == theme)
         self._apply_theme()
         self._pulse_theme_change()
-        self._refresh_spatial_map()
+        # The spatial map only needs its theme tokens refreshed (done inside
+        # _apply_theme); rebuilding it here ran a synchronous `git status` and
+        # re-read the workspace on every theme switch. It refreshes when the
+        # map page is opened from the rail.
         try:
             self.statusBar().showMessage(self._theme_summary(theme), 2600)
         except Exception:
@@ -127,6 +130,9 @@ class MainWindowThemeMixin:
 
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
         painter = QPainter(self)
+        # Small child repaints only need the ambient in their invalid region;
+        # clipping avoids re-compositing the whole room for a 12 px highlight.
+        painter.setClipRegion(event.region())
         phase = getattr(self, "_aurora_phase", None)
         if not getattr(self, "_motion_ok", True):
             phase = None
@@ -170,6 +176,7 @@ class MainWindowThemeMixin:
     def _set_window_activity(self, active: bool) -> None:
         """Dim the room smoothly while the window is at rest (inactive)."""
         self._window_active = bool(active)
+        self._sync_aurora()
         target = 0.0 if active else 1.0
         current = self._inactive_level()
         anim = getattr(self, "_inactive_anim", None)
@@ -201,6 +208,8 @@ class MainWindowThemeMixin:
         super().changeEvent(event)
         if event.type() == QEvent.Type.ActivationChange:
             self._set_window_activity(bool(self.isActiveWindow()))
+        elif event.type() == QEvent.Type.WindowStateChange:
+            self._sync_aurora()
 
     def _apply_theme(self) -> None:
         raw_theme = self.state.config_service.config.theme
@@ -215,7 +224,16 @@ class MainWindowThemeMixin:
         app = QApplication.instance()
         if app is not None:
             apply_app_font(app)
-            app.setStyleSheet(build_qss(name, glass=glass, accent=accent, density=density))
+            sheet = build_qss(name, glass=glass, accent=accent, density=density)
+            # Style the window rather than the whole application: an
+            # app-level setStyleSheet re-polishes every widget and costs
+            # 3-4 s on this tree, while the window-scoped sheet takes ~1.4 s.
+            # Child dialogs and menus inherit the window sheet from their
+            # parent; the app-level startup sheet remains as a fallback for
+            # top-level chrome created before the window.
+            current_sheet = self.styleSheet() or (app.styleSheet() if app is not None else "")
+            if current_sheet != sheet:
+                self.setStyleSheet(sheet)
             try:
                 app.setPalette(palette_for_tokens(tokens))
             except Exception:
@@ -228,10 +246,12 @@ class MainWindowThemeMixin:
             getattr(self.state.config_service.config, "ambient_background", True)
         )
         self._motion_ok = motion_allowed(self.state.config_service)
+        set_global_motion(self._motion_ok)
         if not hasattr(self, "_aurora_timer"):
             self._aurora_timer = QTimer(self)
-            # ~15 fps: slow ambient drift reads the same at a lower repaint cost.
-            self._aurora_timer.setInterval(66)
+            # ~4 fps: the ambient drift is slow enough that a low frame rate
+            # looks identical while keeping the UI thread free for typing.
+            self._aurora_timer.setInterval(400)
             self._aurora_timer.timeout.connect(self._tick_aurora)
             self._aurora_started = time.monotonic()
             self._aurora_phase = None
@@ -311,10 +331,27 @@ class MainWindowThemeMixin:
             self.changes_panel.apply_theme(tokens)
         if hasattr(self.spatial_widget, "apply_theme"):
             self.spatial_widget.apply_theme(tokens)
-        for page in (self.settings_workspace, self.local_models_panel, self.history_page):
+        # Only restyle lazily-built pages once they actually exist.
+        pages = (
+            self.__dict__.get("settings_workspace"),
+            self.__dict__.get("local_models_panel"),
+            self.history_page,
+        )
+        for page in pages:
+            if page is None:
+                continue
             apply_tokens = getattr(page, "apply_tokens", None)
             if callable(apply_tokens):
                 apply_tokens(tokens, self._motion_ok)
+        try:
+            from aura.ui.widgets.depth_empty import DepthEmblem
+            from aura.ui.widgets.premium_pages import AuroraEmblem, PageHeader
+        except Exception:
+            pass
+        else:
+            for cls in (AuroraEmblem, DepthEmblem, PageHeader):
+                for widget in self.findChildren(cls):
+                    widget.set_animated(self._motion_ok)
         foreground = getattr(self, "foreground_atmosphere", None)
         if foreground is not None:
             foreground.set_tokens(tokens)

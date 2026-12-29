@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from aura.ui.motion import decorative_update
 from aura.ui.qt import (
     QBrush,
     QColor,
@@ -137,7 +138,8 @@ class AuroraEmblem(QWidget):
 
     def _tick(self) -> None:
         self._phase = self._clock.elapsed() / 1000.0
-        self.update()
+        if decorative_update(self):
+            self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
         painter = QPainter(self)
@@ -290,10 +292,6 @@ class GradientTextLabel(QLabel):
         self._tokens = dict(tokens or active_tokens())
         self.update()
 
-    def set_glow(self, color: QColor | None) -> None:
-        self._glow = QColor(color) if color is not None else QColor(255, 255, 255, 0)
-        self.update()
-
     def set_animated(self, on: bool) -> None:
         """Let a slow specular highlight drift across the gradient fill."""
         self._animated = bool(on)
@@ -306,7 +304,8 @@ class GradientTextLabel(QLabel):
 
     def _tick_shimmer(self) -> None:
         self._phase += 0.09
-        self.update()
+        if decorative_update(self):
+            self.update()
 
     def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
         super().showEvent(event)
@@ -474,10 +473,6 @@ class DepthButton(QPushButton):
         self.pressed.connect(lambda: self._animate_press(1.0))
         self.released.connect(lambda: self._animate_press(0.0))
 
-    def set_variant(self, variant: str) -> None:
-        self._variant = "primary" if variant == "primary" else "secondary"
-        self.update()
-
     def set_pulse(self, on: bool) -> None:
         """Slowly glow the button to invite the primary action."""
         on = bool(on)
@@ -493,7 +488,8 @@ class DepthButton(QPushButton):
 
     def _tick_pulse(self) -> None:
         self._phase += 0.12
-        self.update()
+        if decorative_update(self):
+            self.update()
 
     def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
         super().showEvent(event)
@@ -786,9 +782,6 @@ class PageHeader(QWidget):
         self.subtitle_label.setText(text)
         self.subtitle_label.setVisible(bool(text))
 
-    def set_icon(self, icon_name: str) -> None:
-        self.emblem.set_icon_name(icon_name)
-
     def apply_tokens(self, tokens: dict[str, Any] | None, animated: bool | None = None) -> None:
         self._tokens = dict(tokens or active_tokens())
         self.title_label.set_tokens(self._tokens)
@@ -834,7 +827,8 @@ class PageHeader(QWidget):
 
     def _tick(self) -> None:
         self._phase = self._clock.elapsed() / 1000.0
-        self.update()
+        if decorative_update(self):
+            self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
         painter = QPainter(self)

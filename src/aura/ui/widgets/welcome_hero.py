@@ -11,6 +11,7 @@ import math
 from pathlib import Path
 
 from aura.branding import APP_DISPLAY_NAME
+from aura.ui.motion import decorative_update
 from aura.ui.qt import (
     QBrush,
     QColor,
@@ -25,6 +26,7 @@ from aura.ui.qt import (
     QPainter,
     QPainterPath,
     QPen,
+    QPixmap,
     QPointF,
     QPolygonF,
     QRadialGradient,
@@ -43,7 +45,10 @@ from aura.ui.widgets.file_icons import file_icon, ui_icon
 from aura.ui.widgets.kali_mark import paint_kali_mark
 
 _TITLE_METRICS_CACHE: dict[str, tuple[int, int]] = {}
-_ORBIT_PERIOD_MS = 33
+_ORBIT_PERIOD_MS = 66
+_WASH_INTERVAL_MS = 400
+# Floating shards drift slowly; redraw their cached bitmap a few times a second.
+_SHARD_REFRESH_S = 0.40
 
 # Floating glass shards: fx, fy, size, base angle, phase offset, aurora index.
 _SHARDS: tuple[tuple[float, float, float, float, float, int], ...] = (
@@ -130,7 +135,8 @@ class AuroraOrb(QWidget):
 
     def _tick(self) -> None:
         self._phase = self._clock.elapsed() / 1000.0
-        self.update()
+        if decorative_update(self):
+            self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
         painter = QPainter(self)
@@ -249,7 +255,8 @@ class GradientTitle(QWidget):
 
     def _tick_title(self) -> None:
         self._phase = self._clock.elapsed() / 1000.0
-        self.update()
+        if decorative_update(self):
+            self.update()
 
     def set_parallax(self, x: float, y: float) -> None:
         """Nudge the title with the pointer for depth (a few logical pixels)."""
@@ -761,10 +768,12 @@ class WelcomeHero(QWidget):
         self._clock = QElapsedTimer()
         self._clock.start()
         self._wash_timer = QTimer(self)
-        self._wash_timer.setInterval(50)
+        self._wash_timer.setInterval(_WASH_INTERVAL_MS)
         self._wash_timer.timeout.connect(self._tick_wash)
         self._parallax = (0.0, 0.0)
         self._parallax_target = (0.0, 0.0)
+        self._shard_pixmap: QPixmap | None = None
+        self._shard_key: tuple | None = None
         self.setMouseTracking(True)
 
         lay = QVBoxLayout(self)
@@ -929,10 +938,15 @@ class WelcomeHero(QWidget):
             chip.set_tokens(self._tokens)
         for chip in getattr(self, "_session_chips", []):
             chip.set_tokens(self._tokens)
+        self._shard_key = None
         self.update()
 
     def set_recents(self, paths: list[str]) -> None:
         """Show up to four recently opened files as glass chips (hidden when empty)."""
+        wanted = [str(raw or "") for raw in (paths or [])]
+        if getattr(self, "_recents_applied", None) == wanted:
+            return
+        self._recents_applied = wanted
         for chip in getattr(self, "_recent_chips", []):
             chip.setParent(None)
             chip.deleteLater()
@@ -953,6 +967,10 @@ class WelcomeHero(QWidget):
 
     def set_recent_sessions(self, sessions: list[tuple[str, str]]) -> None:
         """Show up to four recent chats as glass chips (hidden when empty)."""
+        wanted = list(sessions or [])
+        if getattr(self, "_sessions_applied", None) == wanted:
+            return
+        self._sessions_applied = wanted
         for chip in getattr(self, "_session_chips", []):
             chip.setParent(None)
             chip.deleteLater()
@@ -1059,7 +1077,31 @@ class WelcomeHero(QWidget):
         self._parallax = (px, py)
         self.orb.set_parallax(px, py)
         self.title.set_parallax(px, py)
-        self.update()
+        if decorative_update(self, 0.10):
+            self.update()
+
+    def _paint_shard_layer(self, painter: QPainter) -> None:
+        """Blit the floating shards from a bitmap refreshed a few times a second."""
+        width, height = self.width(), self.height()
+        if width < 560 or height < 420:
+            self._paint_shards(painter, self._phase)
+            self._paint_crystal(painter, self._phase)
+            return
+        device = painter.device()
+        dpr = float(device.devicePixelRatioF()) if device is not None else 1.0
+        bucket = int(max(0.0, self._phase) / _SHARD_REFRESH_S)
+        key = (width, height, round(dpr, 3), bucket, self._theme_name)
+        if self._shard_pixmap is None or self._shard_key != key:
+            pixmap = QPixmap(max(1, int(width * dpr)), max(1, int(height * dpr)))
+            pixmap.setDevicePixelRatio(dpr)
+            pixmap.fill(Qt.GlobalColor.transparent)
+            layer_painter = QPainter(pixmap)
+            self._paint_shards(layer_painter, self._phase)
+            self._paint_crystal(layer_painter, self._phase)
+            layer_painter.end()
+            self._shard_pixmap = pixmap
+            self._shard_key = key
+        painter.drawPixmap(0, 0, self._shard_pixmap)
 
     def _paint_shards(self, painter: QPainter, phase: float) -> None:
         """Floating 3D glass shards around the hero (skipped on narrow editors)."""
@@ -1185,8 +1227,7 @@ class WelcomeHero(QWidget):
                 intensity=self._depth_scale,
             )
             if self._animated:
-                self._paint_shards(painter, self._phase)
-                self._paint_crystal(painter, self._phase)
+                self._paint_shard_layer(painter)
         else:
             flat = str(self._tokens.get("editor_bg") or self._tokens.get("bg") or "#121316")
             painter.fillRect(self.rect(), QColor(flat))

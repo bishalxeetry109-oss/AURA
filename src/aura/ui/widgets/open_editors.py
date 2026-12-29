@@ -94,6 +94,14 @@ class _OpenEditorRow(QWidget):
         self.close_button.clicked.connect(lambda: self.close_requested.emit(self._tab_index))
         lay.addWidget(self.close_button)
 
+    def set_active(self, active: bool) -> None:
+        active = bool(active)
+        if active == self._active:
+            return
+        self._active = active
+        self.setProperty("active", "true" if active else "false")
+        self.update()
+
     def _on_hover_value(self, value) -> None:
         self._hover = float(value)
         self.update()
@@ -242,8 +250,19 @@ class OpenEditorsView(QWidget):
         """Populate from ``(tab_index, path, dirty, active)`` tuples."""
         if entries == self._entries:
             return
+        simple = [(tab_index, path, dirty) for tab_index, path, dirty, _active in entries]
+        previous_simple = [
+            (tab_index, path, dirty) for tab_index, path, dirty, _active in self._entries
+        ]
+        # Switching tabs only changes the active flag: update rows in place
+        # instead of rebuilding every row widget on each tab switch.
+        if simple == previous_simple and len(getattr(self, "_rows", ())) == len(entries):
+            self._entries = list(entries)
+            self._apply_active_rows(entries)
+            return
         self._entries = list(entries)
         self.list.clear()
+        self._rows: list[tuple[QListWidgetItem, _OpenEditorRow]] = []
         self._sync_list_height()
         for tab_index, path, dirty, active in self._entries:
             item = QListWidgetItem()
@@ -254,10 +273,18 @@ class OpenEditorsView(QWidget):
             item.setSizeHint(QSize(0, 24))
             self.list.addItem(item)
             self.list.setItemWidget(item, row)
+            self._rows.append((item, row))
             if active:
                 self.list.setCurrentItem(item)
         self.setVisible(bool(self._entries))
         self._refresh_header()
+
+    def _apply_active_rows(self, entries: list[tuple[int, str, bool, bool]]) -> None:
+        for (item, row), entry in zip(getattr(self, "_rows", ()), entries, strict=False):
+            active = bool(entry[3])
+            row.set_active(active)
+            if active:
+                self.list.setCurrentItem(item)
 
     def _sync_list_height(self) -> None:
         """Hug the list height to its rows (VS Code caps at six visible)."""

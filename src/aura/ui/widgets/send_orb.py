@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 import time
 
+from aura.ui.motion import decorative_update
 from aura.ui.qt import (
     QColor,
     QEasingCurve,
@@ -47,6 +48,8 @@ class DepthSendButton(QPushButton):
     def __init__(self, parent=None, tokens: dict | None = None, size: int = 32) -> None:
         super().__init__(parent)
         self.setObjectName("kali-btn-send")
+        self.setAccessibleName("Send message")
+        self.setAccessibleDescription("Send the current prompt to the agent")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFixedSize(size, size)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -122,7 +125,8 @@ class DepthSendButton(QPushButton):
 
     def _tick(self) -> None:
         self._phase = time.monotonic() - self._started
-        self.update()
+        if decorative_update(self):
+            self.update()
 
     def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
         super().showEvent(event)

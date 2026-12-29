@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from aura.ui.motion import motion_allowed
+from aura.ui.motion import decorative_update, motion_allowed
 from aura.ui.qt import (
     QBrush,
     QColor,
@@ -31,7 +31,6 @@ from aura.ui.qt import (
     QWidget,
 )
 from aura.ui.theme.tokens import active_tokens
-from aura.ui.widgets.art_assets import CRYSTAL_PRISM, art_pixmap, paint_centered_pixmap
 from aura.ui.widgets.file_icons import ui_icon
 
 _DEFAULT_AURORA = ("#4d6bff", "#8b5cf6", "#22d3ee")
@@ -94,8 +93,16 @@ class DepthEmblem(QWidget):
         self._timer.stop()
 
     def _tick(self) -> None:
+        # The user can flip "Reduce motion" while a surface is already on
+        # screen, so re-check instead of trusting the value read at build time.
+        if not motion_allowed():
+            self._timer.stop()
+            self._phase = 0.0
+            self.update()
+            return
         self._phase = self._clock.elapsed() / 1000.0
-        self.update()
+        if decorative_update(self):
+            self.update()
 
     def set_icon_name(self, icon_name: str) -> None:
         if icon_name != self._icon_name:
@@ -162,24 +169,6 @@ class DepthEmblem(QWidget):
         painter.setPen(QPen(QColor(255, 255, 255, 118 if not light else 180), 1.0))
         painter.drawPolygon(front)
 
-        prism = art_pixmap(CRYSTAL_PRISM)
-        if not prism.isNull():
-            painter.save()
-            clip = QPainterPath()
-            clip.addPolygon(front)
-            clip.closeSubpath()
-            painter.setClipPath(clip)
-            paint_centered_pixmap(
-                painter,
-                cx,
-                cy,
-                r * 2.6,
-                prism,
-                rotation=-8.0,
-                opacity=0.58 if not light else 0.48,
-            )
-            painter.restore()
-
         # Top-left facet catches the room light.
         facet = QPolygonF([top, left, QPointF(cx, cy)])
         facet_fill = QLinearGradient(top, QPointF(cx, cy))
@@ -205,6 +194,9 @@ class DepthEmblem(QWidget):
             sheet.setColorAt(0.0, QColor(255, 255, 255, 0))
             sheet.setColorAt(0.5, QColor(255, 255, 255, 54))
             sheet.setColorAt(1.0, QColor(255, 255, 255, 0))
+            clip = QPainterPath()
+            clip.addPolygon(front)
+            clip.closeSubpath()
             painter.save()
             painter.setClipPath(clip)
             painter.setPen(Qt.PenStyle.NoPen)

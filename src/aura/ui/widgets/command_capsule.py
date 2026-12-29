@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 import time
 
+from aura.ui.motion import decorative_update
 from aura.ui.qt import (
     QColor,
     QEasingCurve,
@@ -129,7 +130,8 @@ class CommandCapsule(QToolButton):
 
     def _tick(self) -> None:
         self._phase = time.monotonic() - self._started
-        self.update()
+        if decorative_update(self):
+            self.update()
 
     def enterEvent(self, event) -> None:  # noqa: N802 (Qt API)
         super().enterEvent(event)
