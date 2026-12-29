@@ -124,17 +124,8 @@ class _PaletteRow(QWidget):
         self._hover = 0.0
         self._sheen: float | None = None
         self.setObjectName("paletteRow")
-        self._hover_anim = QVariantAnimation(self)
-        self._hover_anim.setDuration(150)
-        self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._hover_anim.valueChanged.connect(self._on_hover_value)
-        self._sheen_anim = QVariantAnimation(self)
-        self._sheen_anim.setDuration(380)
-        self._sheen_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._sheen_anim.setStartValue(0.0)
-        self._sheen_anim.setEndValue(1.0)
-        self._sheen_anim.valueChanged.connect(self._on_sheen_value)
-        self._sheen_anim.finished.connect(self._clear_sheen)
+        self._hover_anim: QVariantAnimation | None = None
+        self._sheen_anim: QVariantAnimation | None = None
         lay = QHBoxLayout(self)
         lay.setContentsMargins(8, 4, 10, 4)
         lay.setSpacing(10)
@@ -191,26 +182,52 @@ class _PaletteRow(QWidget):
     def is_selected(self) -> bool:
         return self._selected
 
+    def _ensure_hover_anim(self) -> QVariantAnimation:
+        anim = self._hover_anim
+        if anim is None:
+            anim = QVariantAnimation(self)
+            anim.setDuration(150)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            anim.valueChanged.connect(self._on_hover_value)
+            self._hover_anim = anim
+        return anim
+
+    def _ensure_sheen_anim(self) -> QVariantAnimation:
+        anim = self._sheen_anim
+        if anim is None:
+            anim = QVariantAnimation(self)
+            anim.setDuration(380)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            anim.setStartValue(0.0)
+            anim.setEndValue(1.0)
+            anim.valueChanged.connect(self._on_sheen_value)
+            anim.finished.connect(self._clear_sheen)
+            self._sheen_anim = anim
+        return anim
+
     def pulse_sheen(self) -> None:
         """One short specular pass across the row when it takes the light."""
         if not motion_allowed():
             return
         self._sheen = 0.0
-        self._sheen_anim.stop()
-        self._sheen_anim.start()
+        anim = self._ensure_sheen_anim()
+        anim.stop()
+        anim.start()
 
     def is_sheening(self) -> bool:
         return self._sheen is not None
 
     def _animate_hover(self, target: float) -> None:
-        self._hover_anim.stop()
+        if self._hover_anim is not None:
+            self._hover_anim.stop()
         if not motion_allowed():
             self._hover = target
             self.update()
             return
-        self._hover_anim.setStartValue(self._hover)
-        self._hover_anim.setEndValue(target)
-        self._hover_anim.start()
+        anim = self._ensure_hover_anim()
+        anim.setStartValue(self._hover)
+        anim.setEndValue(target)
+        anim.start()
 
     def enterEvent(self, event) -> None:  # noqa: N802 (Qt API)
         self._animate_hover(1.0)
@@ -684,14 +701,6 @@ class _FloatingPalette(QDialog):
                 self.list.setCurrentRow(row)
                 return
 
-    def _move_current(self) -> None:
-        item = self.list.currentItem()
-        while item is not None and not (item.flags() & Qt.ItemFlag.ItemIsSelectable):
-            self.list.setCurrentRow(max(0, self.list.row(item) - 1))
-            item = self.list.currentItem()
-            if self.list.currentRow() <= 0:
-                break
-
 
 class CommandPalette(_FloatingPalette):
     """Modal fuzzy command palette (VS Code Ctrl+Shift+P)."""
@@ -736,7 +745,7 @@ class CommandPalette(_FloatingPalette):
                 symbols = self._symbol_provider(query) or []
             except Exception:
                 symbols = []
-            for label, detail, callback in symbols[:80]:
+            for label, detail, callback in symbols[:50]:
                 self._add_row(label, detail, icon_name="code", data=("symbol", callback, label))
             if not self.list.count():
                 self._add_header("No symbols found")
@@ -768,9 +777,13 @@ class CommandPalette(_FloatingPalette):
                         )
                         shown_recent += 1
                 self._add_header("all commands")
+                listed = 0
                 for _id, label, callback, icon in self._commands:
                     if label in shown_recent_labels:
                         continue
+                    if listed >= 60:
+                        break
+                    listed += 1
                     self._add_row(
                         label,
                         "command",
@@ -779,7 +792,9 @@ class CommandPalette(_FloatingPalette):
                         shortcut=self._command_shortcuts.get(_id, ""),
                     )
             else:
-                for _id, label, callback, icon in sorted(self._commands, key=lambda c: c[1].lower()):
+                for _id, label, callback, icon in sorted(
+                    self._commands, key=lambda c: c[1].lower()
+                )[:60]:
                     self._add_row(
                         label,
                         "command",
@@ -868,12 +883,15 @@ class QuickOpenDialog(_FloatingPalette):
     def _index_files(self) -> None:
         skip = {".git", "__pycache__", "node_modules", ".venv", "venv", "dist", "build"}
         self._files = []
+        self._file_entries: list[tuple[str, str, str]] = []
         if not self._root or not Path(self._root).is_dir():
             return
         for dirpath, dirs, files in os.walk(self._root):
             dirs[:] = [d for d in dirs if d not in skip]
             for f in files:
-                self._files.append(str(Path(dirpath) / f))
+                full = str(Path(dirpath) / f)
+                self._files.append(full)
+                self._file_entries.append((os.path.relpath(full, self._root), f, full))
 
     def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
         super().showEvent(event)
@@ -989,23 +1007,24 @@ class QuickOpenDialog(_FloatingPalette):
                         rel = os.path.relpath(path, self._root)
                         self._add_file_row(rel, path, line)
                 self._add_header("files")
-            for path in sorted(self._files):
+            listed = 0
+            for rel, _name, path in sorted(self._file_entries):
                 if path in self._recent_files:
                     continue
-                rel = os.path.relpath(path, self._root)
+                if listed >= 80:
+                    break
+                listed += 1
                 self._add_file_row(rel, path, line)
         else:
             scored = []
-            for path in self._files:
-                rel = os.path.relpath(path, self._root)
-                name = os.path.basename(rel)
+            for rel, name, path in self._file_entries:
                 path_score = _fuzzy_score(query, rel)
                 name_score = _fuzzy_score(query, name)
                 score = max(path_score, name_score + 20 if name_score else 0)
                 if score:
                     scored.append((score, rel, path))
             scored.sort(key=lambda row: (-row[0], row[1].lower()))
-            for _score, rel, path in scored[:80]:
+            for _score, rel, path in scored[:40]:
                 self._add_file_row(rel, path, line)
         self._select_first_selectable()
 
