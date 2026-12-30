@@ -400,8 +400,14 @@ seconds can still be won; Phases 5–8 protect those wins and remove unknowns.
   problem. Prompts were updated to explicitly ask the model to read/edit the
   file with its tools; a re-run then hit a host-load ACP `initialize` timeout,
   so it remains unverified.
-- Next step: re-run `scripts/bench_agent_grade.py` when the host is idle and
-  check the captured request's `tools` list before blaming the model.
+- `qwen2.5-coder:3b` also failed `fix_dedupe` (`tools=0`): it emitted raw
+  JSON tool-call text (`{"name": "read", ...}` / `{"name": "edit", ...}`)
+  as the assistant message instead of native tool calls.
+- Next step: treat this as a tool-calling integration gap to investigate
+  (why Kilo/Ollama does not turn these local models' JSON tool-call output
+  into native tool calls), not as a model-quality verdict. Re-run
+  `scripts/bench_agent_grade.py` when the host is idle and check the
+  captured request's `tools` list before blaming the model.
 
 ### Phase 7 — hardware acceleration spike (negative, 2026-12-30)
 
