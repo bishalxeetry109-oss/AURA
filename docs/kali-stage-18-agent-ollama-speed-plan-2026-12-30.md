@@ -358,3 +358,41 @@ seconds can still be won; Phases 5–8 protect those wins and remove unknowns.
 - Approval, native-change integrity, rollback, and workspace isolation stay as
   they are.
 - No code or config changes from this plan without a passing test gate.
+
+---
+
+## 9. Implementation status
+
+### Phase 1 — done (2026-12-30)
+
+- `src/aura/integrations/ollama_gateway.py`: loopback proxy for `/v1/*`,
+  re-pins runner context via `/api/ps` + `/api/generate`, injects streaming
+  usage, records per-turn TTFT/token telemetry.
+- Kilo config sync writes the gateway URL; shutdown stops the gateway.
+- Tests: `tests/unit/test_ollama_gateway.py`.
+
+### Phase 2 — done (negative result, 2026-12-30)
+
+- `scripts/bench_ollama.py` gained `--threads`, `--batch`, `--prompt-file`,
+  `--repeat`.
+- Sweep: `num_batch=512` (62.9 tok/s) is the best cell but matches the Ollama
+  default within noise; `num_thread=8` stalls on this host (default 4 is
+  correct). No runtime change made. Report:
+  `docs/kali-stage-19-cpu-tuning-2026-12-30.md`.
+
+### Phase 3 — attempted (2026-12-30, blocked on native tool calls)
+
+- Added `scripts/bench_agent_grade.py` (opt-in): four Stage 04 tasks
+  (`fix_dedupe`, `parse_semver`, `is_balanced`, `fix_binary_search`) run
+  through the real `KiloACPClient` → Kilo → Ollama path in a throwaway
+  workspace, auto-approving write/edit permissions there and grading the
+  result in a subprocess.
+- Live attempt on `fix_dedupe`:
+  - `qwen2.5-coder:1.5b`: `tools=0`, FAIL — replied with a fenced JSON block
+    asking for the `read` tool instead of a native tool call.
+  - `granite4.1:3b`: `tools=0`, FAIL — replied with clarifying prose.
+- Neither model emitted a Kilo native tool call in this bare-workspace ACP
+  session, so the harness could not grade the pipeline-quality question.
+  No default change; the model decision stays as Stage 16 (granite default).
+- Next step: find why native tool calls are not emitted in the bare harness
+  session (compare with the working app session setup) before re-running.
