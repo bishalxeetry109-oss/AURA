@@ -245,3 +245,39 @@ def test_gateway_stop_releases_server() -> None:
         assert gateway.v1_url == ""
     finally:
         upstream.stop()
+
+
+def test_gateway_counts_tool_rounds_and_tool_result_tokens() -> None:
+    upstream = _FakeOllama()
+    upstream.start()
+    gateway = OllamaInferenceGateway(upstream.url, context=8192)
+    gateway.start()
+    try:
+        user_turn = {
+            "model": "ollama/qwen2.5-coder:3b",
+            "messages": [{"role": "user", "content": "fix the bug"}],
+            "stream": True,
+        }
+        _post_json(gateway.v1_url + "/chat/completions", user_turn)
+        assert gateway.last_turn()["round"] == 1
+        assert gateway.last_turn()["tool_result_tokens_est"] == 0
+
+        tool_round = {
+            "model": "ollama/qwen2.5-coder:3b",
+            "messages": [
+                {"role": "user", "content": "fix the bug"},
+                {"role": "assistant", "content": "reading"},
+                {"role": "tool", "content": "x" * 400},
+            ],
+            "stream": True,
+        }
+        _post_json(gateway.v1_url + "/chat/completions", tool_round)
+        record = gateway.last_turn()
+        assert record["round"] == 2
+        assert record["tool_result_tokens_est"] == 100
+
+        _post_json(gateway.v1_url + "/chat/completions", user_turn)
+        assert gateway.last_turn()["round"] == 1
+    finally:
+        gateway.stop()
+        upstream.stop()

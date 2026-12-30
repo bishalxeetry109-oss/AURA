@@ -46,6 +46,7 @@ from aura.integrations.kilo_acp import (  # noqa: E402
 DEFAULT_MODEL = "ollama/granite4.1:3b"
 DEFAULT_BASE_URL = "http://127.0.0.1:11434/v1"
 DEFAULT_THRESHOLD = 25.0
+DEFAULT_MIN_CACHED_RATIO = 0.8
 ALL_SCENARIOS = (
     "fresh_session",
     "same_session_repeat",
@@ -61,6 +62,34 @@ TIMING_FIELDS = (
     "eval_duration",
     "load_duration",
 )
+
+
+def evaluate_acceptance(
+    scenarios: list[dict[str, Any]],
+    *,
+    threshold: float = DEFAULT_THRESHOLD,
+    min_cached_ratio: float = DEFAULT_MIN_CACHED_RATIO,
+) -> list[str]:
+    """Return failure reasons for the warm-cache acceptance scenarios."""
+    failures: list[str] = []
+    for entry in scenarios:
+        name = str(entry.get("name") or "")
+        if name not in ACCEPTANCE_SCENARIOS or entry.get("status") != "ok":
+            continue
+        ttft = entry.get("first_text_s")
+        if ttft is None or float(ttft) > threshold:
+            failures.append(f"{name}: TTFT {ttft}s > {threshold}s")
+            continue
+        ratio = entry.get("cached_ratio")
+        if (
+            name == "new_session_after_warm"
+            and isinstance(ratio, float)
+            and ratio < min_cached_ratio
+        ):
+            failures.append(
+                f"{name}: cached ratio {ratio} < {min_cached_ratio} (TTFT {ttft}s <= {threshold}s)"
+            )
+    return failures
 
 
 def extract_timings(payload: bytes) -> dict[str, Any]:
@@ -92,6 +121,9 @@ def extract_timings(payload: bytes) -> dict[str, Any]:
                 timings["prompt_tokens"] = usage["prompt_tokens"]
             if isinstance(usage.get("completion_tokens"), int):
                 timings["completion_tokens"] = usage["completion_tokens"]
+            details = usage.get("prompt_tokens_details")
+            if isinstance(details, dict) and isinstance(details.get("cached_tokens"), int):
+                timings["cached_tokens"] = details["cached_tokens"]
     return timings
 
 
@@ -217,14 +249,14 @@ def _model_config(model: str, base_url: str) -> dict[str, Any]:
                     model_id: {
                         "name": model_id,
                         "tool_call": True,
-                        "limit": {"context": 8192, "output": 2048, "keep_alive": "1h"},
+                        "limit": {"context": 8192, "output": 1024, "keep_alive": "1h"},
                         "options": {"temperature": 0.2, "top_p": 1.0},
                     }
                 },
             }
         },
         "permission": {"edit": "ask", "write": "ask", "bash": "ask"},
-        "tool_output": {"max_lines": 200, "max_bytes": 12000},
+        "tool_output": {"max_lines": 120, "max_bytes": 8000},
     }
 
 
@@ -335,6 +367,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Comma-separated scenario names, or 'all'",
     )
     parser.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD, help="Acceptance TTFT in seconds")
+    parser.add_argument(
+        "--min-cached-ratio",
+        type=float,
+        default=DEFAULT_MIN_CACHED_RATIO,
+        help="Minimum cached-token ratio for new_session_after_warm",
+    )
     parser.add_argument("--no-proxy", action="store_true", help="Talk to Ollama directly (no timing proxy)")
     parser.add_argument("--json-out", default="", help="Write the full JSON report to this file")
     args = parser.parse_args(argv)
@@ -361,13 +399,28 @@ def main(argv: list[str] | None = None) -> int:
         "prompt": "Reply with exactly: OK",
         "timing_proxy": bool(proxy),
         "threshold_s": args.threshold,
+        "min_cached_ratio": args.min_cached_ratio,
         "scenarios": [],
     }
     failures: list[str] = []
     client = KiloACPClient(binary="kilo", startup_timeout=60.0, request_timeout=180.0, prompt_timeout=1800.0)
 
-    def record(name: str, result: dict[str, Any]) -> None:
-        entry = {"name": name, **result}
+    def scenario_usage(start_index: int) -> dict[str, Any]:
+        if proxy is None:
+            return {}
+        entries = proxy.records[start_index:]
+        prompt_tokens = sum(int(r.get("prompt_tokens") or 0) for r in entries)
+        cached_tokens = sum(int(r.get("cached_tokens") or 0) for r in entries)
+        if prompt_tokens <= 0:
+            return {}
+        return {
+            "prompt_tokens": prompt_tokens,
+            "cached_tokens": cached_tokens,
+            "cached_ratio": round(cached_tokens / prompt_tokens, 3),
+        }
+
+    def record(name: str, result: dict[str, Any], usage: dict[str, Any] | None = None) -> None:
+        entry = {"name": name, **result, **(usage or {})}
         report["scenarios"].append(entry)
         print(
             f"{name:<34} {entry['status']:<7} "
@@ -398,13 +451,23 @@ def main(argv: list[str] | None = None) -> int:
 
         if "fresh_session" in scenarios:
             sid = new_session(args.model)
-            record("fresh_session", _run_prompt(client, sid, "fresh_session", prompt))
+            start = len(proxy.records) if proxy is not None else 0
+            record(
+                "fresh_session",
+                _run_prompt(client, sid, "fresh_session", prompt),
+                scenario_usage(start),
+            )
 
         if "same_session_repeat" in scenarios:
             if "fresh_session" not in scenarios:
                 sid = new_session(args.model)
                 _run_prompt(client, sid, "warmup", prompt)
-            record("same_session_repeat", _run_prompt(client, sid, "same_session_repeat", prompt))
+            start = len(proxy.records) if proxy is not None else 0
+            record(
+                "same_session_repeat",
+                _run_prompt(client, sid, "same_session_repeat", prompt),
+                scenario_usage(start),
+            )
 
         if "new_session_after_warm" in scenarios:
             warm_sid = new_session(args.model)
@@ -415,14 +478,21 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:
                 pass
             sid_after = new_session(args.model)
-            record("new_session_after_warm", _run_prompt(client, sid_after, "new_session_after_warm", prompt))
+            start = len(proxy.records) if proxy is not None else 0
+            record(
+                "new_session_after_warm",
+                _run_prompt(client, sid_after, "new_session_after_warm", prompt),
+                scenario_usage(start),
+            )
 
         if "new_session_after_config_reformat" in scenarios:
             _reformat_config(ws)
             sid_reformat = new_session(args.model)
+            start = len(proxy.records) if proxy is not None else 0
             record(
                 "new_session_after_config_reformat",
                 _run_prompt(client, sid_reformat, "new_session_after_config_reformat", prompt),
+                scenario_usage(start),
             )
 
         if "after_model_switch" in scenarios:
@@ -455,18 +525,29 @@ def main(argv: list[str] | None = None) -> int:
             report["proxy_requests"] = list(proxy.records)
             proxy.stop()
 
-    acceptance_passed = True
+    acceptance_failures = evaluate_acceptance(
+        report["scenarios"],
+        threshold=args.threshold,
+        min_cached_ratio=args.min_cached_ratio,
+    )
+    acceptance_passed = not acceptance_failures
     for entry in report["scenarios"]:
         if entry["name"] not in ACCEPTANCE_SCENARIOS or entry["status"] != "ok":
             continue
         ttft = entry["first_text_s"]
-        ok = ttft is not None and ttft <= args.threshold
-        acceptance_passed = acceptance_passed and ok
-        verdict = "PASS" if ok else "FAIL"
+        ratio = entry.get("cached_ratio")
+        ratio_note = f" cached={ratio}" if isinstance(ratio, float) else ""
+        verdict = (
+            "FAIL"
+            if any(str(entry["name"]) in failure for failure in acceptance_failures)
+            else "PASS"
+        )
         print(
-            f"ACCEPTANCE {entry['name']}: TTFT {ttft}s <= {args.threshold}s -> {verdict}",
+            f"ACCEPTANCE {entry['name']}: TTFT {ttft}s <= {args.threshold}s{ratio_note} -> {verdict}",
             flush=True,
         )
+    for failure in acceptance_failures:
+        print(f"ACCEPTANCE FAIL: {failure}", flush=True)
 
     print(f"workspace: {ws}")
     if args.json_out:

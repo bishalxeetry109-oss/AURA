@@ -31,6 +31,31 @@ def _normalize_model_name(model: object) -> str:
     return name
 
 
+def _summarize_messages(payload: dict[str, Any]) -> tuple[str, int]:
+    """Return the last message role and the characters of tool results in context."""
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return "", 0
+    last_role = ""
+    tool_chars = 0
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        last_role = str(message.get("role") or "")
+        if last_role != "tool":
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            tool_chars += len(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    tool_chars += len(part["text"])
+                elif isinstance(part, str):
+                    tool_chars += len(part)
+    return last_role, tool_chars
+
+
 def _extract_usage(payload: bytes) -> dict[str, Any]:
     """Pull OpenAI usage fields from a JSON or SSE response body."""
     usage: dict[str, Any] = {}
@@ -137,6 +162,7 @@ class OllamaInferenceGateway:
         self._lock = threading.Lock()
         self._context_checked: dict[str, tuple[float, int]] = {}
         self._context_lock = threading.Lock()
+        self._turn_round = 0
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -415,25 +441,33 @@ class OllamaInferenceGateway:
         usage = _extract_usage(response_body)
         completion = int(usage.get("completion_tokens") or 0)
         decode_window = max(0.0, duration - ttft)
-        record: dict[str, Any] = {
-            "started_at": round(started_wall, 3),
-            "model": _normalize_model_name(payload.get("model")),
-            "stream": bool(payload.get("stream")),
-            "status": int(status),
-            "duration_s": round(duration, 3),
-            "ttft_s": round(ttft, 3),
-            "prompt_tokens": int(usage.get("prompt_tokens") or 0),
-            "cached_tokens": int(usage.get("cached_tokens") or 0),
-            "completion_tokens": completion,
-            "decode_tokens_per_s": (
-                round(completion / decode_window, 1)
-                if completion > 0 and decode_window > 0.05
-                else 0.0
-            ),
-            "tool_call_chunks": int(watcher.tool_call_chunks),
-            "context": self.context,
-        }
+        last_role, tool_chars = _summarize_messages(payload)
         with self._lock:
+            if last_role == "user" or self._turn_round <= 0:
+                self._turn_round = 1
+            else:
+                self._turn_round += 1
+            round_index = self._turn_round
+            record: dict[str, Any] = {
+                "started_at": round(started_wall, 3),
+                "model": _normalize_model_name(payload.get("model")),
+                "stream": bool(payload.get("stream")),
+                "status": int(status),
+                "duration_s": round(duration, 3),
+                "ttft_s": round(ttft, 3),
+                "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+                "cached_tokens": int(usage.get("cached_tokens") or 0),
+                "completion_tokens": completion,
+                "decode_tokens_per_s": (
+                    round(completion / decode_window, 1)
+                    if completion > 0 and decode_window > 0.05
+                    else 0.0
+                ),
+                "tool_call_chunks": int(watcher.tool_call_chunks),
+                "tool_result_tokens_est": tool_chars // 4,
+                "round": round_index,
+                "context": self.context,
+            }
             self._records.append(record)
 
     def last_turn(self) -> dict[str, Any] | None:

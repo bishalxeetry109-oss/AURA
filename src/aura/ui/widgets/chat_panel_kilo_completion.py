@@ -45,6 +45,10 @@ class ChatPanelKiloCompletionMixin:
             self._route_prompt(steer, full_prompt)
             return
         self._dequeue_next()
+        if getattr(self, "_kilo_rearm_warm_after_turn", False):
+            self._kilo_rearm_warm_after_turn = False
+            if not self.is_running():
+                self._maybe_start_kilo_prefix_warm()
 
     def _release_coordinator_task(self, state: str = "completed") -> None:
         coordinator = getattr(self.state, "agent_coordinator", None)

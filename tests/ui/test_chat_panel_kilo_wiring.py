@@ -120,4 +120,4 @@ def test_write_kilo_ollama_config_bounds_tool_output(
     panel = ChatPanel(app_state)
     panel._write_kilo_ollama_config(tmp_path, "ollama/qwen2.5-coder:7b")
     data = json.loads(default_project_config_path(tmp_path).read_text(encoding="utf-8"))
-    assert data["tool_output"] == {"max_lines": 200, "max_bytes": 12000}
+    assert data["tool_output"] == {"max_lines": 120, "max_bytes": 8000}

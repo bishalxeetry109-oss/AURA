@@ -1635,6 +1635,9 @@ class ChatPanelUIMixin:
         parts = [f"Provider: {provider or 'unknown'}", f"Model: {model or 'none'}"]
         if local_only:
             parts.append("Local-only")
+        summary = str(getattr(self, "_kilo_last_turn_summary", "") or "")
+        if summary:
+            parts.append(f"Last turn: {summary}")
         return " | ".join(parts)
     @staticmethod
     def _content_text(content: object) -> str:

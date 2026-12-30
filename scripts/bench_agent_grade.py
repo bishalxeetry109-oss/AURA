@@ -33,7 +33,9 @@ from aura.integrations.kilo_acp import (  # noqa: E402
     KiloACPClient,
     PermissionRequest,
     PromptTimeoutPolicy,
+    ToolCallComplete,
     ToolCallStart,
+    ToolFailure,
     UsageUpdate,
 )
 from bench_agent_latency import _model_config  # noqa: E402
@@ -60,8 +62,8 @@ TASKS: list[dict[str, Any]] = [
             "Use your file tools to fix a bug in this workspace. dedupe.py contains "
             "a buggy dedupe() function; it must return a list containing each item "
             "once, preserving first-occurrence order. Read dedupe.py, edit the file "
-            "to fix the bug (do not change the function name or signature), then "
-            "reply DONE."
+            "to fix the bug (do not change the function name or signature),"
+            "Stop once the file is saved; do not write any extra text."
         ),
         "check": (
             "from dedupe import dedupe\n"
@@ -81,7 +83,7 @@ TASKS: list[dict[str, Any]] = [
             "integer, and returns a tuple (major, minor, patch). Raise ValueError "
             "for anything else (wrong number of parts, non-numeric parts, negative "
             "numbers, extra characters, or empty strings). Use only the standard "
-            "library. Reply DONE when finished."
+            "library. Stop once the file is saved and do not write any extra text."
         ),
         "check": (
             "from semver import parse_semver\n"
@@ -106,7 +108,7 @@ TASKS: list[dict[str, Any]] = [
             "function is_balanced(text) that returns True "
             "when the brackets (), [], {} in text are correctly balanced and nested, "
             "and False otherwise. Ignore all other characters. Use only the standard "
-            "library. Reply DONE when finished."
+            "library. Stop once the file is saved and do not write any extra text."
         ),
         "check": (
             "from balanced import is_balanced\n"
@@ -143,7 +145,8 @@ TASKS: list[dict[str, Any]] = [
             "binary_search() in search.py is buggy and can loop forever. It should "
             "return the index of target in a sorted list items, or -1 when target "
             "is absent. Read search.py, edit the file to fix the bug (do not change "
-            "the function name or signature), then reply DONE."
+            "the function name or signature). Stop once the file is saved and do "
+            "not write any extra text."
         ),
         "check": (
             "from search import binary_search\n"
@@ -158,13 +161,44 @@ TASKS: list[dict[str, Any]] = [
 ]
 
 
+def _active_project_config() -> dict[str, Any]:
+    """Read the app's active project Kilo config for permissions and caps."""
+    source = ROOT / ".kilocode" / "kilo.json"
+    try:
+        data = json.loads(source.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _copy_project_rules(config_dir: Path) -> None:
+    """Mirror the app's project rules so the harness sees the same prompt context."""
+    import shutil
+
+    source = ROOT / ".kilocode" / "rules"
+    if not source.is_dir():
+        return
+    target = config_dir / "rules"
+    target.mkdir(parents=True, exist_ok=True)
+    for path in source.glob("*.md"):
+        try:
+            shutil.copy2(path, target / path.name)
+        except OSError:
+            pass
+
+
 def _make_workspace(model: str, base_url: str, task: dict[str, Any]) -> Path:
     ws = Path(tempfile.mkdtemp(prefix="kali-grade-"))
     _reset_workspace(ws, task)
     config_dir = ws / ".kilocode"
     config_dir.mkdir(parents=True, exist_ok=True)
     config = _model_config(model, base_url)
+    template = _active_project_config()
+    for key in ("permission", "tool_output"):
+        if isinstance(template.get(key), dict):
+            config[key] = template[key]
     (config_dir / "kilo.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+    _copy_project_rules(config_dir)
     return ws
 
 
@@ -208,14 +242,20 @@ def _grade(ws: Path, check: str) -> tuple[bool, str]:
     return False, detail[-400:]
 
 
-def _run_task(client: KiloACPClient, ws: Path, model: str, task: dict[str, Any]) -> dict[str, Any]:
+def _run_task(
+    client: KiloACPClient,
+    ws: Path,
+    model: str,
+    task: dict[str, Any],
+    mode: str = "code",
+) -> dict[str, Any]:
     session = client.create_session(str(ws))
     session_id = str(session.get("sessionId") or session.get("id") or "")
     if not session_id:
         raise RuntimeError("create_session returned no session id")
     client.set_model(session_id, model)
     try:
-        client.set_mode(session_id, "code")
+        client.set_mode(session_id, mode)
     except Exception:
         pass
 
@@ -226,8 +266,14 @@ def _run_task(client: KiloACPClient, ws: Path, model: str, task: dict[str, Any])
     text_chars = 0
     text_parts: list[str] = []
 
+    verbose = bool(__import__("os").environ.get("KALI_GRADE_VERBOSE"))
+
     def on_event(event: Any) -> None:
         nonlocal first_text, tool_events, used_tokens, text_chars
+        if verbose and isinstance(event, (ToolCallStart, ToolCallComplete, ToolFailure)):
+            title = getattr(event, "title", "")
+            raw = str(getattr(event, "raw_input", ""))[:120]
+            print(f"    event {type(event).__name__}: {title!r} {raw!r}", flush=True)
         if isinstance(event, AgentMessageDelta):
             if not getattr(event, "replayed", False) and first_text is None:
                 first_text = time.perf_counter() - started
@@ -240,6 +286,9 @@ def _run_task(client: KiloACPClient, ws: Path, model: str, task: dict[str, Any])
 
     def on_permission(request: PermissionRequest) -> None:
         options = list(getattr(request, "options", ()) or ())
+        if verbose:
+            kinds = [str(getattr(o, "kind", "")) for o in options]
+            print(f"    permission {request.title!r} options={kinds}", flush=True)
         allow = next(
             (
                 option
@@ -257,9 +306,7 @@ def _run_task(client: KiloACPClient, ws: Path, model: str, task: dict[str, Any])
     try:
         client.send_prompt(
             session_id,
-            str(task["prompt"])
-            + " If you cannot edit the file directly, reply with the complete file "
-            "content in a single ```python code block.",
+            str(task["prompt"]),
             policy=PromptTimeoutPolicy(
                 name="grade",
                 first_event_timeout=600.0,
@@ -279,9 +326,9 @@ def _run_task(client: KiloACPClient, ws: Path, model: str, task: dict[str, Any])
             pass
 
     passed, detail = _grade(ws, task["check"])
-    answer_mode = "tool" if passed else "none"
+    answer_mode = "tool" if passed else ("tool_failed" if tool_events else "none")
     answer = "".join(text_parts)
-    if not passed and answer.strip():
+    if not passed and not tool_events and answer.strip():
         target = next(iter(task["files"].keys()))
         try:
             (ws / target).write_text(_extract_python(answer), encoding="utf-8")
@@ -316,6 +363,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help="Ollama OpenAI-compatible base URL")
     parser.add_argument("--task", action="append", dest="tasks", help="Run only this graded task")
+    parser.add_argument("--mode", default="code", help="Kilo mode: code (tool edits) or ask (text answers)")
     parser.add_argument("--json-out", default="", help="Write the full JSON report to this file")
     args = parser.parse_args(argv)
 
@@ -338,7 +386,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 client.connect(str(ws))
                 client.initialize()
-                entry = _run_task(client, ws, model, task)
+                entry = _run_task(client, ws, model, task, mode=args.mode)
             except Exception as exc:  # noqa: BLE001
                 entry = {
                     "task": task["name"],

@@ -89,3 +89,60 @@ def test_timing_proxy_relays_and_records_usage():
         proxy.stop()
         upstream.shutdown()
         upstream.server_close()
+
+
+def test_extract_timings_reads_cached_tokens_from_usage():
+    module = _load_module()
+    payload = (
+        b'data: {"usage": {"prompt_tokens": 4096, "completion_tokens": 2, '
+        b'"prompt_tokens_details": {"cached_tokens": 3200}}}\n\n'
+        b"data: [DONE]\n\n"
+    )
+    timings = module.extract_timings(payload)
+    assert timings["prompt_tokens"] == 4096
+    assert timings["cached_tokens"] == 3200
+
+
+def test_evaluate_acceptance_gates_ttft_and_cached_ratio():
+    module = _load_module()
+    assert (
+        module.evaluate_acceptance(
+            [
+                {
+                    "name": "new_session_after_warm",
+                    "status": "ok",
+                    "first_text_s": 12.0,
+                    "cached_ratio": 0.9,
+                }
+            ],
+            threshold=25.0,
+            min_cached_ratio=0.8,
+        )
+        == []
+    )
+    slow = module.evaluate_acceptance(
+        [{"name": "new_session_after_warm", "status": "ok", "first_text_s": 30.0}],
+        threshold=25.0,
+        min_cached_ratio=0.8,
+    )
+    assert slow and "TTFT" in slow[0]
+    cold = module.evaluate_acceptance(
+        [
+            {
+                "name": "new_session_after_warm",
+                "status": "ok",
+                "first_text_s": 12.0,
+                "cached_ratio": 0.4,
+            }
+        ],
+        threshold=25.0,
+        min_cached_ratio=0.8,
+    )
+    assert cold and "cached ratio" in cold[0]
+    assert (
+        module.evaluate_acceptance(
+            [{"name": "fresh_session", "status": "ok", "first_text_s": 99.0}],
+            threshold=25.0,
+        )
+        == []
+    )

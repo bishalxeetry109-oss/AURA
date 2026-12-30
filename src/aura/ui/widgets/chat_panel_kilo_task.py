@@ -69,6 +69,13 @@ class ChatPanelKiloTaskMixin:
             else:
                 self.input.setPlainText((display_title or text).strip())
             return
+        if (
+            not proposal_retry
+            and not getattr(self, "_kilo_send_probe_bypass", False)
+            and self._needs_kilo_send_probe()
+        ):
+            self._park_kilo_send_for_probe(text, status, display_title, deferred)
+            return
         self._kilo_last_full_prompt = text
         selected_model = self._routed_kilo_model_id()
         client = self._kilo_acp_client

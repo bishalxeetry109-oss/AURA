@@ -331,3 +331,170 @@ def test_config_fingerprint_ignores_formatting_only_rewrite(
     )
     assert panel._kilo_config_fingerprint(tmp_path) != first
     panel.close()
+
+
+def test_eviction_watch_rewarms_only_when_the_model_is_gone(
+    qapp, app_state, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created: list[_FakeWarm] = []
+
+    class _Warm(_FakeWarm):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+    monkeypatch.setattr(chat_panel_kilo_session, "_KiloPrefixWarmWorker", _Warm)
+    panel = _ready_panel(qapp, app_state, monkeypatch)
+    panel._maybe_start_kilo_prefix_warm()
+    assert len(created) == 1
+    assert panel._kilo_evict_watch_timer.interval() == 30_000
+    assert panel._kilo_evict_watch_timer.isActive()
+
+    panel._kilo_prefix_warm_worker = None
+    panel._on_kilo_eviction_checked(True)
+    assert len(created) == 1
+    panel._on_kilo_eviction_checked(False)
+    assert len(created) == 2
+    panel.close()
+
+
+def test_model_tooltip_shows_last_turn_summary(qapp, app_state, monkeypatch) -> None:
+    panel = _ready_panel(qapp, app_state, monkeypatch)
+    panel.state.model_manager = SimpleNamespace(
+        config=SimpleNamespace(
+            ai=SimpleNamespace(provider="ollama", model_name="qwen2.5-coder:3b", local_only=True)
+        )
+    )
+    panel._kilo_last_turn_summary = "3.2k prompt · ttft 12.5s"
+
+    assert "Last turn: 3.2k prompt" in panel._active_model_tooltip()
+    panel.close()
+
+
+def test_eviction_watch_skips_while_a_turn_is_running(
+    qapp, app_state, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    panel = _ready_panel(qapp, app_state, monkeypatch)
+    monkeypatch.setattr(panel, "is_running", lambda: True)
+
+    panel._check_kilo_model_eviction()
+
+    assert getattr(panel, "_kilo_evict_check_thread", None) is None
+    panel.close()
+
+
+def test_send_probes_local_model_before_starting(
+    qapp, app_state, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    panel = _ready_panel(qapp, app_state, monkeypatch)
+    panel._kilo_send_probe_force = True
+    monkeypatch.setattr(panel, "_probe_kilo_model_eviction", lambda *a, **k: None)
+    status = KiloStatus(available=True, path="kilo", version="test", acp_supported=True)
+
+    panel._start_kilo_task("hello", status, display_title="hello")
+
+    assert panel._kilo_send_probe_pending is not None
+    started: list[tuple] = []
+    monkeypatch.setattr(panel, "_start_kilo_task", lambda *a, **k: started.append((a, k)))
+    assert started == []
+
+    panel._on_kilo_eviction_checked(True)
+
+    assert panel._kilo_send_probe_pending is None
+    assert started and started[0][0][0] == "hello"
+    panel.close()
+
+
+def test_send_probe_warms_then_resumes_when_model_is_gone(
+    qapp, app_state, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created: list[_FakeWarm] = []
+
+    class _Warm(_FakeWarm):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+    monkeypatch.setattr(chat_panel_kilo_session, "_KiloPrefixWarmWorker", _Warm)
+    panel = _ready_panel(qapp, app_state, monkeypatch)
+    panel._kilo_send_probe_force = True
+    monkeypatch.setattr(panel, "_probe_kilo_model_eviction", lambda *a, **k: None)
+    status = KiloStatus(available=True, path="kilo", version="test", acp_supported=True)
+
+    panel._start_kilo_task("hello", status, display_title="hello")
+    panel._on_kilo_eviction_checked(False)
+
+    assert len(created) == 1
+    assert panel._kilo_send_probe_pending is None
+    assert panel._kilo_prefix_warm_pending is not None
+    panel.close()
+
+
+def test_context_compaction_drop_rearms_the_warm_after_turn(
+    qapp, app_state, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created: list[_FakeWarm] = []
+
+    class _Warm(_FakeWarm):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+    monkeypatch.setattr(chat_panel_kilo_session, "_KiloPrefixWarmWorker", _Warm)
+    panel = _ready_panel(qapp, app_state, monkeypatch)
+
+    panel._note_kilo_context_usage(6000, 8192)
+    panel._note_kilo_context_usage(2000, 8192)
+    assert panel._kilo_rearm_warm_after_turn is True
+
+    panel._cleanup_kilo_worker()
+
+    assert len(created) == 1
+    assert panel._kilo_rearm_warm_after_turn is False
+    panel.close()
+
+
+def test_small_context_usage_swing_does_not_rearm_the_warm(
+    qapp, app_state, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    panel = _ready_panel(qapp, app_state, monkeypatch)
+
+    panel._note_kilo_context_usage(1000, 8192)
+    panel._note_kilo_context_usage(400, 8192)
+
+    assert not getattr(panel, "_kilo_rearm_warm_after_turn", False)
+    panel.close()
+
+
+def test_gateway_turn_telemetry_logs_and_summarizes(
+    qapp, app_state, monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    import aura.core.config as config_module
+
+    class _Gateway:
+        def history(self):
+            return [
+                {
+                    "started_at": 100.0,
+                    "prompt_tokens": 3200,
+                    "cached_tokens": 1400,
+                    "completion_tokens": 42,
+                    "decode_tokens_per_s": 18.2,
+                    "ttft_s": 12.5,
+                    "round": 2,
+                    "tool_result_tokens_est": 800,
+                }
+            ]
+
+    panel = _ready_panel(qapp, app_state, monkeypatch)
+    panel._kilo_ollama_gateway = _Gateway()
+    monkeypatch.setattr(config_module, "data_dir", lambda: tmp_path)
+
+    panel._record_kilo_gateway_telemetry()
+
+    rows = (tmp_path / "agent-turns.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(rows) == 1
+    assert "2 rounds" in panel._kilo_last_turn_summary
+    assert "0.8k tool" in panel._kilo_last_turn_summary
+    assert "3.2k prompt" in panel._kilo_last_turn_summary
+    panel.close()

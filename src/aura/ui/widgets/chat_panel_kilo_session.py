@@ -3,16 +3,29 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 from pathlib import Path
 
-from aura.ui.qt import Qt, QTimer
+from aura.ui.qt import QApplication, QObject, Qt, QTimer, Signal
 from aura.ui.widgets.chat_panel_ui import _esc
 from aura.ui.widgets.chat_workers import (
     KiloDiscoveryWorker,
     _KiloControlWorker,
     _KiloPrefixWarmWorker,
 )
+
+_KILO_EVICTION_WATCH_INTERVAL_MS = 30_000
+_KILO_MODEL_PROBE_FRESH_SECONDS = 10.0
+_KILO_MODEL_PROBE_TIMEOUT_MS = 2500
+_KILO_COMPACTION_MIN_TOKENS = 3000
+_KILO_COMPACTION_DROP_RATIO = 0.6
+
+
+class _ModelEvictionRelay(QObject):
+    """Carries the off-thread /api/ps answer back to the GUI thread."""
+
+    checked = Signal(bool)
 
 
 class ChatPanelKiloSessionMixin:
@@ -197,6 +210,7 @@ class ChatPanelKiloSessionMixin:
         except Exception:
             pass
         worker.start()
+        self._ensure_kilo_eviction_watch()
 
     def _kilo_warming_status_text(self) -> str:
         started = float(getattr(self, "_kilo_prefix_warm_started_at", 0.0) or 0.0)
@@ -252,6 +266,7 @@ class ChatPanelKiloSessionMixin:
 
     def _on_kilo_prefix_warm_finished(self) -> None:
         self._kilo_prefix_warm_worker = None
+        self._kilo_model_loaded_at = time.monotonic()
         timer = getattr(self, "_kilo_warm_status_timer", None)
         self._kilo_warm_status_timer = None
         if timer is not None:
@@ -289,6 +304,207 @@ class ChatPanelKiloSessionMixin:
             or str(root or "") != getattr(self, "_kilo_prefix_warm_cwd", "")
         ):
             self._maybe_start_kilo_prefix_warm()
+
+    def _ensure_kilo_eviction_watch(self) -> None:
+        """Start the idle guard that re-warms after Ollama drops the model."""
+        if getattr(self, "_kilo_evict_watch_timer", None) is not None:
+            return
+        relay = _ModelEvictionRelay(self)
+        relay.checked.connect(self._on_kilo_eviction_checked)
+        self._kilo_evict_relay = relay
+        try:
+            timer = QTimer(self)
+            timer.setInterval(_KILO_EVICTION_WATCH_INTERVAL_MS)
+            timer.timeout.connect(self._check_kilo_model_eviction)
+            timer.start()
+            self._kilo_evict_watch_timer = timer
+        except Exception:
+            pass
+
+    def _check_kilo_model_eviction(self) -> None:
+        """Ask Ollama whether the warmed model is still loaded (off the GUI thread)."""
+        if getattr(self, "_kilo_shutting_down", False) or self.is_running():
+            return
+        if getattr(self, "_kilo_prefix_warm_worker", None) is not None:
+            return
+        if getattr(self, "_kilo_evict_check_thread", None) is not None:
+            return
+        client = getattr(self, "_kilo_acp_client", None)
+        if client is None or not getattr(client, "initialized", False):
+            return
+        try:
+            if QApplication.instance().applicationState() != Qt.ApplicationState.ApplicationActive:
+                return
+        except Exception:
+            pass
+        try:
+            model_id = str(self._routed_kilo_model_id() or "")
+        except Exception:
+            return
+        if not model_id.startswith("ollama/"):
+            return
+        thread = threading.Thread(
+            target=self._probe_kilo_model_eviction,
+            args=(model_id, self._ollama_base_url()),
+            daemon=True,
+            name="kilo-evict-watch",
+        )
+        self._kilo_evict_check_thread = thread
+        thread.start()
+
+    def _probe_kilo_model_eviction(self, model_id: str, base_url: str) -> None:
+        loaded = True
+        try:
+            from aura.integrations.ollama_runtime import OllamaRuntimeManager
+
+            profile = OllamaRuntimeManager(base_url).runtime_profile(model_id)
+            loaded = bool(profile.get("model_loaded"))
+            observed = profile.get("observed_context")
+            expected = profile.get("expected_context")
+            if loaded and isinstance(observed, int) and isinstance(expected, int) and observed != expected:
+                loaded = False
+        except Exception:
+            loaded = True
+        relay = getattr(self, "_kilo_evict_relay", None)
+        if relay is not None:
+            try:
+                relay.checked.emit(loaded)
+            except RuntimeError:
+                pass
+
+    def _on_kilo_eviction_checked(self, loaded: bool) -> None:
+        self._kilo_evict_check_thread = None
+        if loaded:
+            self._kilo_model_loaded_at = time.monotonic()
+            if getattr(self, "_kilo_send_probe_pending", None) is not None:
+                self._resume_pending_kilo_send()
+            return
+        self._kilo_model_loaded_at = 0.0
+        pending = getattr(self, "_kilo_send_probe_pending", None)
+        if pending is not None:
+            self._kilo_send_probe_pending = None
+            self._kilo_prefix_warm_pending = pending
+        self._maybe_start_kilo_prefix_warm()
+        if pending is not None and getattr(self, "_kilo_prefix_warm_worker", None) is None:
+            # The warm could not start (guard or no client): never strand the send.
+            self._kilo_prefix_warm_pending = None
+            self._kilo_send_probe_bypass = True
+            try:
+                text, status, display_title, deferred = pending
+                self._start_kilo_task(
+                    text, status, display_title=display_title, deferred=deferred
+                )
+            finally:
+                self._kilo_send_probe_bypass = False
+
+    def _needs_kilo_send_probe(self) -> bool:
+        """True when the local model's residency has not been confirmed recently."""
+        if os.environ.get("PYTEST_CURRENT_TEST") and not getattr(
+            self, "_kilo_send_probe_force", False
+        ):
+            return False
+        client = getattr(self, "_kilo_acp_client", None)
+        if client is None or not getattr(client, "initialized", False):
+            return False
+        try:
+            model_id = str(self._routed_kilo_model_id() or "")
+        except Exception:
+            return False
+        if not model_id.startswith("ollama/"):
+            return False
+        confirmed = float(getattr(self, "_kilo_model_loaded_at", 0.0) or 0.0)
+        return (time.monotonic() - confirmed) >= _KILO_MODEL_PROBE_FRESH_SECONDS
+
+    def _park_kilo_send_for_probe(
+        self, text: str, status: object, display_title: str | None, deferred: object | None
+    ) -> None:
+        """Hold a send behind a fast /api/ps check so an evicted model is re-warmed first."""
+        shown = (display_title or text).strip()
+        if getattr(self, "_kilo_send_probe_pending", None) is not None:
+            self.input.setPlainText(shown)
+            self._set_status("Checking local model...")
+            return
+        self._kilo_send_probe_pending = (text, status, display_title, deferred)
+        self.input.clear()
+        self.send_btn.setEnabled(False)
+        self._set_status("Checking local model...")
+        self._ensure_kilo_eviction_watch()
+        try:
+            model_id = str(self._routed_kilo_model_id() or "")
+            base_url = self._ollama_base_url()
+        except Exception:
+            self._resume_pending_kilo_send()
+            return
+        thread = threading.Thread(
+            target=self._probe_kilo_model_eviction,
+            args=(model_id, base_url),
+            daemon=True,
+            name="kilo-send-probe",
+        )
+        self._kilo_evict_check_thread = thread
+        thread.start()
+        try:
+            QTimer.singleShot(_KILO_MODEL_PROBE_TIMEOUT_MS, self._flush_stalled_kilo_send_probe)
+        except Exception:
+            pass
+
+    def _flush_stalled_kilo_send_probe(self) -> None:
+        if getattr(self, "_kilo_send_probe_pending", None) is None:
+            return
+        self._resume_pending_kilo_send()
+
+    def _resume_pending_kilo_send(self) -> None:
+        pending = getattr(self, "_kilo_send_probe_pending", None)
+        if pending is None:
+            return
+        self._kilo_send_probe_pending = None
+        text, status, display_title, deferred = pending
+        self._kilo_send_probe_bypass = True
+        try:
+            self._start_kilo_task(
+                text, status, display_title=display_title, deferred=deferred
+            )
+        finally:
+            self._kilo_send_probe_bypass = False
+
+    def _note_kilo_context_usage(self, used: int, size: int) -> None:
+        """Record context usage and flag the prefix warm when compaction drops it."""
+        previous = getattr(self, "_kilo_context_usage", (0, 0))
+        prev_used = int(previous[0] or 0) if isinstance(previous, (tuple, list)) else 0
+        self._kilo_context_usage = (used, size)
+        if (
+            prev_used >= _KILO_COMPACTION_MIN_TOKENS
+            and used <= prev_used * _KILO_COMPACTION_DROP_RATIO
+        ):
+            self._kilo_rearm_warm_after_turn = True
+
+    def _record_kilo_gateway_telemetry(self) -> None:
+        """Persist new gateway turn timings to the rolling JSONL log."""
+        gateway = getattr(self, "_kilo_ollama_gateway", None)
+        if gateway is None:
+            return
+        try:
+            history = gateway.history()
+        except Exception:
+            return
+        last = float(getattr(self, "_kilo_gateway_logged_at", 0.0) or 0.0)
+        fresh = [
+            record
+            for record in history
+            if float(record.get("started_at") or 0.0) > last
+        ]
+        if not fresh:
+            return
+        self._kilo_gateway_logged_at = float(fresh[-1].get("started_at") or last)
+        try:
+            from aura.core.agent_turn_log import append_turn_records, format_turn_summary
+            from aura.core.config import data_dir
+
+            append_turn_records(data_dir() / "agent-turns.jsonl", fresh)
+            self._kilo_last_turn_summary = format_turn_summary(fresh[-1])
+            self.status_label.setToolTip(self._active_model_tooltip())
+        except Exception:
+            pass
 
     def _on_kilo_connect_failed(self, err: str, worker: object | None = None) -> None:
         if worker is not None and getattr(self, "_kilo_connect_worker", None) is not worker:

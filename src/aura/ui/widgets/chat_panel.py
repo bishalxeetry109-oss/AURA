@@ -478,9 +478,9 @@ class ChatPanel(
 
             if platform_cpu_only():
                 order = (
+                    "granite4.1:3b",
                     "qwen2.5-coder:3b",
                     "qwen2.5-coder:1.5b",
-                    "granite4.1:3b",
                     "qwen2.5-coder:7b",
                 )
 
@@ -1080,7 +1080,7 @@ class ChatPanel(
         if isinstance(event, UsageUpdate):
             used = int(event.used or 0)
             size = int(event.size or 0)
-            self._kilo_context_usage = (used, size)
+            self._note_kilo_context_usage(used, size)
             active = self._active_assistant
             if active is not None and hasattr(active, "set_context_usage"):
                 active.set_context_usage(used, size)
@@ -1646,6 +1646,10 @@ class ChatPanel(
         if self._kilo_task_belongs_to_other_workspace():
             self._discard_retired_kilo_turn(session_id)
             return
+        try:
+            self._record_kilo_gateway_telemetry()
+        except Exception:
+            pass
         self._flush_stream_buffer(final=True)
         self._render_kilo_prompt_without_agent()
         active = self._active_assistant
@@ -1824,6 +1828,10 @@ class ChatPanel(
                     registry.invalidate(registration_id, err[:200])
             except Exception:
                 pass
+        try:
+            self._record_kilo_gateway_telemetry()
+        except Exception:
+            pass
         self._flush_stream_buffer(final=True)
         self._render_kilo_prompt_without_agent()
         self._set_saved_kilo_session_status(self._kilo_session_id, "failed")

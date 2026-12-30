@@ -422,3 +422,17 @@ seconds can still be won; Phases 5–8 protect those wins and remove unknowns.
   written. A future Ollama build with Adreno support would be required before
   this becomes a lever.
 
+
+### Phase 3 — done (partial evidence, 2026-12-30)
+
+- Pipeline file-edit grading is blocked on local models not emitting structured
+  tool calls through Kilo ACP (they return tool-call JSON in text, `DONE`, or
+  nothing). Harness improvements: per-model workspace, fresh client per task,
+  `--mode`, text-answer fallback.
+- Decision uses Stage 16 quality (4/4 for qwen2.5-coder:3b and granite4.1:3b;
+  1.5b 3/4) plus Stage 15/16 pipeline warm TTFT (qwen3b 11.9 s, granite 24.8 s,
+  1.5b 6.2 s): **qwen2.5-coder:3b** was the fastest 4/4 model on those text-only metrics,
+  but the native tool-call gate (`docs/kali-stage-20-model-tool-calling-2026-12-30.md`)
+  shows only `granite4.1:3b` drives Kilo's tools. The CPU-only default order
+  now ranks `granite4.1:3b` first.
+- Report: `docs/kali-stage-20-model-decision-2026-12-30.md`.

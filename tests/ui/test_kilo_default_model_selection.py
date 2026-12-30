@@ -40,3 +40,15 @@ def test_cpu_only_platform_prefers_small_coder_models(monkeypatch) -> None:
         )
         == "qwen2.5-coder:3b"
     )
+
+
+def test_cpu_only_platform_prefers_native_tool_capable_granite(monkeypatch) -> None:
+    from aura.core import hardware
+
+    monkeypatch.setattr(hardware, "platform_cpu_only", lambda: True)
+    assert (
+        ChatPanel._preferred_default_ollama_model(
+            ["qwen2.5-coder:3b", "granite4.1:3b", "qwen2.5-coder:1.5b"]
+        )
+        == "granite4.1:3b"
+    )

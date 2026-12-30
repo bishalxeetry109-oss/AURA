@@ -78,7 +78,7 @@ def test_ensure_tool_output_limits_bounds_defaults_and_keeps_tighter_values(
     change = mgr.ensure_tool_output_limits()
     assert change.changed is True
     data = json.loads(cfg.read_text(encoding="utf-8"))
-    assert data["tool_output"] == {"max_lines": 200, "max_bytes": 12000}
+    assert data["tool_output"] == {"max_lines": 120, "max_bytes": 8000}
     assert mgr.ensure_tool_output_limits().changed is False
 
     data["tool_output"] = {"max_lines": 80, "max_bytes": 4000}
