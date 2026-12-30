@@ -1,4 +1,4 @@
-"""ChatPanel agent/session mixin: Kilo task runs, background agents, verify loops."""
+"""ChatPanel agent/session mixin: Kilo task runs and session handling."""
 from __future__ import annotations
 
 import sqlite3
@@ -6,37 +6,27 @@ import time
 import uuid
 from pathlib import Path
 
+from aura.core.native_change_integrity import check_baseline
 from aura.integrations.git import GitAdapter
 from aura.integrations.kilo_acp import ACPEvent, ACPOption, PermissionRequest
 from aura.storage.db import SessionRecord
 from aura.ui.qt import (
-    QMessageBox,
-    QThreadPool,
     Slot,
 )
 from aura.ui.widgets.chat_panel_ui import (  # shared helpers
     _esc,
 )
-from aura.ui.widgets.chat_workers import (
-    _EmbeddingIndexWorker,
-    _SymbolIndexWorker,
-)
 
 _DETACHED_WORKERS: set[object] = set()
+
+# A full-repo hash refresh costs seconds even when nothing changed; keep the
+# small symbol/semantic indexes warm long enough to avoid rebuilding them in
+# the background on every prompt after a short idle pause.
+_CONTEXT_INDEX_TTL_SECONDS = 120.0
 
 # How long a cached /api/tags model list is trusted before re-checking Ollama.
 
 # Minimal IDE toolset for the compact local agent when the lean profile is on.
-_LEAN_LOCAL_TOOL_NAMES = frozenset(
-    {
-        "ide_read_file",
-        "ide_list_files",
-        "ide_search_code",
-        "ide_git_diff",
-        "ide_git_status",
-    }
-)
-
 
 def _detach_running_worker(worker: object) -> None:
     try:
@@ -54,7 +44,6 @@ def _detach_running_worker(worker: object) -> None:
             _release()
     except (AttributeError, RuntimeError):
         _DETACHED_WORKERS.discard(worker)
-
 
 class ChatPanelKiloMixin:
     def _trigger_starter(self, kind: str) -> None:
@@ -132,7 +121,6 @@ class ChatPanelKiloMixin:
             self.model_selected.emit(model_id)
         self.status_label.setToolTip(self._active_model_tooltip())
         self._update_placeholder()
-        self._refresh_model_compat_chip()
     def set_runtime_models(self, models: list[str]) -> None:
         """Populate the quick runtime model switcher without dropping active config."""
         if not hasattr(self, "runtime_model_combo"):
@@ -158,7 +146,6 @@ class ChatPanelKiloMixin:
             if idx >= 0:
                 self.runtime_model_combo.setCurrentIndex(idx)
         self.runtime_model_combo.blockSignals(False)
-        self._refresh_model_compat_chip()
     def _commit_agent_changes(self) -> None:
         """Stage and commit all agent change-tracker records."""
         root = self.state.workspace.root
@@ -250,84 +237,6 @@ class ChatPanelKiloMixin:
     @Slot()
     def _cleanup_kilo_control(self) -> None:
         self._kilo_control_worker = None
-    def _symbol_store_ready(self, root: str):
-        if not root:
-            return None
-        if self._symbol_index is not None and time.monotonic() - self._symbols_indexed_at <= 30.0:
-            return self._symbol_index
-        if self._symbol_index_worker is None:
-            worker = _SymbolIndexWorker(root)
-            worker.signals.ready.connect(self._on_symbol_index_ready)
-            self._symbol_index_worker = worker
-            QThreadPool.globalInstance().start(worker)
-        return self._symbol_index if time.monotonic() - self._symbols_indexed_at <= 30.0 else None
-    @Slot(object)
-    def _on_symbol_index_ready(self, index) -> None:
-        self._symbol_index_worker = None
-        if index is not None:
-            self._symbol_index = index
-            self._symbols_indexed_at = time.monotonic()
-    @Slot(object)
-    def _on_embedding_index_ready(self, cache) -> None:
-        self._embedding_worker = None
-        if cache is not None:
-            self._embedding_cache = cache
-            self._embeddings_indexed_at = time.monotonic()
-    def warm_context_indexes(self, root: str) -> None:
-        """Pre-build symbol + embedding indexes in the background.
-
-        Called on workspace open so the first agent turn doesn't pay the
-        indexing latency inside prompt composition.
-        """
-        if not root:
-            return
-        try:
-            self._symbol_store_ready(root)
-        except Exception:
-            pass
-        try:
-            self._embedding_store_ready(root)
-        except Exception:
-            pass
-    def _embedding_store_ready(self, root: str):
-        """Return the embedding cache; refresh it off-thread when stale.
-
-        Never blocks the GUI thread: a stale (or missing) cache is returned
-        immediately while a worker rebuilds it in the background.
-        """
-        if not root:
-            return None
-        fresh = (
-            self._embedding_cache is not None
-            and time.monotonic() - self._embeddings_indexed_at <= 30.0
-        )
-        if fresh:
-            return self._embedding_cache
-        if self._embedding_worker is None:
-            worker = _EmbeddingIndexWorker(root)
-            worker.signals.ready.connect(self._on_embedding_index_ready)
-            self._embedding_worker = worker
-            QThreadPool.globalInstance().start(worker)
-        return self._embedding_cache
-    def _kilo_model_capability_record(self, selected_model: str):
-        from aura.ai.model_capabilities import ModelCapabilityStore, resolve_capability_state
-
-        clean = selected_model.removeprefix("ollama/")
-        cap = ModelCapabilityStore().get(clean, "ollama")
-        return cap, resolve_capability_state(cap)
-
-    def _acknowledge_local_model_tools(self, warning: str, shown_title: str) -> bool:
-        answer = QMessageBox.warning(
-            self,
-            "Model not verified for tool calling",
-            f"{warning}\n\n"
-            "Tool-dependent tasks need a model verified for structured tool calling. "
-            "Use this model anyway for this task?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        return answer == QMessageBox.StandardButton.Yes
-
     @Slot(object)
     def _dispatch_acp_event(self, event: ACPEvent) -> None:
         """Route ACP events to the GUI thread.
@@ -338,6 +247,8 @@ class ChatPanelKiloMixin:
         reach this sink.
         """
         if isinstance(event, PermissionRequest):
+            return
+        if self._kilo_task_belongs_to_other_workspace():
             return
         event_type = type(event).__name__
         if event_type in {
@@ -373,6 +284,44 @@ class ChatPanelKiloMixin:
             if selected_option is not None
             else "denied/cancelled"
         )
+        approved = selected_option is not None and selected_option.kind in {
+            "allow_once",
+            "allow_always",
+        }
+        call = request.tool_call or {}
+        tool_call_id = str(call.get("toolCallId") or call.get("tool_call_id") or "")
+        ledger = getattr(self, "_native_change_ledger", None)
+        records = ledger.for_tool_call(tool_call_id) if ledger is not None else []
+        change_set_id = getattr(self, "_pending_native_change_set", "") or ""
+        self._pending_native_change_set = ""
+        service = self._change_set_service()
+        if approved and records:
+            # The reviewed baseline must still hold right before Kilo writes.
+            for record in records:
+                ok, why = check_baseline(record)
+                if ok:
+                    continue
+                approved = False
+                selected_id = None
+                selected_option = None
+                self._append_html(
+                    "<pre>[change review] Stale proposal rejected: "
+                    f"{_esc(why)}. Nothing was written; re-run the request to review fresh content.</pre>"
+                )
+                if change_set_id and service is not None:
+                    try:
+                        service.invalidate(change_set_id, why)
+                    except Exception:
+                        pass
+                break
+        if approved and records:
+            checkpoint_id = self._backup_native_changes(records)
+            stamp = time.time()
+            for record in records:
+                record.approved_at = stamp
+                if checkpoint_id:
+                    record.backup_checkpoint_id = checkpoint_id
+            self._persist_native_ledger()
         worker = self._kilo_worker
         if worker is not None:
             try:
@@ -380,10 +329,25 @@ class ChatPanelKiloMixin:
             except RuntimeError as exc:
                 self._append_html(f"<pre>[permission response error] {_esc(str(exc))}</pre>")
         self._audit_kilo_permission(request, selected_option)
-        approved = selected_option is not None and selected_option.kind in {
-            "allow_once",
-            "allow_always",
-        }
+        if change_set_id:
+            if approved:
+                from aura.core.native_change_review import approve_native_change_set
+
+                approve_native_change_set(
+                    service,
+                    change_set_id,
+                    workspace_root=getattr(self, "_kilo_task_cwd", "")
+                    or str(self.state.workspace.root or ""),
+                )
+            else:
+                from aura.core.native_change_review import reject_native_change_set
+
+                reject_native_change_set(service, change_set_id)
+        if not approved and records:
+            for record in records:
+                if record.verification_status == "pending":
+                    record.verification_status = "rejected"
+            self._persist_native_ledger()
         self.activity.emit(
             "run" if approved else "fail",
             "Kilo permission answered",
@@ -442,106 +406,31 @@ class ChatPanelKiloMixin:
         except (OSError, sqlite3.Error) as exc:
             self._append_html(f"<pre>[audit error] {_esc(str(exc))}</pre>")
 
-
-
     @Slot(int, str, str)
     def _maybe_title_session(self, session_id: str, *, shown_title: str = "") -> None:
-        """Generate a session title after the turn completes, never mid-stream.
-
-        Title/summary generation competes with the active reply for GPU budget;
-        deferring it keeps first-token latency fast and avoids showing a half
-        written title on the transcript header.
-        """
+        """Label an untitled session with a short title from the first prompt."""
         session_id = session_id or self._kilo_session_id
-        if not session_id:
+        if not session_id or not shown_title:
             return
-        from aura.core.title_generation import maybe_generate_title
-
-        maybe_generate_title(
-            self.state.storage,
-            session_id,
-            shown_title,
-            parent=self,
-            on_done=lambda title: self._apply_session_title(session_id, title),
-        )
-    @Slot()
-    def _fit_prompt_to_budget(
-        self, prompt: str, raw_title: str, model: str
-    ) -> tuple[str, dict]:
-        from aura.core.agent_budget import (
-            PromptBudgetError,
-            compute_prompt_budget,
-            trim_text_to_tokens,
-            with_prompt_estimate,
-        )
-        from aura.core.context_budget import estimate_tokens
-        from aura.integrations.ollama_runtime import OllamaRuntimeManager
-
-        configured = 16384
-        runtime_context = 0
-        runtime_source = ""
-        model_max = 0
+        storage = self.state.storage
         try:
-            cfg_ai = getattr(self.state.config_service.config, "ai", None)
-            configured = int(getattr(cfg_ai, "ollama_context_tokens", 0) or configured)
-        except Exception:
-            pass
-        if model.startswith("ollama/"):
-            try:
-                manager = OllamaRuntimeManager()
-                model_max = manager.model_max_context(model)
-                info = manager.effective_context(
-                    model,
-                    configured_context=configured,
-                    model_max_context=model_max,
-                    pinned_context=configured,
-                )
-                runtime_context = int(info.get("runtime_context") or 0)
-                runtime_source = str(info.get("source") or "")
-                model_max = int(info.get("model_max_context") or model_max)
-            except Exception:
-                pass
-        budget = compute_prompt_budget(
-            model=model,
-            model_context=model_max or None,
-            configured_context=configured,
-            runtime_context=runtime_context or None,
-            runtime_source=runtime_source,
-            prompt_tokens=estimate_tokens(prompt),
-        )
-        if budget.fits:
-            return prompt, budget.to_dict()
-        user_tail = raw_title if raw_title and prompt.endswith(raw_title) else ""
-        context_text = prompt[: -len(user_tail)].rstrip() if user_tail else prompt
-        required = estimate_tokens(context_text) + estimate_tokens(user_tail)
-        if required <= budget.available_input:
-            return prompt, budget.to_dict()
-        user_tokens = estimate_tokens(user_tail)
-        if user_tokens + 64 > budget.available_input:
-            raise PromptBudgetError(
-                "The request alone exceeds the available input budget "
-                f"({budget.available_input:,} tokens). Shorten the message or raise "
-                "OLLAMA_CONTEXT_LENGTH on the Ollama server.",
-                budget=budget,
+            existing = (
+                storage.get_session_title(session_id)
+                if hasattr(storage, "get_session_title")
+                else ""
             )
-        allowance = max(32, budget.available_input - user_tokens - 64)
-        trimmed = trim_text_to_tokens(context_text, allowance, keep="middle")
-        trimmed += "\n…[context trimmed to fit the effective model context]…"
-        final_prompt = (trimmed + "\n\n" + user_tail).strip() if user_tail else trimmed
-        final = with_prompt_estimate(
-            budget,
-            estimate_tokens(final_prompt),
-            {"context": estimate_tokens(trimmed), "user": user_tokens},
-        )
-        data = final.to_dict()
-        data["trimmed"] = True
-        data["warnings"] = [
-            f"Prompt exceeded the {final.available_input:,}-token input budget "
-            f"(effective context {final.effective_context:,}); middle context was trimmed "
-            "while preserving the task start, the latest context and the current request.",
-            *final.warnings,
-        ]
-        return final_prompt, data
+        except Exception:
+            existing = ""
+        if 4 <= len(existing) <= 80:
+            return
+        if len(shown_title) < 4 or shown_title.startswith("kilo-session"):
+            return
+        text = " ".join(shown_title.split())
+        if len(text) > 80:
+            text = text[:79].rstrip() + "…"
+        if len(text) >= 4:
+            self._apply_session_title(session_id, text)
+
     def _execute_active_plan(self) -> None:
         if self.is_running():
             return

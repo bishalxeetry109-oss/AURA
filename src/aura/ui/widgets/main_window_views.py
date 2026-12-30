@@ -357,7 +357,10 @@ class MainWindowViewsMixin:
     def _apply_timeline_git(
         self, path: str, rel: str, commits: object, local_events: list[dict], target
     ) -> None:
-        editor = self.editor_tabs.current_editor()
+        try:
+            editor = self.editor_tabs.current_editor()
+        except RuntimeError:
+            return
         current_path = getattr(editor, "path", None) if editor is not None else None
         if path != current_path:
             return

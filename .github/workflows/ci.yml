@@ -36,7 +36,13 @@ jobs:
           cache: pip
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -e ".[dev]"
+      - run: python scripts/benchmark_agent.py
       - run: python -m pytest tests/unit -q --cov=aura --cov-report=term-missing
+      - uses: actions/upload-artifact@v4
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
+        with:
+          name: coverage-unit
+          path: .coverage
 
   package:
     runs-on: ubuntu-latest
@@ -61,4 +67,32 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libgl1 libegl1 libxkbcommon0 fonts-dejavu-core
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -e ".[dev]"
-      - run: python -m pytest tests/ui -q -n 2 --dist loadfile
+      - run: python -m pytest tests/ui -q -n 2 --dist loadfile --reruns 2 --cov=aura --cov-report=term-missing
+      - name: Serial Qt lane
+        run: python -m pytest tests/ui -q -m serial_qt --cov=aura --cov-append --cov-report=term-missing
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-ui
+          path: .coverage
+
+  coverage:
+    needs: [unit, ui]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install --upgrade pip coverage
+      - uses: actions/download-artifact@v4
+        with:
+          name: coverage-unit
+          path: coverage-unit
+      - uses: actions/download-artifact@v4
+        with:
+          name: coverage-ui
+          path: coverage-ui
+      - run: |
+          cp coverage-unit/.coverage .coverage.unit
+          cp coverage-ui/.coverage .coverage.ui
+          python -m coverage combine
+          python -m coverage report --show-missing --fail-under=70

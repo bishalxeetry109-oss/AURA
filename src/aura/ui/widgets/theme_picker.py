@@ -6,6 +6,7 @@ emits the theme key; the hidden combo box in Settings stays the data source.
 """
 from __future__ import annotations
 
+from aura.ui.motion import motion_allowed
 from aura.ui.qt import (
     QColor,
     QEasingCurve,
@@ -65,6 +66,7 @@ class ThemeSwatch(QWidget):
         self._tokens: dict = _tokens_for(key)
         self._selected = False
         self._hover = 0.0
+        self._columns = 1
         self._hover_anim = QVariantAnimation(self)
         self._hover_anim.setDuration(140)
         self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -93,6 +95,10 @@ class ThemeSwatch(QWidget):
 
     def _animate_hover(self, target: float) -> None:
         self._hover_anim.stop()
+        if not motion_allowed():
+            self._hover = float(target)
+            self.update()
+            return
         self._hover_anim.setStartValue(self._hover)
         self._hover_anim.setEndValue(target)
         self._hover_anim.start()
@@ -122,6 +128,10 @@ class ThemeSwatch(QWidget):
             return
         super().mouseReleaseEvent(event)
 
+    def set_columns(self, columns: int) -> None:
+        """Grid width, so Up/Down move by one row."""
+        self._columns = max(1, int(columns))
+
     def keyPressEvent(self, event) -> None:  # noqa: N802 (Qt API)
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
             self.picked.emit(self._key)
@@ -129,6 +139,11 @@ class ThemeSwatch(QWidget):
             return
         if event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right):
             self.navigate.emit(-1 if event.key() == Qt.Key.Key_Left else 1)
+            event.accept()
+            return
+        if event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            step = self._columns if event.key() == Qt.Key.Key_Down else -self._columns
+            self.navigate.emit(step)
             event.accept()
             return
         super().keyPressEvent(event)
@@ -296,6 +311,10 @@ class AccentSwatch(QWidget):
 
     def _animate_hover(self, target: float) -> None:
         self._hover_anim.stop()
+        if not motion_allowed():
+            self._hover = float(target)
+            self.update()
+            return
         self._hover_anim.setStartValue(self._hover)
         self._hover_anim.setEndValue(target)
         self._hover_anim.start()
@@ -482,6 +501,7 @@ class ThemePicker(QWidget):
         self._columns = columns
         self._width_columns = max(1, min(total, int(columns)))
         for swatch in self._swatches.values():
+            swatch.set_columns(columns)
             self._grid.removeWidget(swatch)
         for index, swatch in enumerate(self._swatches.values()):
             self._grid.addWidget(swatch, index // columns, index % columns)

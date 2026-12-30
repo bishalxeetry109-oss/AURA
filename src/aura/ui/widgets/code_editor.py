@@ -6,8 +6,6 @@ import re
 import shutil
 import subprocess
 import threading
-import time
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -15,12 +13,6 @@ from aura.core.editor_ai_api import (
     normalize_edits,
     surrounding_context,
     unified_diff_for_edits,
-)
-from aura.core.inline_completion import (
-    DEFAULT_COMPLETION_BASE_URL,
-    DEFAULT_COMPLETION_MODEL,
-    InlineCompletionController,
-    make_ollama_fim_poster,
 )
 from aura.core.lsp_bridge import LSPBridge
 from aura.core.lsp_client import (
@@ -75,7 +67,6 @@ from aura.ui.widgets.code_editor_inline import (
     _preserve_case,
 )
 from aura.ui.widgets.code_editor_workers import (
-    _CompletionWorker,
     _GitBaselineWorker,
     _HoverWorker,
     _LineNumberArea,
@@ -180,20 +171,6 @@ class CodeEditorWidget(QPlainTextEdit):
         self._ghost_text = ""
         self._ghost_color = QColor(DEFAULT_TOKENS["editor_fg"])
         self._ghost_color.setAlpha(125)
-        self._completion_enabled = True
-        self._completion_suppressed: Callable[[], bool] | None = None
-        self._completion_coordinator: Any | None = None
-        self._completion_model = DEFAULT_COMPLETION_MODEL
-        self._completion_controller = InlineCompletionController(
-            make_ollama_fim_poster(DEFAULT_COMPLETION_BASE_URL), DEFAULT_COMPLETION_MODEL
-        )
-        self._completion_anchor: tuple[int, int] | None = None  # (request id, cursor position)
-        self._completion_worker: _CompletionWorker | None = None
-        self._completion_timer = QTimer(self)
-        self._completion_timer.setSingleShot(True)
-        self._completion_timer.setInterval(400)
-        self._completion_timer.timeout.connect(self._request_completion)
-        self.textChanged.connect(self._on_completion_text_changed)
         self._debug_variables: dict[str, str] = {}
         self._debug_line = 0
         self._debug_tooltip_word = ""
@@ -1555,98 +1532,8 @@ class CodeEditorWidget(QPlainTextEdit):
     def ghost_text(self) -> str:
         return self._ghost_text
 
-    def configure_completion(
-        self,
-        enabled: bool,
-        model: str = DEFAULT_COMPLETION_MODEL,
-        base_url: str = DEFAULT_COMPLETION_BASE_URL,
-        suppressed: Callable[[], bool] | None = None,
-        coordinator: Any | None = None,
-    ) -> None:
-        self._completion_enabled = bool(enabled)
-        self._completion_suppressed = suppressed
-        self._completion_coordinator = coordinator
-        self._completion_model = model or DEFAULT_COMPLETION_MODEL
-        self._completion_timer.stop()
-        self._clear_ghost()
-        self._completion_controller = InlineCompletionController(
-            make_ollama_fim_poster(base_url or DEFAULT_COMPLETION_BASE_URL),
-            model or DEFAULT_COMPLETION_MODEL,
-        )
-
     def _clear_ghost(self) -> None:
         self._ghost_text = ""
-        self._completion_anchor = None
-        self._completion_controller.invalidate()
-        self.viewport().update()
-
-    def _on_completion_text_changed(self) -> None:
-        self._ghost_text = ""
-        if not self._completion_enabled or not self.document().isModified():
-            self._completion_timer.stop()
-            return
-        cursor = self.textCursor()
-        if cursor.hasSelection():
-            self._completion_timer.stop()
-            return
-        text = self.toPlainText()
-        position = cursor.position()
-        request_id = self._completion_controller.schedule(text[:position], text[position:], time.monotonic())
-        if request_id is None:
-            self._completion_timer.stop()
-            return
-        self._completion_timer.start()
-
-    def _request_completion(self) -> None:
-        if not self._completion_enabled:
-            return
-        if self._completion_suppressed is not None and self._completion_suppressed():
-            return
-        if self.textCursor().hasSelection() or not self.document().isModified():
-            return
-        request = self._completion_controller.poll(time.monotonic())
-        if request is None:
-            return
-        lease = self._acquire_completion_lease(request.request_id)
-        if lease is False:
-            return
-        self._completion_anchor = (request.request_id, self.textCursor().position())
-        worker = _CompletionWorker(
-            self._completion_controller,
-            request,
-            self,
-            coordinator=self._completion_coordinator,
-            lease=lease,
-        )
-        worker.finished_with_result.connect(self._on_completion_finished)
-        worker.finished.connect(worker.deleteLater)
-        self._completion_worker = worker
-        worker.start()
-
-    def _acquire_completion_lease(self, request_id: int):
-        coordinator = self._completion_coordinator
-        if coordinator is None:
-            return None
-        try:
-            return coordinator.acquire_helper(
-                "ghost_text",
-                key=f"ghost:{self._completion_model}:{request_id}",
-                model=self._completion_model,
-                allow_during_agent=False,
-            )
-        except Exception:
-            return False
-
-    def _on_completion_finished(self, request_id: int, raw: str) -> None:
-        cleaned = self._completion_controller.accept_result(request_id, raw)
-        if not cleaned:
-            return
-        anchor = self._completion_anchor
-        if anchor is None or anchor[0] != request_id or anchor[1] != self.textCursor().position():
-            return
-        if self._completion_suppressed is not None and self._completion_suppressed():
-            return
-        self._ghost_text = cleaned
         self.viewport().update()
 
     # -- editing helpers -----------------------------------------------
@@ -2206,7 +2093,6 @@ class CodeEditor(QWidget):
         self._engine_preference = (engine or "auto").lower()
         self._monaco: MonacoEditorWidget | None = None
         self._monaco_failed = False
-        self._monaco_error = ""
         self._text_cache = ""
         self._cursor_cache = {"line": 1, "column": 1}
         self._selection_cache = {
@@ -2219,22 +2105,6 @@ class CodeEditor(QWidget):
         self._symbol_cache_key: tuple | None = None
         self._symbol_cache: list[Any] = []
         self._pending_ai_edits: list[dict[str, Any]] = []
-        self._completion_settings = {
-            "enabled": True,
-            "model": DEFAULT_COMPLETION_MODEL,
-            "base_url": DEFAULT_COMPLETION_BASE_URL,
-            "suppressed": None,
-        }
-        self._monaco_completion_controller = InlineCompletionController(
-            make_ollama_fim_poster(DEFAULT_COMPLETION_BASE_URL), DEFAULT_COMPLETION_MODEL
-        )
-        self._monaco_completion_timer = QTimer(self)
-        self._monaco_completion_timer.setSingleShot(True)
-        self._monaco_completion_timer.setInterval(400)
-        self._monaco_completion_timer.timeout.connect(self._request_monaco_completion)
-        self._monaco_completion_worker: _CompletionWorker | None = None
-        self._monaco_completion_anchor: tuple[int, int, int, int] | None = None
-        self._monaco_ghost_text = ""
         self._hover_coords = (1, 1)
         self._hover_worker: _HoverWorker | None = None
         self._hover_timer = QTimer(self)
@@ -2628,12 +2498,8 @@ class CodeEditor(QWidget):
     def _on_monaco_text_changed(self, text: str) -> None:
         self._text_cache = text
         self._dirty = True
-        self._monaco_ghost_text = ""
         if self._monaco is not None:
             self._monaco.clear_ghost_text()
-        self._monaco_completion_controller.invalidate()
-        self._monaco_completion_timer.stop()
-        self._schedule_monaco_completion()
         self.text_changed.emit()
         self._lsp_change_timer.start()
 
@@ -2641,106 +2507,7 @@ class CodeEditor(QWidget):
         self._cursor_cache = {"line": line, "column": column}
         if self._monaco is not None:
             self._selection_cache = self._monaco.selection()
-        self._monaco_completion_controller.invalidate()
-        self._monaco_completion_timer.stop()
-        self._schedule_monaco_completion()
         self.cursor_position_changed.emit(line, column)
-
-    def _monaco_prefix_and_suffix(self) -> tuple[str, str]:
-        text = self.text()
-        cursor = self.get_cursor_position()
-        line = max(1, int(cursor.get("line", 1)))
-        column = max(1, int(cursor.get("column", 1)))
-        lines = text.splitlines(keepends=True)
-        offset = 0
-        if lines:
-            safe_line = min(line, len(lines))
-            offset = sum(len(item) for item in lines[: safe_line - 1])
-            content = lines[safe_line - 1].rstrip("\r\n")
-            offset += max(0, min(column - 1, len(content)))
-        return text[:offset], text[offset:]
-
-    def _schedule_monaco_completion(self) -> None:
-        settings = self._completion_settings
-        if not settings.get("enabled"):
-            return
-        suppressed = settings.get("suppressed")
-        if callable(suppressed) and suppressed():
-            return
-        if self._selection_cache.get("text"):
-            return
-        prefix, suffix = self._monaco_prefix_and_suffix()
-        if not (prefix.strip() or suffix.strip()):
-            return
-        request_id = self._monaco_completion_controller.schedule(prefix, suffix, time.monotonic())
-        if request_id is None:
-            return
-        self._monaco_completion_timer.start()
-
-    def _request_monaco_completion(self) -> None:
-        if self.engine_name() != "monaco" or self._monaco is None:
-            return
-        settings = self._completion_settings
-        if not settings.get("enabled"):
-            return
-        suppressed = settings.get("suppressed")
-        if callable(suppressed) and suppressed():
-            return
-        request = self._monaco_completion_controller.poll(time.monotonic())
-        if request is None:
-            return
-        cursor = self.get_cursor_position()
-        prefix, _suffix = self._monaco_prefix_and_suffix()
-        coordinator = getattr(self, "_completion_coordinator", None)
-        lease = None
-        if coordinator is not None:
-            try:
-                lease = coordinator.acquire_helper(
-                    "ghost_text",
-                    key=f"monaco-ghost:{self.path}:{request.request_id}",
-                    model=str(self._completion_settings.get("model", "")),
-                    allow_during_agent=False,
-                )
-            except Exception:
-                return
-        self._monaco_completion_anchor = (
-            request.request_id,
-            int(cursor.get("line", 1)),
-            int(cursor.get("column", 1)),
-            len(prefix),
-        )
-        worker = _CompletionWorker(
-            self._monaco_completion_controller,
-            request,
-            self,
-            coordinator=coordinator,
-            lease=lease,
-        )
-        worker.finished_with_result.connect(self._on_monaco_completion_finished)
-        worker.finished.connect(worker.deleteLater)
-        self._monaco_completion_worker = worker
-        worker.start()
-
-    def _on_monaco_completion_finished(self, request_id: int, raw: str) -> None:
-        cleaned = self._monaco_completion_controller.accept_result(request_id, raw)
-        if not cleaned or self._monaco is None:
-            return
-        cursor = self.get_cursor_position()
-        prefix, _suffix = self._monaco_prefix_and_suffix()
-        anchor = self._monaco_completion_anchor
-        current = (
-            request_id,
-            int(cursor.get("line", 1)),
-            int(cursor.get("column", 1)),
-            len(prefix),
-        )
-        if anchor != current:
-            return
-        suppressed = self._completion_settings.get("suppressed")
-        if callable(suppressed) and suppressed():
-            return
-        self._monaco_ghost_text = cleaned
-        self._monaco.set_ghost_text(cleaned)
 
     def _on_monaco_save_requested(self, text: str) -> None:
         self._text_cache = text
@@ -2776,7 +2543,6 @@ class CodeEditor(QWidget):
             handler(path, edits)
 
     def _on_monaco_failed(self, message: str) -> None:
-        self._monaco_error = message
         self._monaco_failed = True
         self._recover_native(message)
 
@@ -3970,31 +3736,6 @@ class CodeEditor(QWidget):
         )
         self._send_editor_preferences()
 
-    def configure_completion(
-        self, enabled: bool, model: str, base_url: str, suppressed=None, coordinator=None
-    ) -> None:
-        base = base_url or DEFAULT_COMPLETION_BASE_URL
-        self._completion_coordinator = coordinator
-        self._completion_settings = {
-            "enabled": bool(enabled),
-            "model": model or DEFAULT_COMPLETION_MODEL,
-            "base_url": base,
-            "suppressed": suppressed,
-            "coordinator": coordinator,
-        }
-        self._monaco_completion_controller = InlineCompletionController(
-            make_ollama_fim_poster(base), model or DEFAULT_COMPLETION_MODEL
-        )
-        if not enabled:
-            self._monaco_completion_timer.stop()
-            if self._monaco is not None:
-                self._monaco.clear_ghost_text()
-            self._monaco_ghost_text = ""
-        coordinator = getattr(self, "_completion_coordinator", None)
-        self.editor.configure_completion(enabled, model, base, suppressed, coordinator)
-        monaco = self._monaco
-        if monaco is not None:
-            monaco.set_options({"wordWrap": self.editor.lineWrapMode() == QPlainTextEdit.LineWrapMode.WidgetWidth})
 
     # -- AI editing foundation (Cursor-style APIs) ---------------------
     def get_selected_text(self) -> str:
@@ -4125,14 +3866,12 @@ class CodeEditor(QWidget):
 
     def set_ghost_text(self, text: str) -> None:
         if self.engine_name() == "monaco" and self._monaco is not None:
-            self._monaco_ghost_text = str(text or "")
             self._monaco.set_ghost_text(text)
             return
         self.editor._ghost_text = str(text or "")  # noqa: SLF001
         self.editor.viewport().update()
 
     def clear_ghost_text(self) -> None:
-        self._monaco_ghost_text = ""
         if self.engine_name() == "monaco" and self._monaco is not None:
             self._monaco.clear_ghost_text()
             return
@@ -4141,8 +3880,7 @@ class CodeEditor(QWidget):
 
     def accept_ghost_text(self) -> str:
         if self.engine_name() == "monaco" and self._monaco is not None:
-            self._monaco_ghost_text = ""
-            return self._monaco.accept_ghost_text()
+                return self._monaco.accept_ghost_text()
         ghost = self.editor._ghost_text  # noqa: SLF001
         self.editor._ghost_text = ""  # noqa: SLF001
         if ghost:

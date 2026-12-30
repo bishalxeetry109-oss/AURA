@@ -95,7 +95,6 @@ class CodingRecoveryService:
         self._lock = threading.RLock()
         self._recovered = False
         self._last_records: list[TaskRecoveryRecord] = []
-        self._active_recovery_count = 0
         self._app_store = self._resolve_store()
         self._clock = clock
 
@@ -146,7 +145,6 @@ class CodingRecoveryService:
         with self._lock:
             if self._recovered:
                 return list(self._last_records)
-            self._active_recovery_count += 1
         try:
             records: list[TaskRecoveryRecord] = []
             issue_records: list[TaskRecoveryRecord] = []
@@ -260,9 +258,6 @@ class CodingRecoveryService:
             with self._lock:
                 self._last_records = [failed]
             return [failed]
-        finally:
-            with self._lock:
-                self._active_recovery_count -= 1
 
     def _classify_task(self, task: Any) -> TaskRecoveryRecord:
         task_state = str(

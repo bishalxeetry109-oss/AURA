@@ -11,6 +11,7 @@ from typing import Any, TypeAlias
 from aura.integrations.acp_protocol import (
     ACPValidationError,
     parse_rpc_envelope,
+    valid_rpc_id,
     validate_initialize_result,
     validate_method_params,
     validate_permission_request,
@@ -112,17 +113,6 @@ class PromptTimeoutPolicy:
             stall_timeout=900.0,
             prompt_timeout=3600.0,
         )
-
-    @classmethod
-    def automation(cls, timeout: float = 1800.0) -> PromptTimeoutPolicy:
-        total = max(60.0, float(timeout))
-        return cls(
-            name="automation",
-            first_event_timeout=min(180.0, total / 2),
-            stall_timeout=min(300.0, total / 2),
-            prompt_timeout=total,
-        )
-
 
 @dataclass(frozen=True)
 class ACPOption:
@@ -570,15 +560,13 @@ class KiloACPClient:
             self.auth_status = "unauthenticated"
         return result
 
-    def create_session(
-        self, cwd: str, *, mcp_servers: list[dict[str, Any]] | None = None
-    ) -> dict[str, Any]:
+    def create_session(self, cwd: str) -> dict[str, Any]:
         self._require_initialized()
         working_directory = str(Path(cwd).resolve())
         started = time.perf_counter()
         result = self._request(
             "session/new",
-            {"cwd": working_directory, "mcpServers": list(mcp_servers or [])},
+            {"cwd": working_directory, "mcpServers": []},
         )
         state = self._register_session(result, working_directory)
         self.current_session_id = self._session_id(result)
@@ -591,7 +579,6 @@ class KiloACPClient:
         cwd: str,
         *,
         replay_events: bool = False,
-        mcp_servers: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         if not self.get_capabilities().load_session:
             raise ACPUnsupportedOperation("Kilo did not advertise session/load support")
@@ -612,7 +599,7 @@ class KiloACPClient:
                 {
                     "sessionId": session_id,
                     "cwd": working_directory,
-                    "mcpServers": list(mcp_servers or []),
+                    "mcpServers": [],
                 },
             )
         finally:
@@ -885,7 +872,6 @@ class KiloACPClient:
         session_id: str,
         cwd: str,
         *,
-        mcp_servers: list[dict[str, Any]] | None = None,
         replay_events: bool = False,
     ) -> dict[str, Any]:
         """Return a usable session, recovering by load or recreate if needed."""
@@ -897,7 +883,6 @@ class KiloACPClient:
                     session_id,
                     cwd,
                     replay_events=replay_events,
-                    mcp_servers=mcp_servers,
                 )
                 with self._lock:
                     self._last_recovery = {
@@ -918,7 +903,7 @@ class KiloACPClient:
                         ACPErrorInfo(None, f"Session restore failed; starting a replacement session: {failure}"),
                     )
                 )
-        created = self.create_session(cwd, mcp_servers=mcp_servers)
+        created = self.create_session(cwd)
         active = str(created.get("sessionId", ""))
         with self._lock:
             self._last_recovery = {
@@ -1265,20 +1250,6 @@ class KiloACPClient:
                 if len(self._task_history) > 50:
                     self._task_history = self._task_history[-50:]
 
-    def recover(self, cwd: str, session_id: str = "") -> ACPCapabilities:
-        """Reconnect after a crashed process and optionally restore a session."""
-        capabilities = self.reconnect(cwd)
-        with self._lock:
-            self._task_state = "recovered" if not session_id else "recovering_session"
-        if session_id and capabilities.load_session:
-            try:
-                self.load_session(session_id, cwd)
-            except Exception as exc:
-                self._last_error = f"{type(exc).__name__}: {exc}"
-            finally:
-                self._set_task_state("recovered", session_id, "session restored")
-        return capabilities
-
     def shutdown(self) -> None:
         with self._lock:
             timer = self._cancel_timer
@@ -1311,15 +1282,6 @@ class KiloACPClient:
                     process.wait(timeout=2)
             except Exception:
                 pass
-
-    def reconnect(self, cwd: str) -> ACPCapabilities:
-        self.shutdown()
-        try:
-            self.connect(cwd)
-            return self.initialize()
-        finally:
-            with self._lock:
-                self._reconnect_count += 1
 
     def _on_notification(self, message: dict[str, Any]) -> None:
         method = message.get("method")
@@ -1362,7 +1324,7 @@ class KiloACPClient:
                 error={"code": -32601, "message": f"Unsupported client method: {method}"},
             )
             return
-        if not isinstance(params, dict) or not self._valid_id(request_id):
+        if not isinstance(params, dict) or not valid_rpc_id(request_id):
             self._require_transport().respond(
                 request_id,
                 error={"code": -32602, "message": "Malformed permission request"},

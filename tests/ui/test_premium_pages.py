@@ -176,6 +176,39 @@ def test_history_page_uses_cards_pills_and_empty_stage(qapp) -> None:
         page.close()
 
 
+def test_history_shelf_paints_a_lit_tray(qapp) -> None:
+    from aura.ui.theme.palettes import PALETTES
+    from aura.ui.widgets.premium_pages import HistoryShelf
+
+    shelf = HistoryShelf()
+    shelf.resize(520, 320)
+    shelf.set_tokens(PALETTES["aurora"])
+    shelf.show()
+    qapp.processEvents()
+    try:
+        image = shelf.grab().toImage()
+        assert not image.isNull()
+        center = image.pixelColor(image.width() // 2, image.height() // 2)
+        assert center.alpha() > 40
+    finally:
+        shelf.close()
+
+
+def test_history_page_hosts_the_shelf(qapp) -> None:
+    from aura.ui.widgets.premium_pages import HistoryShelf
+    from aura.ui.widgets.session_history import SessionHistoryPage
+
+    page = SessionHistoryPage()
+    page.resize(1000, 640)
+    page.show()
+    qapp.processEvents()
+    try:
+        assert isinstance(page.list_shelf, HistoryShelf)
+        assert page.list.parentWidget() is page.list_shelf
+    finally:
+        page.close()
+
+
 def test_history_card_delegate_paints_selection_state(qapp) -> None:
     from aura.ui.qt import QListWidget, QListWidgetItem
     from aura.ui.widgets.premium_pages import (

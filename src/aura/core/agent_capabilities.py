@@ -23,14 +23,12 @@ class AgentCapability(StrEnum):
     VERIFY_CHANGE = "verify_change"
     ROLLBACK_CHANGE = "rollback_change"
 
-
 class CapabilityState(StrEnum):
     ALLOWED = "allowed"
     REQUIRES_USER_ACTION = "requires_user_action"
     DENIED_UNTIL_APPROVAL = "denied_until_approval"
     ALLOWED_AFTER_APPROVED_APPLICATION = "allowed_after_approved_application"
     DENIED = "denied"
-
 
 DEFAULT_CAPABILITY_STATES: dict[AgentCapability, CapabilityState] = {
     AgentCapability.READ_WORKSPACE: CapabilityState.ALLOWED,
@@ -48,8 +46,6 @@ DEFAULT_CAPABILITY_STATES: dict[AgentCapability, CapabilityState] = {
 
 USER_ACTOR = "user"
 MODEL_ACTOR = "model"
-SYSTEM_ACTOR = "system"
-
 
 @dataclass
 class AgentPermissionModel:
@@ -61,9 +57,6 @@ class AgentPermissionModel:
 
     def state_for(self, capability: AgentCapability) -> CapabilityState:
         return self.states.get(capability, CapabilityState.DENIED)
-
-    def state_dict(self) -> dict[str, str]:
-        return {cap.value: state.value for cap, state in self.states.items()}
 
     def can_execute(
         self,
@@ -91,5 +84,3 @@ class AgentPermissionModel:
             }
         return False
 
-    def require_user_approval(self) -> bool:
-        return self.state_for(AgentCapability.APPROVE_CHANGE) is CapabilityState.REQUIRES_USER_ACTION

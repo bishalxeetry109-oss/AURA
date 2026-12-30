@@ -199,17 +199,7 @@ def _kilo_label_texts(project_root: Path | None, expected_model: str) -> tuple[s
     ext_text = "Unavailable"
     try:
         rules = discover_rules(project_root)
-        mcp_global = KiloConfigManager(default_global_config_path()).list_mcp_servers()
-        mcp_proj = (
-            KiloConfigManager(default_project_config_path(project_root)).list_mcp_servers()
-            if project_root is not None
-            else {}
-        )
-        mcp_names = sorted({*mcp_global.keys(), *mcp_proj.keys()})
-        mcp_text = ", ".join(mcp_names[:4]) if mcp_names else "none"
-        if len(mcp_names) > 4:
-            mcp_text += f" (+{len(mcp_names) - 4})"
-        ext_text = f"{len(rules)} rule file(s) | MCP servers ({len(mcp_names)}): {mcp_text}"
+        ext_text = f"{len(rules)} rule file(s)"
     except Exception:
         pass
     return f"{scope}: {target} ({exists}){effective_msg}", ext_text
@@ -529,12 +519,6 @@ class ModelDialog(QDialog):
         if base.lower().endswith("/v1"):
             base = base[:-3].rstrip("/")
         base_v1 = base + "/v1"
-        try:
-            from aura.integrations.ollama_tool_bridge import ensure_tool_bridge
-
-            base_v1 = ensure_tool_bridge(base_v1)
-        except Exception:
-            pass
         root = str(self._project_root) if self._project_root is not None else str(Path.cwd())
         cfg_path = self._kilo_config_target()
         self.test_kilo_btn.setEnabled(False)
@@ -753,12 +737,6 @@ class ModelDialog(QDialog):
         if base.lower().endswith("/v1"):
             base = base[:-3].rstrip("/")
         base_v1 = base + "/v1"
-        try:
-            from aura.integrations.ollama_tool_bridge import ensure_tool_bridge
-
-            base_v1 = ensure_tool_bridge(base_v1)
-        except Exception:
-            pass
         answer = QMessageBox.question(
             self,
             "Apply to Kilo config",

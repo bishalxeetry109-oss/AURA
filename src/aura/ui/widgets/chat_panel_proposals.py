@@ -10,7 +10,6 @@ from aura.core.kilo_change_proposals import (
     ProposalProvenanceError,
     ProposalResponseProvenance,
     create_change_set_from_response,
-    response_digest,
     validate_proposal_provenance,
 )
 from aura.ui.motion import single_shot
@@ -246,8 +245,6 @@ class ChatPanelProposalMixin:
                         )
                         or list(current_plan.files_to_inspect),
                     )
-                    self._last_scope_validation = scope
-                    self._last_scope_plan = current_plan
                     current_plan.scope_status = scope.outcome.value
                     current_plan.scope_warnings = list(scope.warnings)
                     current_plan.scope_errors = list(scope.errors)
@@ -320,7 +317,6 @@ class ChatPanelProposalMixin:
                 task_id=getattr(self, "_kilo_task_id", "") or session_id,
             )
         except ChangeProposalFormatError as exc:
-            self._last_invalid_proposal_digest = response_digest(response_text)
             self._set_proposal_lifecycle("format_rejected")
             return self._report_proposal_failure(
                 "Format rejected",

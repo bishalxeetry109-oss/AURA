@@ -15,9 +15,7 @@ advanced    Everything runs except deny-pattern matches, which are refused.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Literal
 
 
 class CommandClass(Enum):
@@ -30,22 +28,6 @@ class CommandClass(Enum):
     BLOCKED = "blocked"
 
 
-class ApprovalDecision(Enum):
-    """Final decision on whether to execute a command."""
-
-    ALLOW = "allow"
-    ASK = "ask"
-    DENY = "deny"
-
-
-@dataclass
-class DecisionResult:
-    """Result of policy evaluation for a command."""
-
-    decision: ApprovalDecision
-    command_class: CommandClass
-    reason: str
-    matched_rule: str | None = None
 
 
 # -- Blocked patterns (never allowed) ---------------------------------------
@@ -157,20 +139,6 @@ _READ_ONLY_PATTERNS = [
 ]
 
 
-# -- Secret patterns for redaction ---------------------------------------
-_SECRET_PATTERNS = [
-    r"sk-[a-zA-Z0-9_-]{16,}",  # OpenAI-style keys
-    r"sk-ant-[a-zA-Z0-9_-]{10,}",  # Anthropic-style keys
-    r"gh[pousr]_[a-zA-Z0-9]{20,}",  # GitHub PAT / OAuth / App tokens
-    r"AKIA[0-9A-Z]{16}",  # AWS access key
-    r"AIza[0-9A-Za-z_-]{35}",  # Google API key
-    r"xoxb-[a-zA-Z0-9-]{10,}",  # Slack bot token
-    r"Bearer\s+[a-zA-Z0-9\-._~+/]+",  # Bearer tokens
-    r"api[_-]?key\s*[:=]\s*['\"]?[a-zA-Z0-9\-._~+/]+",
-    r"password\s*[:=]\s*['\"]?[^\s'\"]+",
-    r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
-]
-
 
 MODES = ("supervised", "trusted", "advanced")
 MODE_LABELS = {"supervised": "Supervised", "trusted": "Trusted", "advanced": "Advanced"}
@@ -248,26 +216,6 @@ def classify_command(cmd: str) -> CommandClass:
     return CommandClass.WRITE_LOCAL
 
 
-def redact_secrets(text: str) -> str:
-    """Redact secret patterns from text.
-
-    Replaces detected secrets with [REDACTED] markers.
-    """
-    result = text
-    for pattern in _SECRET_PATTERNS:
-        result = re.sub(pattern, "[REDACTED]", result, flags=re.IGNORECASE)
-    return result
-
-
-def redact_args(value: Any) -> Any:
-    """Recursively redact secret-looking strings inside tool arguments."""
-    if isinstance(value, dict):
-        return {key: redact_args(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [redact_args(item) for item in value]
-    if isinstance(value, str):
-        return redact_secrets(value)
-    return value
 
 
 def normalize_mode(mode: str) -> str:
@@ -402,22 +350,7 @@ def describe(mode: str) -> str:
     }.get(normalize_mode(mode), "")
 
 
-def classify_command_risk(command: str) -> str:
-    """Classify a command by risk level using the policy engine.
 
-    Returns: "blocked", "destructive", "network", "write_local", "read_only"
-    """
-    return classify_command(command).value
-
-
-def redact_command_secrets(command: str) -> str:
-    """Redact secrets from a command string for logging/display."""
-    return redact_secrets(command)
-
-
-def redact_tool_args(args: Any) -> Any:
-    """Redact secrets inside tool arguments before they are logged."""
-    return redact_args(args)
 
 
 def check_command_policy(mode: str, command: str, deny_patterns: list[str] | None = None) -> tuple[str, str]:
@@ -450,125 +383,3 @@ def check_command_policy(mode: str, command: str, deny_patterns: list[str] | Non
     return "ask", "Unknown permission mode"
 
 
-class ApprovalPolicy:
-    """Policy engine for command approval decisions."""
-
-    def __init__(
-        self,
-        mode: Literal["always_ask", "auto_trusted", "auto_workspace", "deny_untrusted"] = "always_ask",
-        trusted_workspaces: set[str] | None = None,
-        allowlist: list[str] | None = None,
-        denylist: list[str] | None = None,
-    ) -> None:
-        self.mode = mode
-        self.trusted_workspaces = trusted_workspaces or set()
-        self.allowlist = allowlist or []
-        self.denylist = denylist or []
-
-    def evaluate(
-        self,
-        cmd: str,
-        workspace_path: str | None = None,
-    ) -> DecisionResult:
-        """Evaluate a command against the policy."""
-        cmd_class = classify_command(cmd)
-
-        for pattern in self.denylist:
-            if re.search(pattern, cmd, re.IGNORECASE):
-                return DecisionResult(
-                    decision=ApprovalDecision.DENY,
-                    command_class=cmd_class,
-                    reason="Command matches denylist pattern",
-                    matched_rule=pattern,
-                )
-
-        for pattern in self.allowlist:
-            if re.search(pattern, cmd, re.IGNORECASE):
-                return DecisionResult(
-                    decision=ApprovalDecision.ALLOW,
-                    command_class=cmd_class,
-                    reason="Command matches allowlist pattern",
-                    matched_rule=pattern,
-                )
-
-        if cmd_class == CommandClass.BLOCKED:
-            return DecisionResult(
-                decision=ApprovalDecision.DENY,
-                command_class=cmd_class,
-                reason="Command is blocked by policy (destructive system operation)",
-            )
-
-        is_trusted = workspace_path is not None and workspace_path in self.trusted_workspaces
-
-        if self.mode == "always_ask":
-            return DecisionResult(
-                decision=ApprovalDecision.ASK,
-                command_class=cmd_class,
-                reason="Always-ask mode: all commands require approval",
-            )
-
-        if self.mode == "auto_trusted":
-            if cmd_class == CommandClass.READ_ONLY:
-                return DecisionResult(
-                    decision=ApprovalDecision.ALLOW,
-                    command_class=cmd_class,
-                    reason="Auto-trusted mode: read-only command auto-approved",
-                )
-            return DecisionResult(
-                decision=ApprovalDecision.ASK,
-                command_class=cmd_class,
-                reason="Auto-trusted mode: non-read-only command requires approval",
-            )
-
-        if self.mode == "auto_workspace":
-            if cmd_class == CommandClass.READ_ONLY:
-                return DecisionResult(
-                    decision=ApprovalDecision.ALLOW,
-                    command_class=cmd_class,
-                    reason="Auto-workspace mode: read-only command auto-approved",
-                )
-            if cmd_class == CommandClass.WRITE_LOCAL and is_trusted:
-                return DecisionResult(
-                    decision=ApprovalDecision.ALLOW,
-                    command_class=cmd_class,
-                    reason="Auto-workspace mode: write-local command on trusted workspace",
-                )
-            return DecisionResult(
-                decision=ApprovalDecision.ASK,
-                command_class=cmd_class,
-                reason="Auto-workspace mode: command requires approval",
-            )
-
-        if self.mode == "deny_untrusted":
-            if not is_trusted:
-                return DecisionResult(
-                    decision=ApprovalDecision.DENY,
-                    command_class=cmd_class,
-                    reason="Deny-untrusted mode: workspace is not trusted",
-                )
-            if cmd_class == CommandClass.READ_ONLY:
-                return DecisionResult(
-                    decision=ApprovalDecision.ALLOW,
-                    command_class=cmd_class,
-                    reason="Deny-untrusted mode: read-only on trusted workspace",
-                )
-            return DecisionResult(
-                decision=ApprovalDecision.ASK,
-                command_class=cmd_class,
-                reason="Deny-untrusted mode: command requires approval",
-            )
-
-        return DecisionResult(
-            decision=ApprovalDecision.ASK,
-            command_class=cmd_class,
-            reason="Unknown policy mode",
-        )
-
-    def set_trusted_workspace(self, workspace_path: str, trusted: bool) -> None:
-        if trusted:
-            self.trusted_workspaces.add(workspace_path)
-        elif workspace_path in self.trusted_workspaces:
-            self.trusted_workspaces.remove(workspace_path)
-
-    def is_workspace_trusted(self, workspace_path: str) -> bool:
-        return workspace_path in self.trusted_workspaces

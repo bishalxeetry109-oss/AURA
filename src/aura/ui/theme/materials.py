@@ -203,7 +203,3 @@ def foreground_for(theme: str | None) -> dict[str, float]:
         material.update(override)
     return material
 
-
-# Compatibility names used by living-chrome and the theme contract.
-MATERIALS = MOTION_MATERIALS
-materials_for = motion_material_for

@@ -4,9 +4,33 @@ from __future__ import annotations
 from pathlib import Path
 
 from aura.branding import APP_DISPLAY_NAME
-from aura.core.context_budget import WorkspaceIndex
 from aura.ui.dialogs.history_dialog import HistoryDialog
-from aura.ui.qt import QFileDialog, QMessageBox
+from aura.ui.qt import QFileDialog, QMessageBox, QObject, QRunnable, QThreadPool, Signal
+
+
+class _WorkspaceGitStatusSignals(QObject):
+    done = Signal(str, object)
+
+
+class _WorkspaceGitStatusWorker(QRunnable):
+    """Reads modified paths off the UI thread so opening a workspace never blocks on git."""
+
+    def __init__(self, root: str) -> None:
+        super().__init__()
+        self.root = root
+        self.signals = _WorkspaceGitStatusSignals()
+
+    def run(self) -> None:  # noqa: D102 (QRunnable API)
+        paths: set[str] = set()
+        try:
+            from aura.integrations.git import GitAdapter
+
+            git = GitAdapter(self.root)
+            if git.is_repo():
+                paths = {e.path for e in git.status().entries}
+        except Exception:
+            paths = set()
+        self.signals.done.emit(self.root, paths)
 
 
 class MainWindowWorkspaceOpenMixin:
@@ -26,10 +50,15 @@ class MainWindowWorkspaceOpenMixin:
             QMessageBox.critical(self, "Workspace Error", str(exc))
             return
         self._rebuild_recent_menu()
-        self.settings_workspace.set_workspace_root(str(root))
+        self._last_auto_revealed_path = None
+        settings = self.__dict__.get("settings_workspace")
+        if settings is not None:
+            settings.set_workspace_root(str(root))
+        else:
+            self._settings_pending_root = str(root)
         self.explorer.set_roots([str(r) for r in self.state.workspace.roots])
         for group in self._editor_groups():
-            group.set_workspace_root(str(root))
+            group.set_workspace_root(str(root), resolved=root)
         self.explorer_panel.set_root([str(r) for r in self.state.workspace.roots])
         self.search_panel.set_root([str(r) for r in self.state.workspace.roots])
         self.terminal.set_cwd(str(root))
@@ -39,26 +68,23 @@ class MainWindowWorkspaceOpenMixin:
         self.run_debug_panel.set_task_configs([task.label for task in self.tasks_panel.tasks()])
         self.checks_panel.set_cwd(str(root))
         self.changes_panel.set_project_root(str(root))
-        self._workspace_index_cache.clear()
         try:
-            modified_paths: set[str] = set()
-            from aura.integrations.git import GitAdapter
-
-            git = GitAdapter(str(root))
-            if git.is_repo():
-                modified_paths = {e.path for e in git.status().entries}
             self.preview_panel.set_workspace(
                 str(root),
-                git_modified_paths=modified_paths,
                 model_text=self._model_status_text(),
             )
+            self._load_workspace_git_status(str(root))
         except Exception:
             pass
-        try:
-            self.local_models_panel.set_workspace_root(str(root))
-            self.local_models_panel.refresh()
-        except Exception:
-            pass
+        models_panel = self.__dict__.get("local_models_panel")
+        if models_panel is not None:
+            try:
+                models_panel.set_workspace_root(str(root))
+                models_panel.refresh()
+            except Exception:
+                pass
+        else:
+            self._local_models_pending_root = str(root)
         self.setWindowTitle(f"{APP_DISPLAY_NAME} — {root.name}")
         self.project_label.setText(root.name)
         self.project_label.setToolTip(str(root))
@@ -67,10 +93,7 @@ class MainWindowWorkspaceOpenMixin:
         self.statusBar().showMessage(f"Workspace: {root}", 5000)
         self._refresh_sessions_sidebar()
         self._update_branch_label()
-        self._reindex_project(quiet=True)
         self._refresh_context()
-        self._update_index_status()
-        self._maybe_generate_repo_rules(root)
         try:
             self.workspace_service.start_watching(root)
         except Exception:
@@ -84,19 +107,24 @@ class MainWindowWorkspaceOpenMixin:
                 self.editor_tabs.restore_last_session(str(root))
             except Exception:
                 pass
-        try:
-            self.chat_panel.warm_context_indexes(str(root))
-        except Exception:
-            pass
         self._persist_workspace_roots()
 
-    def _maybe_generate_repo_rules(self, root) -> None:
-        """Spawn AGENTS.md / .kilocode rules on a worker when none exist."""
-        self.workspace_service.generate_repo_rules(root)
+    def _load_workspace_git_status(self, root: str) -> None:
+        worker = _WorkspaceGitStatusWorker(root)
+        worker.signals.done.connect(self._on_workspace_git_status)
+        QThreadPool.globalInstance().start(worker)
 
-    def _on_repo_rules_generated(self, message: str) -> None:
-        self.output_panel.log(message, "Output")
-        self.statusBar().showMessage(message, 5000)
+    def _on_workspace_git_status(self, root: str, paths: object) -> None:
+        if str(self.state.workspace.root or "") != root:
+            return
+        try:
+            self.preview_panel.set_workspace(
+                root,
+                git_modified_paths=set(paths) if paths else set(),
+                model_text=self._model_status_text(),
+            )
+        except Exception:
+            pass
 
     def _open_agent_worktree(self, path: str) -> None:
         """Open a worktree path as the primary workspace for an agent run.
@@ -143,33 +171,6 @@ class MainWindowWorkspaceOpenMixin:
         self.output_panel.log(f"Removed workspace root: {path}", "Output")
         self.statusBar().showMessage(f"Workspace folders: {remaining}", 4000)
         self._persist_workspace_roots()
-
-    def _workspace_index(self, root) -> WorkspaceIndex:
-        """Cached workspace index stats; the walk runs on a worker thread."""
-        return self.indexing_service.workspace_index(root)
-
-    def _compute_workspace_index(self, key: str, root) -> None:
-        self.indexing_service._compute_index(key, root)
-
-    def _reindex_project(self, quiet: bool = False) -> None:
-        """Scan the open project into local memory (off the GUI thread)."""
-        if not self.indexing_service.reindex_project(quiet=quiet) and not quiet:
-            self.statusBar().showMessage("Open a project to index memory", 3000)
-
-    def _on_reindex_finished(self, count: int) -> None:
-        quiet = self.indexing_service._reindex_quiet
-        if count < 0:
-            error = getattr(self.indexing_service, "_reindex_error", "")
-            if error:
-                self.output_panel.log(f"Project memory scan failed: {error}", "Error")
-            if not quiet:
-                self.statusBar().showMessage("Project memory scan failed", 4000)
-            return
-        self.output_panel.log(f"Project memory: {count} facts indexed", "Output")
-        if not quiet:
-            self.statusBar().showMessage(f"Project memory: {count} facts indexed", 4000)
-        self._refresh_context()
-        self._update_index_status()
 
     def open_history(self) -> None:
         root = self.state.workspace.root

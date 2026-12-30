@@ -64,6 +64,17 @@ host right now, not failing in agent logic.
 Both plan-validation fixes are genuine robustness improvements for small models and are covered
 by unit tests; the live run still needs a more reliable model or a multi-attempt pass.
 
+- **Attempt 6:** after the plan fence parser was made tolerant (trailing prose + truncated JSON),
+  a two-attempt run failed inside the ACP layer with `ACPRemoteError: ACP error -32603:
+  Internal error: OpenCode service failure` (733 s). That is the Kilo side aborting the turn,
+  not a KALI validation error. Confirms the remaining blocker is the local model/host, not the
+  plan contract.
+
+- **Attempt 7 (2026-12-28, PASS):** reran the same harness with `KALI_STAGE06_9_MODEL=qwen2.5-coder:7b`
+  and `KALI_STAGE06_9_ATTEMPTS=1`. The full chain passed in 697 s:
+  plan → proposal → user review → apply → verify → rollback → restart.
+  The 3B planner was the only blocker; the KALI contracts held unchanged on a stronger model.
+
 ## MCP servers verified as real subprocesses (deterministic, ~3.5 s)
 
 `tests/unit/test_mcp_server_stdio.py` (2 tests, passes):
@@ -101,3 +112,37 @@ Single-file and multi-file live certification both passed with `qwen2.5-coder:7b
 | `test_stage07_live_multifile_certification.py` | qwen2.5-coder:7b | 2 files applied (`mathkit.py`, `report.py`), verification `add=5` / `summarize="sum=5"`, rolled back, restart `rolled_back` | 1135.13 s |
 
 3B coder models (`qwen2.5-coder:3b`) completed turns quickly but failed plan compliance (skipped read tool / wrong evidence path); use 7B+ for live runs.
+
+
+## 2026-12-28 — live certification with `qwen2.5-coder:7b`
+
+With Ollama answering again and the 7B coder installed, the three live harnesses all passed on
+single attempts:
+
+| Harness | Env | Result | Time |
+| --- | --- | --- | --- |
+| Stage 06.9 plan → proposal → review → apply → verify → rollback → restart | `KALI_STAGE06_9_LIVE=1 KALI_STAGE06_9_MODEL=qwen2.5-coder:7b` | PASS | 697 s |
+| Stage 07 multi-file (3 files) apply → verify → rollback | `KALI_STAGE07_MULTIFILE_LIVE=1 KALI_STAGE07_MODEL=qwen2.5-coder:7b` | PASS | 765 s |
+| Stage 12 model-driven `ide_propose_edit` → apply → verify → rollback | `KALI_STAGE12_PROPOSAL_TOOL_LIVE=1 KALI_STAGE12_MODEL=qwen2.5-coder:7b` | PASS | 445 s |
+
+Remaining live harnesses on the same day:
+
+| Harness | Result | Time |
+| --- | --- | --- |
+| Stage 13 task-approval gate (`KALI_STAGE13_TASK_LIVE=1`) | PASS | 334 s |
+| Stage 06.8 read-only Kilo ACP boundary (`KALI_STAGE06_8_LIVE=1`) | PASS after harness timeout fix | 374 s |
+| Stage 05.4 tool-call probe + Stage 05 prompt lifecycle (`KALI_STAGE05_LIVE=1`) | PASS | 240 s |
+| Kilo/Ollama smoke (`KALI_KILO_OLLAMA_SMOKE=1`) | PASS | 195 s |
+
+The Stage 06.8 test failed twice on CPU with `qwen2.5-coder:7b` before passing: first
+`KiloACPPromptTimeout` after 180 s (cold prefill), then `ACPRequestTimeout` at `initialize()`,
+then `first_event_timeout` at 360 s. The test was hardcoding `startup_timeout=20`,
+`request_timeout=120`, `send_prompt(timeout=180)`, and the default agent policy. It now reads
+`KALI_LIVE_PROMPT_TIMEOUT` (default 900) and `KALI_LIVE_REQUEST_TIMEOUT` (default 120), uses a
+60 s startup budget, and passes `PromptTimeoutPolicy.local_agent()` — the policy KALI already
+defines for CPU-bound local models.
+
+The earlier failures were model-quality limits of `granite4.1:3b` (free-text/malformed plan
+evidence and truncated JSON), which the tolerant parsing in `coding_plans.py` now absorbs. For
+live certification or any end-to-end planning on CPU, use `qwen2.5-coder:7b`; keep `3b` for
+quick low-stakes prompts.

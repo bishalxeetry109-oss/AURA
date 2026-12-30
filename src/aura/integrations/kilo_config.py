@@ -15,31 +15,8 @@ from pathlib import Path
 from typing import Any
 
 from aura.ai.thinking_control import THINK_PARAMETER, normalize_thinking_option
-from aura.integrations.mcp_client import validate_kilo_tool_name
 
 DEFAULT_OLLAMA_V1 = "http://127.0.0.1:11434/v1"
-LOCAL_AGENT_NAME = "kali-local"
-LOCAL_AGENT_PROMPT = (
-    "You are the KALI coding agent. Work only inside the current workspace. "
-    "Inspect real files with the available read-only tools before making claims. "
-    "To change code, create reviewable drafts only through the proposal tools: "
-    "`kali-ide-proposals_ide_propose_edit` for existing files, "
-    "`kali-ide-proposals_ide_propose_file` for new files, and "
-    "`kali-ide-proposals_ide_propose_delete` for deletions, and "
-    "`kali-ide-proposals_ide_propose_rename` to move a file to a new path. These tools create drafts; "
-    "never claim a draft is applied. The user reviews and applies changes in KALI. "
-    "Use `kali-ide-proposals_ide_list_proposals` to confirm pending drafts, and "
-    "`kali-ide-context_ide_run_checks` only when a bounded check is useful. "
-    "When the workspace defines project tasks, call "
-    "`kali-ide-context_ide_list_tasks` to list them and "
-    "`kali-ide-context_ide_run_task` to run one (each run needs the user's approval). "
-    "Never request or use direct file-write, shell, or Git-mutating tools. "
-    "For answers: cite inspected files and line numbers, distinguish confirmed bugs "
-    "from possible issues, and describe verification. Never invent files, APIs, "
-    "architecture, or tool results, and never print raw JSON tool calls as ordinary text."
-)
-
-
 def default_global_config_path() -> Path:
     # Kilo docs use ~/.config/kilo/kilo.json; on Windows this resolves under the user profile.
     base = Path.home() / ".config" / "kilo"
@@ -114,7 +91,6 @@ class KiloConfigManager:
             "base_url": "",
             "model": "",
             "default_agent": "",
-            "has_local_agent": False,
             "error": "",
         }
         try:
@@ -147,9 +123,6 @@ class KiloConfigManager:
         default_agent = data.get("default_agent")
         if isinstance(default_agent, str):
             result["default_agent"] = default_agent
-        agents = data.get("agent")
-        if isinstance(agents, dict):
-            result["has_local_agent"] = LOCAL_AGENT_NAME in agents
         return result
 
 
@@ -191,6 +164,7 @@ class KiloConfigManager:
         allow_sidecar_for_jsonc: bool = False,
     ) -> KiloConfigChange:
         data = self.load()
+        self._strip_legacy_custom_agent(data)
         before = json.dumps(data, sort_keys=True)
         provider = data.setdefault("provider", {})
         if not isinstance(provider, dict):
@@ -263,143 +237,116 @@ class KiloConfigManager:
             return KiloConfigChange(path=self.path, changed=False)
         return self.save(data, allow_sidecar_for_jsonc=allow_sidecar_for_jsonc)
 
-    def ensure_local_agent(
-        self,
-        *,
-        agent_name: str = LOCAL_AGENT_NAME,
-        output: int | None = None,
-        mcp_read_only_tools: list[str] | None = None,
-        mcp_ask_tools: list[str] | None = None,
-        allow_sidecar_for_jsonc: bool = False,
-    ) -> KiloConfigChange:
-        """Write a compact read-only Kilo agent for local Ollama models.
+    @staticmethod
+    def _strip_legacy_custom_agent(data: dict[str, Any]) -> None:
+        """Drop the retired ``kali-local`` custom agent and its tool allowlist."""
+        agents = data.get("agent")
+        if isinstance(agents, dict):
+            agents.pop("kali-local", None)
+            if not agents:
+                data.pop("agent", None)
+        if data.get("default_agent") == "kali-local":
+            data.pop("default_agent", None)
+        permission = data.get("permission")
+        if isinstance(permission, dict):
+            for key in [k for k in permission if str(k).startswith("kali-ide-")]:
+                permission.pop(key, None)
 
-        Kilo's default agent prompt plus its full built-in tool catalogue is
-        far larger than a small local model can prefill promptly. This keeps a
-        compact prompt and a minimal tool set while preserving the user's
-        other agents and ACP approval routing.
+    def ensure_native_permissions(self) -> KiloConfigChange:
+        """Ask Kilo's native agent to route edits/writes/shell through ACP approval.
+
+        Kilo's default agent permits file edits without an ACP permission
+        request. KALI sets the native ``permission`` entries to ``ask`` so the
+        user explicitly approves them in KALI's approval UI. Existing explicit
+        values are preserved.
         """
         data = self.load()
         before = json.dumps(data, sort_keys=True)
-        agents = data.setdefault("agent", {})
-        if not isinstance(agents, dict):
-            raise ValueError("Kilo config 'agent' must be an object")
-        tools: dict[str, bool] = {"*": False, "read": False}
-        permission: dict[str, str] = {"*": "deny", "read": "deny"}
-        for tool_name in mcp_read_only_tools or []:
-            name = validate_kilo_tool_name(tool_name)
-            tools[name] = True
-            permission[name] = "allow"
-        for tool_name in mcp_ask_tools or []:
-            name = validate_kilo_tool_name(tool_name)
-            tools[name] = True
-            permission[name] = "ask"
-        agents[agent_name] = {
-            "mode": "primary",
-            "description": "Compact read-only local Ollama agent used by KALI",
-            "prompt": LOCAL_AGENT_PROMPT,
-            "permission": permission,
-            "tools": tools,
-            **({"options": {"maxOutputTokens": int(output)}} if output is not None else {}),
-        }
-        data["default_agent"] = agent_name
+        permission = data.get("permission")
+        if not isinstance(permission, dict):
+            permission = {}
+        for tool in ("edit", "write", "bash"):
+            if tool not in permission:
+                permission[tool] = "ask"
+        data["permission"] = permission
         if json.dumps(data, sort_keys=True) == before:
             return KiloConfigChange(path=self.path, changed=False)
-        return self.save(data, allow_sidecar_for_jsonc=allow_sidecar_for_jsonc)
+        return self.save(data, allow_sidecar_for_jsonc=True)
 
-    def inspect_local_agent(
-        self, agent_name: str = LOCAL_AGENT_NAME
-    ) -> dict[str, Any]:
-        """Return the compact agent's configured tool and permission maps."""
-        try:
-            data = self.load()
-        except Exception:
-            return {"tools": {}, "permission": {}}
-        agents = data.get("agent")
-        agent = agents.get(agent_name) if isinstance(agents, dict) else None
-        if not isinstance(agent, dict):
-            return {"tools": {}, "permission": {}}
-        tools = agent.get("tools")
-        permission = agent.get("permission")
-        return {
-            "tools": {str(k): bool(v) for k, v in tools.items()} if isinstance(tools, dict) else {},
-            "permission": (
-                {str(k): str(v) for k, v in permission.items()}
-                if isinstance(permission, dict)
-                else {}
-            ),
-        }
-
-    def list_mcp_servers(self) -> dict[str, Any]:
-        """Return configured MCP servers from Kilo config."""
-        try:
-            data = self.load()
-        except Exception:
-            return {}
-        mcp = data.get("mcp")
-        if not isinstance(mcp, dict):
-            return {}
-        return {str(k): v for k, v in mcp.items() if isinstance(v, dict)}
-
-    def upsert_mcp_server(
+    def ensure_provider_model(
         self,
-        name: str,
-        config: dict[str, Any],
         *,
-        allow_sidecar_for_jsonc: bool = False,
-    ) -> KiloConfigChange:
-        clean_name = name.strip()
-        if not clean_name:
-            raise ValueError("MCP server name is required")
-        if not isinstance(config, dict):
-            raise ValueError("MCP server config must be an object")
-        data = self.load()
-        before = json.dumps(data, sort_keys=True)
-        mcp = data.setdefault("mcp", {})
-        if not isinstance(mcp, dict):
-            raise ValueError("Kilo config 'mcp' must be an object")
-        mcp[clean_name] = dict(config)
-        if json.dumps(data, sort_keys=True) == before:
-            return KiloConfigChange(path=self.path, changed=False)
-        return self.save(data, allow_sidecar_for_jsonc=allow_sidecar_for_jsonc)
-
-    def remove_mcp_server(
-        self,
-        name: str,
-        *,
-        allow_sidecar_for_jsonc: bool = False,
-    ) -> KiloConfigChange:
-        clean_name = name.strip()
-        data = self.load()
-        mcp = data.get("mcp")
-        if not isinstance(mcp, dict) or clean_name not in mcp:
-            return KiloConfigChange(path=self.path, changed=False)
-        mcp.pop(clean_name, None)
-        return self.save(data, allow_sidecar_for_jsonc=allow_sidecar_for_jsonc)
-
-    def set_provider_config(
-        self,
         provider_id: str,
-        settings: dict[str, Any],
-        *,
-        set_default_model: str = "",
+        model: str,
+        base_url: str = "",
+        context: int | None = None,
+        output: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        tool_call: bool | None = None,
+        small_model: str = "",
+        set_default: bool = True,
         allow_sidecar_for_jsonc: bool = False,
     ) -> KiloConfigChange:
-        clean_id = provider_id.strip()
-        if not clean_id:
-            raise ValueError("Provider ID is required")
+        """Register a non-Ollama provider model so Kilo ACP can resolve it.
+
+        Credentials are intentionally not written here: KALI runs the local
+        Ollama server only and forwards no provider keys to Kilo.
+        """
+        clean_provider = provider_id.strip()
+        clean_model = model.strip()
+        if not clean_provider or "/" in clean_provider:
+            raise ValueError("Kilo provider id must be a non-empty identifier without '/'")
+        if not clean_model:
+            raise ValueError("Kilo model name is required")
         data = self.load()
         before = json.dumps(data, sort_keys=True)
         provider = data.setdefault("provider", {})
         if not isinstance(provider, dict):
             raise ValueError("Kilo config 'provider' must be an object")
-        entry = provider.setdefault(clean_id, {})
+        entry = provider.setdefault(clean_provider, {})
         if not isinstance(entry, dict):
-            raise ValueError(f"Kilo config 'provider.{clean_id}' must be an object")
-        for key, value in settings.items():
-            entry[key] = value
-        if set_default_model.strip():
-            data["model"] = set_default_model.strip()
+            raise ValueError(f"Kilo config 'provider.{clean_provider}' must be an object")
+        if base_url.strip():
+            options = entry.setdefault("options", {})
+            if not isinstance(options, dict):
+                raise ValueError(f"Kilo config 'provider.{clean_provider}.options' must be an object")
+            options["baseURL"] = base_url.strip().rstrip("/")
+        if (
+            context is not None
+            or output is not None
+            or temperature is not None
+            or top_p is not None
+            or tool_call is not None
+        ):
+            models = entry.setdefault("models", {})
+            if not isinstance(models, dict):
+                raise ValueError(f"Kilo config 'provider.{clean_provider}.models' must be an object")
+            model_entry = models.setdefault(clean_model, {})
+            if not isinstance(model_entry, dict):
+                raise ValueError(f"Kilo config model entry must be an object: {clean_model}")
+            model_entry.setdefault("name", clean_model)
+            if tool_call is not None:
+                model_entry["tool_call"] = bool(tool_call)
+            limit = model_entry.setdefault("limit", {})
+            if not isinstance(limit, dict):
+                raise ValueError(f"Kilo config model limit must be an object: {clean_model}")
+            if context is not None:
+                limit["context"] = int(context)
+            if output is not None:
+                limit["output"] = int(output)
+            if temperature is not None or top_p is not None:
+                model_options = model_entry.setdefault("options", {})
+                if not isinstance(model_options, dict):
+                    raise ValueError(f"Kilo config model options must be an object: {clean_model}")
+                if temperature is not None:
+                    model_options["temperature"] = round(float(temperature), 3)
+                if top_p is not None:
+                    model_options["top_p"] = round(float(top_p), 3)
+        if set_default:
+            data["model"] = f"{clean_provider}/{clean_model}"
+        if small_model.strip():
+            data["small_model"] = f"{clean_provider}/{small_model.strip()}"
         if json.dumps(data, sort_keys=True) == before:
             return KiloConfigChange(path=self.path, changed=False)
         return self.save(data, allow_sidecar_for_jsonc=allow_sidecar_for_jsonc)

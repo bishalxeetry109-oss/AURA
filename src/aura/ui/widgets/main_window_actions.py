@@ -2,6 +2,40 @@
 from __future__ import annotations
 
 from aura.core.permissions import MODE_LABELS, normalize_mode
+from aura.ui.qt import QObject, QRunnable, QThreadPool, Signal
+
+
+class _BranchStatusSignals(QObject):
+    done = Signal(str, object)  # root, payload
+
+
+class _BranchStatusWorker(QRunnable):
+    """Reads the branch/dirty count for the status label off the GUI thread."""
+
+    def __init__(self, root: str) -> None:
+        super().__init__()
+        self.root = root
+        self.signals = _BranchStatusSignals()
+
+    def run(self) -> None:  # noqa: D102 (QRunnable API)
+        payload: dict = {"is_repo": False, "branch": "", "count": 0}
+        try:
+            from aura.integrations.git import GitAdapter
+
+            adapter = GitAdapter(self.root)
+            if adapter.is_repo():
+                status = adapter.status()
+                payload = {
+                    "is_repo": True,
+                    "branch": status.branch or "HEAD",
+                    "count": len(status.entries),
+                }
+        except Exception:
+            pass
+        try:
+            self.signals.done.emit(self.root, payload)
+        except RuntimeError:
+            pass
 
 
 class MainWindowActionsMixin:
@@ -236,19 +270,24 @@ class MainWindowActionsMixin:
         if not root:
             self.branch_label.setText("No Git")
             return
-        try:
-            from aura.integrations.git import GitAdapter
+        worker = _BranchStatusWorker(root)
+        worker.signals.done.connect(self._on_branch_status)
+        self._branch_worker = worker
+        QThreadPool.globalInstance().start(worker)
 
-            adapter = GitAdapter(root)
-            if not adapter.is_repo():
-                self.branch_label.setText("No Git")
-                return
-            status = adapter.status()
-            branch = status.branch or "HEAD"
-            count = len(status.entries)
-            self.branch_label.setText(f"{branch} ({count})" if count else branch)
-        except Exception:
-            self.branch_label.setText("No Git")
+    def _on_branch_status(self, root: str, payload: object) -> None:
+        if root != (str(self.state.workspace.root) if self.state.workspace.root else ""):
+            return
+        label = getattr(self, "branch_label", None)
+        if label is None:
+            return
+        data = payload if isinstance(payload, dict) else {}
+        if not data.get("is_repo"):
+            label.setText("No Git")
+            return
+        branch = str(data.get("branch") or "HEAD")
+        count = int(data.get("count") or 0)
+        label.setText(f"{branch} ({count})" if count else branch)
 
     # -- dock rail ---------------------------------------------------------
     def _focus_explorer_tab(self, tab: str) -> None:
@@ -292,13 +331,3 @@ class MainWindowActionsMixin:
                 action.blockSignals(False)
         self._refresh_dock_icons(self._rail_icon_color())
 
-    def _set_context_visible(self, visible: bool) -> None:
-        """Show or hide the Kilo sidebar in the agent page."""
-        stack = getattr(self.chat_panel, "sidebar_stack", None)
-        if stack is not None:
-            stack.setVisible(visible)
-        else:
-            sidebar = getattr(self.chat_panel, "sessions_sidebar", None)
-            if sidebar is not None:
-                sidebar.setVisible(visible)
-        self._refresh_context()

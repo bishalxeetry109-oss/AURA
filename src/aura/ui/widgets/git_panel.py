@@ -23,13 +23,16 @@ from aura.ui.qt import (
     QLineEdit,
     QMenu,
     QMessageBox,
+    QObject,
     QPlainTextEdit,
     QPushButton,
+    QRunnable,
     QScrollArea,
     QSize,
     QSizePolicy,
     QSplitter,
     Qt,
+    QThreadPool,
     QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
@@ -48,11 +51,43 @@ ROLE_INDEX = 256
 ROLE_STAGED = 257
 
 
+class _GitPanelSignals(QObject):
+    done = Signal(int, object)
+
+
+class _GitPanelRefreshWorker(QRunnable):
+    """Collects status, branches and recent commits off the GUI thread."""
+
+    def __init__(self, adapter: GitAdapter, generation: int) -> None:
+        super().__init__()
+        self._adapter = adapter
+        self._generation = generation
+        self.signals = _GitPanelSignals()
+
+    def run(self) -> None:  # noqa: D102 (QRunnable API)
+        payload: dict[str, object] = {"error": "", "status": None, "overview": None, "commits": []}
+        try:
+            payload["status"] = self._adapter.status()
+        except Exception as exc:
+            payload["error"] = str(exc)
+        if payload["status"] is not None:
+            try:
+                payload["overview"] = self._adapter.branch_overview()
+            except Exception:
+                payload["overview"] = None
+            try:
+                payload["commits"] = self._adapter.log(20) if self._adapter.is_repo() else []
+            except Exception:
+                payload["commits"] = []
+        self.signals.done.emit(self._generation, payload)
+
+
 class _HunkStageDialog(QDialog):
     """Pick individual hunks from a unified diff to stage or unstage."""
 
     def __init__(self, path: str, diff_text: str, staged_side: bool, parent=None) -> None:
         super().__init__(parent)
+        self.setObjectName("hunkDialog")
         self.setWindowTitle("Unstage hunks" if staged_side else "Stage hunks")
         self.setMinimumSize(520, 360)
         self._header, self._hunks = split_diff_hunks(diff_text)
@@ -62,9 +97,25 @@ class _HunkStageDialog(QDialog):
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(8)
 
-        title = QLabel(f"{path} — select hunks to {'unstage' if staged_side else 'stage'}")
+        verb = "unstage" if staged_side else "stage"
+        header_frame = QFrame(self)
+        header_frame.setObjectName("hunkDialogHeader")
+        header_layout = QVBoxLayout(header_frame)
+        header_layout.setContentsMargins(0, 0, 0, 6)
+        header_layout.setSpacing(2)
+        title = QLabel(f"{'Unstage' if staged_side else 'Stage'} selected hunks", header_frame)
+        title.setObjectName("dialogTitle")
         title.setWordWrap(True)
-        layout.addWidget(title)
+        header_layout.addWidget(title)
+        count = len(self._hunks)
+        subtitle = QLabel(
+            f"{path} \u00b7 {count} hunk{'s' if count != 1 else ''} \u00b7 pick the changes to {verb}",
+            header_frame,
+        )
+        subtitle.setObjectName("mutedLabel")
+        subtitle.setWordWrap(True)
+        header_layout.addWidget(subtitle)
+        layout.addWidget(header_frame)
 
         if not self._hunks:
             layout.addWidget(QLabel("No hunks found in this diff."))
@@ -80,10 +131,31 @@ class _HunkStageDialog(QDialog):
                 lines = hunk.strip().splitlines()
                 header_line = lines[0] if lines else f"Hunk {i + 1}"
                 preview = "\n".join(lines[1:4])
-                check = QCheckBox(f"{header_line}\n{preview}")
+                row = QFrame()
+                row.setObjectName("hunkRow")
+                row_layout = QHBoxLayout(row)
+                row_layout.setContentsMargins(10, 8, 10, 8)
+                row_layout.setSpacing(10)
+                check = QCheckBox()
+                check.setObjectName("hunkCheck")
+                check.setAccessibleName(header_line)
+                check.setToolTip(header_line)
                 check.setChecked(True)
+                row_layout.addWidget(check, 0, Qt.AlignmentFlag.AlignTop)
+                text_col = QVBoxLayout()
+                text_col.setSpacing(2)
+                head_label = QLabel(header_line)
+                head_label.setObjectName("hunkHeader")
+                text_col.addWidget(head_label)
+                if preview:
+                    preview_label = QLabel(preview)
+                    preview_label.setObjectName("hunkPreview")
+                    preview_label.setTextFormat(Qt.TextFormat.PlainText)
+                    preview_label.setWordWrap(True)
+                    text_col.addWidget(preview_label)
+                row_layout.addLayout(text_col, 1)
                 self._checks.append(check)
-                body_layout.addWidget(check)
+                body_layout.addWidget(row)
             body_layout.addStretch(1)
             scroll.setWidget(body)
             from aura.ui.widgets.scroll_edge_shade import ScrollEdgeShade
@@ -124,7 +196,6 @@ class GitPanel(QWidget):
     """Source control view: stage, commit, branches, history, remote sync."""
 
     review_requested_signal = Signal(str)
-    commit_message_requested = Signal(str)
     worktree_open_requested = Signal(str)
     open_diff_requested = Signal(str, bool)  # repo-relative path, staged
     file_open_requested = Signal(str)  # repo-relative path
@@ -133,6 +204,7 @@ class GitPanel(QWidget):
         super().__init__(parent)
         self._cwd = ""
         self._adapter: GitAdapter | None = None
+        self._refresh_generation = 0
         self._tokens: dict = DEFAULT_TOKENS
         self._staged_paths: list[str] = []
         self._unstaged_paths: list[str] = []
@@ -299,10 +371,7 @@ class GitPanel(QWidget):
             self._stash,
         )
         action_button("Pop", "Pop the latest stash", self._stash_pop)
-        self.ai_msg_btn = action_button(
-            "AI", "Generate a commit message from the diff", self._request_commit_message
-        )
-        self.review_btn = action_button(
+        action_button(
             "Review",
             "Send the working-tree diff to the agent for review",
             self._request_review,
@@ -471,13 +540,6 @@ class GitPanel(QWidget):
         layout.addWidget(self.history_tree, 1)
         return container
 
-    def _tool_button(self, label: str, slot) -> QPushButton:
-        btn = QPushButton(label)
-        btn.setObjectName("compactButton")
-        btn.setProperty("secondary", True)
-        btn.clicked.connect(slot)
-        return btn
-
     # ------------------------------------------------------------- theming
 
     def apply_theme(self, tokens: dict) -> None:
@@ -506,12 +568,12 @@ class GitPanel(QWidget):
         # Hidden panels refresh lazily when shown; avoid spawning git processes
         # on every theme apply at startup.
         if self.isVisible():
-            self.refresh()
+            self.refresh_async()
 
     def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
         super().showEvent(event)
         if self._adapter is not None:
-            self.refresh()
+            self.refresh_async()
 
     # ------------------------------------------------------------- helpers
 
@@ -536,7 +598,7 @@ class GitPanel(QWidget):
     def set_cwd(self, path: str) -> None:
         self._cwd = path
         self._adapter = GitAdapter(path) if path else None
-        self.refresh()
+        self.refresh_async()
 
     # ----------------------------------------------------------- git ops
 
@@ -672,24 +734,6 @@ class GitPanel(QWidget):
             Qt.ArrowType.DownArrow if checked else Qt.ArrowType.RightArrow
         )
 
-    def _request_commit_message(self) -> None:
-        """Emit the diff so the app can generate a commit message."""
-        if not self._adapter or not self._adapter.is_repo():
-            self._set_status_style("No git repository", "mutedLabel")
-            return
-        try:
-            try:
-                diff = self._adapter.diff(staged=True)
-            except TypeError:
-                diff = self._adapter.diff()
-        except Exception as exc:
-            self._set_status_style(f"Git diff failed: {exc}", "chip", "fail")
-            return
-        if not diff.strip():
-            self._set_status_style("No changes to summarize", "mutedLabel")
-            return
-        self.commit_message_requested.emit(diff[:24000])
-
     def _request_review(self) -> None:
         if not self._adapter or not self._adapter.is_repo():
             self._set_status_style("No git repository", "mutedLabel")
@@ -706,36 +750,89 @@ class GitPanel(QWidget):
 
     # -------------------------------------------------------- tree views
 
-    def refresh(self) -> None:
+    def _reset_view(self) -> None:
         self.tree.clear()
         self._staged_paths = []
         self._unstaged_paths = []
+
+    def refresh(self) -> None:
+        self._refresh_generation += 1
+        self._reset_view()
         if not self._adapter:
-            self.branch_combo.clear()
-            self.history_tree.clear()
-            self._set_status_style("No git repository", "mutedLabel")
-            self._show_git_empty(
-                "No folder open",
-                "Open a folder to stage, commit and review changes.",
-            )
+            self._show_no_repo()
             return
         try:
             status = self._adapter.status()
         except Exception as exc:
-            self._set_status_style(f"Git error: {exc}", "chip", "fail")
-            self._show_git_empty("Git unavailable", str(exc), "git_branch")
+            self._show_git_error(exc)
             return
         if status.branch == "(not a git repository)":
-            self.branch_combo.clear()
-            self.history_tree.clear()
-            self._set_status_style("No git repository", "mutedLabel")
-            self._show_git_empty(
-                "No Git repository",
-                "Initialize Git in this folder to start tracking changes.",
-            )
+            self._show_not_a_repo()
             return
-        self._refresh_branches()
-        self._refresh_history()
+        try:
+            overview = self._adapter.branch_overview()
+        except Exception:
+            overview = None
+        try:
+            commits = self._adapter.log(20) if self._adapter.is_repo() else []
+        except Exception:
+            commits = []
+        self._populate(status, overview, commits)
+
+    def refresh_async(self) -> None:
+        """Refresh off the GUI thread so opening the panel never blocks on git."""
+        self._refresh_generation += 1
+        generation = self._refresh_generation
+        self._reset_view()
+        adapter = self._adapter
+        if adapter is None:
+            self._show_no_repo()
+            return
+        worker = _GitPanelRefreshWorker(adapter, generation)
+        worker.signals.done.connect(self._on_refresh_worker_done)
+        QThreadPool.globalInstance().start(worker)
+
+    def _on_refresh_worker_done(self, generation: int, payload: object) -> None:
+        if generation != self._refresh_generation:
+            return
+        data = payload if isinstance(payload, dict) else {}
+        if data.get("error"):
+            self._set_status_style(f"Git error: {data['error']}", "chip", "fail")
+            self._show_git_empty("Git unavailable", str(data["error"]), "git_branch")
+            return
+        status = data.get("status")
+        if status is None:
+            return
+        if status.branch == "(not a git repository)":
+            self._show_not_a_repo()
+            return
+        self._populate(status, data.get("overview"), list(data.get("commits") or []))
+
+    def _show_no_repo(self) -> None:
+        self.branch_combo.clear()
+        self.history_tree.clear()
+        self._set_status_style("No git repository", "mutedLabel")
+        self._show_git_empty(
+            "No folder open",
+            "Open a folder to stage, commit and review changes.",
+        )
+
+    def _show_not_a_repo(self) -> None:
+        self.branch_combo.clear()
+        self.history_tree.clear()
+        self._set_status_style("No git repository", "mutedLabel")
+        self._show_git_empty(
+            "No Git repository",
+            "Initialize Git in this folder to start tracking changes.",
+        )
+
+    def _show_git_error(self, exc: Exception) -> None:
+        self._set_status_style(f"Git error: {exc}", "chip", "fail")
+        self._show_git_empty("Git unavailable", str(exc), "git_branch")
+
+    def _populate(self, status, overview, commits) -> None:
+        self._apply_branches(overview)
+        self._apply_history(commits)
         branch_text = status.branch
         if status.ahead:
             branch_text += f" ↑{status.ahead}"
@@ -762,10 +859,7 @@ class GitPanel(QWidget):
                 staged_items.append(item)
                 self._staged_paths.append(e.path)
             if e.worktree_status != " " or e.index_status == "?":
-                if e.index_status not in (" ", "?"):
-                    unstaged_items.append(self._status_item(e, staged=False))
-                else:
-                    unstaged_items.append(self._status_item(e, staged=False))
+                unstaged_items.append(self._status_item(e, staged=False))
                 self._unstaged_paths.append(e.path)
         if staged_items:
             root = self._group_item(f"STAGED CHANGES ({len(staged_items)})")
@@ -836,13 +930,9 @@ class GitPanel(QWidget):
             pass
         return item
 
-    def _refresh_branches(self) -> None:
+    def _apply_branches(self, overview) -> None:
         self.branch_combo.clear()
-        if not self._adapter:
-            return
-        try:
-            overview = self._adapter.branch_overview()
-        except Exception:
+        if not overview:
             return
         for name in overview["local"]:
             self.branch_combo.addItem(name)
@@ -853,14 +943,8 @@ class GitPanel(QWidget):
         if index >= 0:
             self.branch_combo.setCurrentIndex(index)
 
-    def _refresh_history(self) -> None:
+    def _apply_history(self, commits) -> None:
         self.history_tree.clear()
-        if not self._adapter or not self._adapter.is_repo():
-            return
-        try:
-            commits = self._adapter.log(20)
-        except Exception:
-            return
         for c in commits:
             item = QTreeWidgetItem([c["subject"] or c["hash"][:7], c["hash"][:7]])
             commit_icon = ui_icon("commit", str(self._tokens.get("text_faint") or "#888888"), size=16)

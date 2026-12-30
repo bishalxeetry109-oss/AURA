@@ -28,8 +28,7 @@ class MainWindowWorkspaceUIMixin:
         models_layout = QVBoxLayout(self.models_page)
         models_layout.setContentsMargins(0, 0, 0, 0)
         models_layout.setSpacing(0)
-        self.local_models_panel.setObjectName("modelsPagePanel")
-        models_layout.addWidget(self.local_models_panel)
+        self._models_page_layout = models_layout
         self.workspace_stack.addWidget(self.models_page)
 
         self.history_page = SessionHistoryPage(self)
@@ -51,9 +50,7 @@ class MainWindowWorkspaceUIMixin:
         page_layout = QVBoxLayout(self.settings_page)
         page_layout.setContentsMargins(0, 0, 0, 0)
         page_layout.setSpacing(0)
-        self.settings_workspace.setParent(self.settings_page)
-        self.settings_workspace.setVisible(True)
-        page_layout.addWidget(self.settings_workspace, 1)
+        self._settings_page_layout = page_layout
         self.workspace_stack.addWidget(self.settings_page)
 
     # -- navigation ------------------------------------------------------

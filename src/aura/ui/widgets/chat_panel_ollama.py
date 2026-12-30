@@ -1,24 +1,28 @@
 """ChatPanel Ollama mixin: server URLs, model probing and project Kilo config writes."""
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 
 from aura.integrations.kilo_config import (
-    LOCAL_AGENT_NAME,
     KiloConfigManager,
     default_project_config_path,
 )
 from aura.ui.qt import Slot
 from aura.ui.widgets.chat_panel_ui import _esc
 
-_OLLAMA_PROBE_TTL_SECONDS = 60.0
+_OLLAMA_PROBE_TTL_SECONDS = 300.0
 # A CPU-bound Ollama can stall /api/tags for several seconds while a model
 # loads, so one short request would report a working server as dead.
 _OLLAMA_PROBE_TIMEOUT_SECONDS = 8.0
 _OLLAMA_PROBE_CONNECT_TIMEOUT_SECONDS = 2.0
 _OLLAMA_PROBE_ATTEMPTS = 3
 _OLLAMA_PROBE_RETRY_DELAY_SECONDS = 0.75
+# Keep-alive touches an already-resident model; refreshing it every few
+# minutes is enough to stop idle eviction without an extra Ollama request on
+# every send.
+_OLLAMA_KEEP_ALIVE_TTL_SECONDS = 300.0
 
 
 class ChatPanelOllamaMixin:
@@ -31,37 +35,7 @@ class ChatPanelOllamaMixin:
             base = base[:-3].rstrip("/")
         return base or "http://127.0.0.1:11434"
     def _ollama_v1_base_url(self) -> str:
-        upstream = self._ollama_base_url()
-        try:
-            from aura.integrations.ollama_tool_bridge import ensure_tool_bridge
-
-            allowed: list[str] | None = None
-            try:
-                root = self.state.workspace.root
-                if root is not None:
-                    allowed = self._kilo_mcp_read_only_tools(root) or None
-            except Exception:
-                allowed = None
-            num_ctx = 0
-            try:
-                num_ctx = int(
-                    getattr(
-                        self.state.config_service.config.ai,
-                        "ollama_context_tokens",
-                        0,
-                    )
-                    or 0
-                )
-            except Exception:
-                num_ctx = 0
-            return ensure_tool_bridge(
-                upstream,
-                native_chat=True,
-                allowed_tools=allowed,
-                num_ctx=num_ctx or None,
-            )
-        except Exception:
-            return upstream.rstrip("/") + "/v1"
+        return self._ollama_base_url().rstrip("/") + "/v1"
     def _ollama_keep_alive(self, model: str) -> None:
         """Ask Ollama to keep ``model`` resident at the configured context size."""
         try:
@@ -85,6 +59,24 @@ class ChatPanelOllamaMixin:
                 client.post("/api/generate", json=payload)
         except Exception:
             pass
+    def _request_ollama_keep_alive(self, model: str) -> None:
+        """Keep a local model resident without an Ollama call on every send."""
+        wanted = str(model or "").strip()
+        if not wanted:
+            return
+        now = time.monotonic()
+        stamps = self._kilo_ollama_keep_alive_at
+        last = float(stamps.get(wanted, 0.0) or 0.0)
+        if now - last < _OLLAMA_KEEP_ALIVE_TTL_SECONDS:
+            return
+        stamps[wanted] = now
+        threading.Thread(
+            target=self._ollama_keep_alive,
+            args=(wanted,),
+            daemon=True,
+            name="ollama-keep-alive",
+        ).start()
+
     def _needs_ollama_probe(self, model_name: str) -> bool:
         """True when the local model list must be re-read before sending.
 
@@ -203,121 +195,12 @@ class ChatPanelOllamaMixin:
             self.send_btn.setEnabled(True)
             return
         self._start_kilo_task(text, status, display_title=display_title, deferred=deferred)
-    def _kilo_context_under_pressure(self) -> bool:
-        """True when the configured window leaves too little room for every tool schema."""
-        try:
-            ai = getattr(self.state.config_service.config, "ai", None)
-            configured = int(getattr(ai, "ollama_context_tokens", 0) or 0)
-            output = int(getattr(ai, "ollama_output_tokens", 0) or 0)
-        except (TypeError, ValueError):
-            return False
-        if configured <= 0:
-            return False
-        return (configured - output) < 6000
-
-    def _kilo_mcp_ask_tools(self, root: Path | None = None) -> list[str]:
-        """Task tools that require per-call user approval; only when tasks exist."""
-        from aura.integrations.ide_context_server import TASK_TOOL_NAMES
-
-        workspace = root or self.state.workspace.root
-        if workspace is None:
-            return []
-        try:
-            from aura.core.task_runner import discover_tasks
-
-            if not discover_tasks(workspace):
-                return []
-        except Exception:
-            return []
-        return [f"kali-ide-context_{name}" for name in TASK_TOOL_NAMES]
-
-    def _kilo_mcp_read_only_tools(self, root: Path | None = None) -> list[str]:
-        """Explicit MCP tool allowlist for the compact Kilo agent; never wildcards."""
-        manager = self._workspace_mcp_manager(root)
-        if manager is None:
-            return []
-        from aura.integrations.ide_context_server import read_only_tool_names
-
-        ai = getattr(self.state.config_service.config, "ai", None)
-        tools = read_only_tool_names(
-            lean=bool(getattr(ai, "lean_local_tools", False))
-            or self._kilo_context_under_pressure(),
-            allow_checks=bool(getattr(ai, "allow_model_checks", True)),
-        )
-        names: list[str] = [
-            f"kali-ide-context_{tool}" for tool in tools
-        ]
-        try:
-            from aura.integrations.proposal_tool_server import PROPOSAL_TOOL_NAMES
-
-            names.extend(f"kali-ide-proposals_{tool}" for tool in PROPOSAL_TOOL_NAMES)
-        except Exception:
-            pass
-        try:
-            configs = manager.servers()
-        except Exception:
-            return []
-        for cfg in configs:
-            if not getattr(cfg, "enabled", True):
-                continue
-            if manager.is_known_unavailable(cfg.name):
-                continue
-            try:
-                cfg_names = cfg.kilo_read_only_tool_names()
-            except ValueError:
-                continue
-            for name in cfg_names:
-                if name not in names:
-                    names.append(name)
-        return names
-
-    def _consume_proposal_drafts(self, session_id: str = "") -> bool:
-        """Turn pending proposal-tool drafts into a reviewable change set."""
-        try:
-            from aura.core.proposal_drafts import (
-                build_proposal_envelope,
-                clear_drafts,
-                load_drafts,
-            )
-
-            root = getattr(self, "_kilo_task_cwd", "") or self.state.workspace.root
-            if root is None:
-                return False
-            path = self._proposal_drafts_store_path()
-            drafts = load_drafts(path, workspace_root=root)
-            if not drafts:
-                return False
-            task_id = str(getattr(self, "_kilo_task_id", "") or "")
-            plan = None
-            if task_id:
-                try:
-                    plan = self._coding_plan_service().current_for_task(task_id)
-                except Exception:
-                    plan = None
-            envelope = build_proposal_envelope(
-                drafts,
-                task_id=task_id,
-                plan=plan,
-                inspected_files=list(getattr(self, "_kilo_files_inspected", []) or []),
-            )
-            clear_drafts(path)
-            self._handle_kilo_change_proposal(envelope, session_id)
-            return True
-        except Exception as exc:
-            try:
-                self._set_status(f"Proposal drafts failed: {exc}")
-            except Exception:
-                pass
-            return False
 
     @staticmethod
     def _kilo_config_fingerprint(root: Path) -> tuple:
         """Fingerprint project config files that Kilo reads when writing agents."""
-        from aura.integrations.mcp_client import project_mcp_config_path
-
         paths = [
             default_project_config_path(root),
-            project_mcp_config_path(root),
         ]
         rows: list[tuple[str, int, int]] = []
         for path in paths:
@@ -336,10 +219,11 @@ class ChatPanelOllamaMixin:
         old tools visible to new sessions, so the next task must connect fresh.
         """
         fingerprint = self._kilo_config_fingerprint(root)
-        if self._kilo_acp_client is None:
+        previous = getattr(self, "_kilo_client_config_fingerprint", None)
+        if self._kilo_acp_client is None or previous is None:
             self._kilo_client_config_fingerprint = fingerprint
             return
-        if fingerprint == self._kilo_client_config_fingerprint:
+        if fingerprint == previous:
             return
         if self._kilo_worker is not None and self._kilo_worker.isRunning():
             return
@@ -364,26 +248,36 @@ class ChatPanelOllamaMixin:
             "Kilo ACP session.</i><br>"
         )
 
-    def _ensure_reviewed_kilo_agent(self, root: Path) -> str:
-        """Apply the reviewed proposal-only agent policy for any model source."""
-        config_path = default_project_config_path(root)
-        manager = KiloConfigManager(config_path)
-        allow_sidecar = config_path.suffix.lower() == ".jsonc"
-        try:
-            config = getattr(self.state.model_manager, "config", None)
-            ai = getattr(config, "ai", None)
-            output = int(getattr(ai, "ollama_output_tokens", 8192) or 8192)
-        except (TypeError, ValueError):
-            output = 8192
-        change = manager.ensure_local_agent(
-            output=output,
-            mcp_read_only_tools=self._kilo_mcp_read_only_tools(root),
-            mcp_ask_tools=self._kilo_mcp_ask_tools(root),
-            allow_sidecar_for_jsonc=allow_sidecar,
+    def _kilo_config_sync_key(self, root: Path, selected_model: str) -> tuple:
+        """Everything that changes the generated Kilo project config."""
+        config = getattr(self.state.model_manager, "config", None)
+        ai = getattr(config, "ai", None)
+        return (
+            str(root),
+            selected_model,
+            self._kilo_config_fingerprint(root),
+            int(getattr(ai, "ollama_context_tokens", 0) or 0),
+            int(getattr(ai, "ollama_output_tokens", 0) or 0),
+            str(getattr(ai, "ollama_keep_alive", "") or ""),
+            getattr(ai, "temperature", None),
+            getattr(ai, "top_p", None),
         )
-        if not change.changed:
+
+    def _sync_kilo_project_config(self, root: Path, selected_model: str) -> str:
+        """Keep project Kilo config aligned with the selected model and reviewed agent.
+
+        Kilo reloads project config per process, so an unchanged fingerprint
+        and model/settings tuple means the previous sync already wrote the
+        exact same bytes. Skip the repeated parse/write cycle on every send.
+        """
+        key = self._kilo_config_sync_key(root, selected_model)
+        cached = getattr(self, "_kilo_config_sync_cache", None)
+        if cached is not None and cached[0] == key:
             return ""
-        return f"Configured reviewed KALI agent policy in {change.path.name}"
+        config_note = self._ensure_kilo_ollama_config(root, selected_model)
+        config_note = self._write_kilo_ollama_config(root, selected_model) or config_note
+        self._kilo_config_sync_cache = (self._kilo_config_sync_key(root, selected_model),)
+        return config_note
 
     def _write_kilo_ollama_config(self, root: Path, model_id: str) -> str:
         """Write/update project Kilo config for a local Ollama model."""
@@ -425,18 +319,11 @@ class ChatPanelOllamaMixin:
             top_p=top_p,
             allow_sidecar_for_jsonc=allow_sidecar,
         )
-        agent_change = manager.ensure_local_agent(
-            output=output,
-            mcp_read_only_tools=self._kilo_mcp_read_only_tools(root),
-            mcp_ask_tools=self._kilo_mcp_ask_tools(root),
-            allow_sidecar_for_jsonc=allow_sidecar,
-        )
-        self._kilo_tool_schema_count = 1
-        self._kilo_tool_schema_tokens = 443
-        if change.changed or agent_change.changed:
+        permission_change = manager.ensure_native_permissions()
+        self._kilo_tool_schema_count = 0
+        self._kilo_tool_schema_tokens = 0
+        if change.changed or permission_change.changed:
             note = f"Configured Kilo Ollama model in {change.path.name}"
-            if agent_change.changed:
-                note += f"; added reviewed KALI agent '{LOCAL_AGENT_NAME}'"
             if change.warnings:
                 note += " (" + "; ".join(change.warnings) + ")"
             return note
@@ -468,31 +355,44 @@ class ChatPanelOllamaMixin:
             f"Local Ollama model selected ({expected_model}) but Kilo config is not configured for it. "
             f"Use Local Models > Apply to Kilo config (target: {config_path.name})."
         )
-    def _unload_other_ollama_models(self, keep_model: str) -> list[str]:
-        """Unload other large resident Ollama models so one model fits in RAM."""
+
+    def _warm_selected_local_model(self, *_args) -> None:
+        """Preload the newly selected local model and its agent prefix."""
         try:
-            import httpx
+            model_id = self._routed_kilo_model_id()
         except Exception:
-            return []
+            return
+        if not model_id.startswith("ollama/"):
+            return
+        name = model_id.removeprefix("ollama/")
+        warmed = getattr(self, "_kilo_warm_models_at", None)
+        if warmed is None:
+            warmed = {}
+            self._kilo_warm_models_at = warmed
+        now = time.monotonic()
+        if now - float(warmed.get(name, 0.0) or 0.0) < _OLLAMA_PROBE_TTL_SECONDS:
+            return
+        warmed[name] = now
         try:
-            timeout = httpx.Timeout(5.0, connect=1.5)
-            with httpx.Client(base_url=self._ollama_base_url(), timeout=timeout) as client:
-                ps = client.get("/api/ps").json()
-                running = ps.get("models", []) if isinstance(ps, dict) else []
-                unloaded: list[str] = []
-                for entry in running:
-                    if not isinstance(entry, dict):
-                        continue
-                    name = str(entry.get("name") or "")
-                    if not name or name == keep_model:
-                        continue
-                    if float(entry.get("size") or 0) / (1024**3) < 1.0:
-                        continue
-                    client.post(
-                        "/api/generate",
-                        json={"model": name, "prompt": "", "keep_alive": 0},
-                    )
-                    unloaded.append(name)
-                return unloaded
+            ai = getattr(self.state.config_service.config, "ai", None)
+            keep_alive = str(getattr(ai, "ollama_keep_alive", "1h") or "1h")
+            num_ctx = int(getattr(ai, "ollama_context_tokens", 0) or 0) or None
         except Exception:
-            return []
+            keep_alive, num_ctx = "1h", None
+        base_url = self._ollama_base_url()
+
+        def _warm() -> None:
+            try:
+                from aura.integrations.ollama_runtime import OllamaRuntimeManager
+
+                OllamaRuntimeManager(base_url).load_model(
+                    name, keep_alive=keep_alive, num_ctx=num_ctx
+                )
+            except Exception:
+                pass
+
+        threading.Thread(
+            target=_warm,
+            daemon=True,
+            name="ollama-warm-model",
+        ).start()

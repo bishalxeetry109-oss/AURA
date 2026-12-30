@@ -4,7 +4,48 @@ from __future__ import annotations
 from pathlib import Path
 
 from aura.core.lsp_client import language_id_for_path
-from aura.ui.qt import QMenu
+from aura.ui.qt import QMenu, QObject, QRunnable, QThreadPool, Signal
+
+
+class _BlameSignals(QObject):
+    done = Signal(str, int, object)  # path, line, info
+
+
+class _BlameWorker(QRunnable):
+    """Runs ``git blame`` for one line off the GUI thread."""
+
+    def __init__(self, path: str, line: int, root: str) -> None:
+        super().__init__()
+        self.path = path
+        self.line = line
+        self.root = root
+        self.signals = _BlameSignals()
+
+    def run(self) -> None:  # noqa: D102 (QRunnable API)
+        info = None
+        try:
+            from aura.integrations.git import GitAdapter
+
+            adapter = GitAdapter(self.root)
+            if adapter.is_repo():
+                repo = adapter.repo_root()
+                if repo:
+                    try:
+                        rel = (
+                            Path(self.path)
+                            .resolve()
+                            .relative_to(Path(repo).resolve())
+                            .as_posix()
+                        )
+                        info = adapter.blame_line(rel, self.line)
+                    except (ValueError, OSError):
+                        info = None
+        except Exception:
+            info = None
+        try:
+            self.signals.done.emit(self.path, self.line, info)
+        except RuntimeError:
+            pass
 
 
 class MainWindowEditorStatusMixin:
@@ -43,34 +84,36 @@ class MainWindowEditorStatusMixin:
         line = int(getattr(self, "_cursor_position", (1, 1))[0] or 1)
         key = (str(path), line)
         if key in self._blame_cache:
-            info = self._blame_cache[key]
-        else:
-            info = None
-            try:
-                from aura.integrations.git import GitAdapter
+            self._apply_blame_info(label, self._blame_cache[key])
+            return
+        # Never block cursor movement on git blame: show nothing until the
+        # background lookup answers, then apply it only if the caret stayed put.
+        label.setText("")
+        label.setToolTip("")
+        label.setVisible(False)
+        self._last_blame_info = None
+        root = getattr(self.state.workspace, "root", "") or str(Path(path).parent)
+        worker = _BlameWorker(str(path), line, str(root))
+        worker.signals.done.connect(self._on_blame_ready)
+        self._blame_worker = worker
+        QThreadPool.globalInstance().start(worker)
 
-                root = getattr(self.state.workspace, "root", "") or str(Path(path).parent)
-                adapter = GitAdapter(str(root))
-                if adapter.is_repo():
-                    repo = adapter.repo_root()
-                    if repo:
-                        try:
-                            rel = (
-                                Path(path)
-                                .resolve()
-                                .relative_to(Path(repo).resolve())
-                                .as_posix()
-                            )
-                            info = adapter.blame_line(rel, line)
-                        except (ValueError, OSError):
-                            info = None
-            except Exception:
-                info = None
-            if len(self._blame_cache) > 200:
-                self._blame_cache.clear()
-            self._blame_cache[key] = info
+    def _on_blame_ready(self, path: str, line: int, info: object) -> None:
+        if len(self._blame_cache) > 200:
+            self._blame_cache.clear()
+        self._blame_cache[(str(path), int(line))] = info
+        editor = self._active_editor()
+        current = getattr(editor, "path", None) if editor is not None else None
+        current_line = int(getattr(self, "_cursor_position", (1, 1))[0] or 1)
+        if current != path or current_line != int(line):
+            return
+        label = getattr(self, "blame_label", None)
+        if label is not None:
+            self._apply_blame_info(label, info)
+
+    def _apply_blame_info(self, label, info) -> None:
         self._last_blame_info = info
-        if not info:
+        if not info or not isinstance(info, dict):
             label.setText("")
             label.setToolTip("")
             label.setVisible(False)

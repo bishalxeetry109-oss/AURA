@@ -162,10 +162,6 @@ class MainWindowStatusMixin:
         self.project_label.setObjectName("projectIndicator")
         self.project_label.setToolTip("Current workspace")
 
-        self.index_label = _StatusChipLabel("")
-        self.index_label.setObjectName("indexIndicator")
-        self.index_label.setToolTip("Workspace indexing status")
-        self.index_label.setVisible(False)
 
         self.model_label = _StatusChipLabel(self._model_status_text())
         self.model_label.setObjectName("modelIndicator")
@@ -281,7 +277,6 @@ class MainWindowStatusMixin:
         bar.addPermanentWidget(self._make_status_icon("shield"))
         bar.addPermanentWidget(self.privacy_label)
         bar.addPermanentWidget(self.project_label)
-        bar.addPermanentWidget(self.index_label)
         self.status_beacon = StatusBeacon("idle", getattr(self, "_tokens", None))
         self.status_beacon.setToolTip("Agent activity")
         bar.addPermanentWidget(self.status_beacon)

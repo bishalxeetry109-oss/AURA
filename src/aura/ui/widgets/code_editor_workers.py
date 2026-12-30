@@ -1,9 +1,8 @@
-"""Background hover/completion workers and the line-number gutter for the editor."""
+"""Background hover worker and the line-number gutter for the editor."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
-from aura.core.inline_completion import CompletionRequest, InlineCompletionController
 from aura.ui.qt import QPoint, QThread, QWidget, Signal
 
 if TYPE_CHECKING:
@@ -47,45 +46,25 @@ class _HoverWorker(QThread):
         self.done.emit(text.strip())
 
 
-class _CompletionWorker(QThread):
-    """Runs one FIM request off the GUI thread (poster failures yield '')."""
+class _GitBaselineWorker(QThread):
+    """Fetches the HEAD version of a file off the GUI thread for the gutter."""
 
-    finished_with_result = Signal(int, str)  # request id, raw completion
+    done = Signal(str, bool, str)  # path, inside_repo, original text
 
-    def __init__(
-        self,
-        controller: InlineCompletionController,
-        request: CompletionRequest,
-        parent: QWidget | None = None,
-        *,
-        coordinator: Any | None = None,
-        lease: Any | None = None,
-    ) -> None:
+    def __init__(self, path: str, workspace_root: str = "", parent=None) -> None:
         super().__init__(parent)
-        self._controller = controller
-        self._request = request
-        self._coordinator = coordinator
-        self._lease = lease
+        self._path = path
+        self._workspace_root = workspace_root
 
-    def run(self) -> None:  # noqa: D102 (QThread API)
+    def run(self) -> None:  # noqa: N802
+        inside, original = False, ""
         try:
-            if self._lease is not None and self._lease.cancelled.is_set():
-                self.finished_with_result.emit(self._request.request_id, "")
-                return
-            raw = self._controller.fetch(self._request)
-            if self._lease is not None and self._lease.cancelled.is_set():
-                raw = ""
-            self.finished_with_result.emit(self._request.request_id, raw)
-        finally:
-            if self._lease is not None and self._coordinator is not None:
-                try:
-                    self._coordinator.release_helper(
-                        self._lease.token,
-                        cancelled=bool(self._lease.cancelled.is_set()),
-                    )
-                except Exception:
-                    pass
-                self._lease = None
+            from aura.core.git_gutter import git_original_for_file
+
+            inside, original = git_original_for_file(self._path, self._workspace_root)
+        except Exception:
+            pass
+        self.done.emit(self._path, bool(inside), str(original))
 
 
 class _LineNumberArea(QWidget):

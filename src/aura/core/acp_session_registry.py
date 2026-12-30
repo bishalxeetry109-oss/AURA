@@ -302,10 +302,6 @@ class LiveACPSessionRegistry:
             self._generations[key] = generation
             return generation
 
-    def current_generation(self, task_id: str) -> int:
-        with self._lock:
-            return self._generations.get(str(task_id or ""), 0)
-
     def register_session(
         self,
         *,

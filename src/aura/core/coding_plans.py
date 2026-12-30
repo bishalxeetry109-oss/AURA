@@ -28,32 +28,24 @@ _FENCE_RE = re.compile(
     r"```(?P<lang>kali-implementation-plan|json)\s*\n?(?P<body>.*?)```",
     re.DOTALL | re.IGNORECASE,
 )
-_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
-
 
 class PlanError(RuntimeError):
     """Base error for plan contract and lifecycle failures."""
 
-
 class PlanFormatError(PlanError):
     """The model response was not a valid versioned plan envelope."""
-
 
 class PlanValidationError(PlanError):
     """A plan failed deterministic workspace or dependency validation."""
 
-
 class PlanPermissionDenied(PlanError):
     """Only an explicit user action may decide a plan."""
-
 
 class PlanStaleError(PlanError):
     """The plan revision or workspace is no longer current."""
 
-
 class PlanStateError(PlanError):
     """The plan is not in a state that permits the requested action."""
-
 
 class PlanStepStatus(StrEnum):
     PENDING = "pending"
@@ -74,7 +66,6 @@ class PlanStepStatus(StrEnum):
     COMPLETED = "completed"
     SKIPPED = "skipped"
 
-
 class ScopeValidationOutcome(StrEnum):
     VALID = "valid"
     VALID_WITH_WARNINGS = "valid_with_warnings"
@@ -85,7 +76,6 @@ class ScopeValidationOutcome(StrEnum):
     UNSUPPORTED_OPERATION = "unsupported_operation"
     REQUIRES_PLAN_REVISION = "requires_plan_revision"
     REJECTED = "rejected"
-
 
 @dataclass
 class ScopeValidationResult:
@@ -111,20 +101,17 @@ class ScopeValidationResult:
             "affected_files": list(self.affected_files),
         }
 
-
 class PlanValidationStatus(StrEnum):
     PENDING = "pending"
     VALID = "valid"
     INVALID = "invalid"
     STALE = "stale"
 
-
 class PlanUserDecision(StrEnum):
     PENDING = "pending"
     ACCEPTED = "accepted"
     REJECTED = "rejected"
     REVISION_REQUESTED = "revision_requested"
-
 
 @dataclass
 class PlanStep:
@@ -172,7 +159,6 @@ class PlanStep:
             ],
             status=PlanStepStatus(str(raw.get("status") or PlanStepStatus.PENDING.value)),
         )
-
 
 @dataclass
 class ImplementationPlan:
@@ -299,13 +285,11 @@ class ImplementationPlan:
             scope_errors=[str(v) for v in (raw.get("scope_errors") or []) if str(v)],
         )
 
-
 def _resolved(root: str | Path) -> str:
     try:
         return str(Path(root).resolve())
     except OSError:
         return str(root)
-
 
 def _close_truncated_json(text: str) -> str:
     """Best-effort close of a JSON object truncated mid-value by a small model."""
@@ -333,7 +317,6 @@ def _close_truncated_json(text: str) -> str:
     suffix = '"' if in_str else ""
     return head + suffix + "".join(reversed(stack))
 
-
 def _loads_fenced_json(body: str) -> dict[str, Any]:
     """Parse a fence body, tolerating trailing prose and truncated JSON objects."""
     try:
@@ -359,7 +342,6 @@ def _loads_fenced_json(body: str) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise PlanFormatError("Plan payload must be a JSON object")
     return payload
-
 
 def _extract_payload(text: str) -> dict[str, Any] | None:
     raw = (text or "").lstrip("\ufeff")
@@ -418,13 +400,11 @@ def _extract_payload(text: str) -> dict[str, Any] | None:
         )
     return None
 
-
 def _require_str(payload: dict[str, Any], key: str, *, allow_empty: bool = False) -> str:
     value = payload.get(key)
     if not isinstance(value, str) or (not allow_empty and not value.strip()):
         raise PlanFormatError(f"Plan field '{key}' must be a non-empty string")
     return value.strip()
-
 
 def _string_list(payload: dict[str, Any], key: str) -> list[str]:
     value = payload.get(key, [])
@@ -433,7 +413,6 @@ def _string_list(payload: dict[str, Any], key: str) -> list[str]:
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise PlanFormatError(f"Plan field '{key}' must be a list of strings")
     return [item.strip() for item in value if item.strip()]
-
 
 def _payload_to_steps(payload: dict[str, Any]) -> list[PlanStep]:
     raw_steps = payload.get("steps")
@@ -468,24 +447,20 @@ def _payload_to_steps(payload: dict[str, Any]) -> list[PlanStep]:
         )
     return sorted(steps, key=lambda step: (step.order, step.step_id))
 
-
 _EVIDENCE_LOCATION_RE = re.compile(
     r"(?:\s+lines?\s+\d+(?:\s*-\s*\d+)?|\s*:\d+(?::\d+)?|\s+#L\d+(?:-L?\d+)?)\s*$",
     re.IGNORECASE,
 )
-
 
 def _normalize_evidence_path(value: str) -> str:
     """Strip a trailing ``line N`` / ``:N`` / ``#LN`` annotation from an evidence reference."""
     text = str(value or "").strip()
     return _EVIDENCE_LOCATION_RE.sub("", text).strip() or text
 
-
 def _evidence_is_path_like(value: str) -> bool:
     """True when an evidence reference names a file rather than describing a check."""
     text = _normalize_evidence_path(value)
     return bool(text) and not any(ch.isspace() for ch in text)
-
 
 def _safe_relative(root: Path, raw: str, *, must_exist: bool = False) -> str:
     value = str(raw or "").strip()
@@ -510,7 +485,6 @@ def _safe_relative(root: Path, raw: str, *, must_exist: bool = False) -> str:
         raise PlanValidationError(f"Plan evidence path does not exist: {rel}")
     return rel
 
-
 def _normalize_inspected(inspected_files: Iterable[str]) -> set[str]:
     out: set[str] = set()
     for item in inspected_files or []:
@@ -522,7 +496,6 @@ def _normalize_inspected(inspected_files: Iterable[str]) -> set[str]:
             except OSError:
                 pass
     return out
-
 
 def validate_plan_against_workspace(
     plan: ImplementationPlan,
@@ -627,7 +600,6 @@ def validate_plan_against_workspace(
     plan.validation_errors = []
     plan.updated_at = time.time()
     return plan
-
 
 def validate_proposal_scope(
     plan: ImplementationPlan,
@@ -787,7 +759,6 @@ def validate_proposal_scope(
         affected_files=sorted(set(affected_files)),
     )
 
-
 class CodingPlanService:
     """Bounded plan registry and user-decision authority."""
 
@@ -923,21 +894,6 @@ class CodingPlanService:
             inspected_files=inspected_files,
             max_files=max_files,
         )
-
-    def validate_existing(
-        self,
-        plan: ImplementationPlan,
-        *,
-        task: CodingTask,
-        inspected_files: Iterable[str],
-        max_files: int = 64,
-    ) -> ImplementationPlan:
-        result = validate_plan_against_workspace(
-            plan, task=task, inspected_files=inspected_files, max_files=max_files
-        )
-        with self._lock:
-            self._persist_locked()
-        return result
 
     def get(self, plan_id: str) -> ImplementationPlan | None:
         with self._lock:

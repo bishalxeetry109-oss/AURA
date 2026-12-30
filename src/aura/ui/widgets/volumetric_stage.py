@@ -31,11 +31,11 @@ from aura.ui.qt import (
     Qt,
 )
 from aura.ui.theme.materials import material_for, volumetric_for
+from aura.ui.theme.paint_utils import mix as _mix
 from aura.ui.widgets.art_assets import theme_is_light
 
 _DEFAULT_AURORA = ("#4d6bff", "#8b5cf6", "#22d3ee")
 _GLOW_CACHE: dict[str, QPixmap] = {}
-
 
 def _depth_focus(depth: float) -> float:
     """How sharply a pane sits in the focal plane: 0.0 far .. 1.0 near.
@@ -45,7 +45,6 @@ def _depth_focus(depth: float) -> float:
     while the nearest panes keep their crisp rim and sheen.
     """
     return max(0.0, min(1.0, (float(depth) - 0.30) / 0.70))
-
 
 def _pane_glow(hex_color: str, size: int = 96) -> QPixmap:
     """Soft radial glow sprite cached per accent colour."""
@@ -72,7 +71,6 @@ def _pane_glow(hex_color: str, size: int = 96) -> QPixmap:
     _GLOW_CACHE[hex_color] = sprite
     return sprite
 
-
 @dataclass(frozen=True)
 class GlassPane:
     """One floating pane: anchor, depth, size, rest pose and motion clock."""
@@ -88,7 +86,6 @@ class GlassPane:
     accent: int
     phase: float
 
-
 # Anchors sit near the frame edges so panes read as room architecture behind
 # the chrome and never compete with the workbench content.
 _PANES: tuple[GlassPane, ...] = (
@@ -101,12 +98,8 @@ _PANES: tuple[GlassPane, ...] = (
     GlassPane(0.965, 0.630, 0.46, 0.054, 0.072, 0.30, -0.14, -0.040, 1, 4.4),
 )
 
-# Fractions of the canvas diagonal, used for light research as well as camera.
-_DEPTH_WEIGHT = 0.62
-
 def _theme_is_light(theme: str) -> bool:
     return theme_is_light(theme)
-
 
 def _project(
     u: float,
@@ -126,7 +119,6 @@ def _project(
     denom = focal + z2
     scale = focal / denom if denom > 1.0 else 1.0
     return QPointF(x * scale, y * scale)
-
 
 def _pane_geometry(
     pane: GlassPane,
@@ -149,22 +141,10 @@ def _pane_geometry(
         back.append(QPointF(center.x() + pb.x(), center.y() + pb.y()))
     return front, back
 
-
-def _mix(a: QColor, b: QColor, t: float) -> QColor:
-    t = max(0.0, min(1.0, float(t)))
-    return QColor(
-        int(a.red() + (b.red() - a.red()) * t),
-        int(a.green() + (b.green() - a.green()) * t),
-        int(a.blue() + (b.blue() - a.blue()) * t),
-        int(a.alpha() + (b.alpha() - a.alpha()) * t),
-    )
-
-
 def _with_alpha(color: QColor, alpha: float) -> QColor:
     out = QColor(color)
     out.setAlphaF(max(0.0, min(1.0, float(alpha))))
     return out
-
 
 def _paint_pane(
     painter: QPainter,
@@ -295,7 +275,6 @@ def _paint_pane(
     lip.setColorAt(1.0, _with_alpha(rim_color, rim_alpha * 0.35))
     painter.setPen(QPen(QBrush(lip), 1.15 + 0.45 * soft))
     painter.drawLine(front[0], front[1])
-
 
 def paint_volumetric_stage(
     painter: QPainter,

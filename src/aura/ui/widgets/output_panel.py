@@ -261,5 +261,3 @@ class OutputPanel(QWidget):
         self.problems.setItem(row, 2, QTableWidgetItem(file))
         self.problems.setItem(row, 3, QTableWidgetItem(str(line)))
 
-    def clear_problems(self) -> None:
-        self.problems.setRowCount(0)

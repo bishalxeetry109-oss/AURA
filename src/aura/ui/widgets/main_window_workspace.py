@@ -1,24 +1,10 @@
 """Workspace indexing, LSP diagnostics and git context helpers for the main window."""
 from __future__ import annotations
 
-from aura.core.context_budget import WorkspaceIndex
-from aura.services.indexing_service import _WatchIndexWorker
 from aura.services.provider_health_service import _ProviderHealthWorker
 
 
 class MainWindowWorkspaceMixin:
-    @property
-    def _workspace_index_cache(self) -> dict[str, WorkspaceIndex]:
-        return self.indexing_service._cache
-
-    @property
-    def _workspace_index_pending(self) -> set[str]:
-        return self.indexing_service._pending
-
-    @property
-    def _watch_index_worker(self) -> _WatchIndexWorker | None:
-        return self.indexing_service.watch_worker
-
     @property
     def _provider_health_worker(self) -> _ProviderHealthWorker | None:
         return self.provider_health_service.worker
@@ -31,21 +17,44 @@ class MainWindowWorkspaceMixin:
     def _lsp_supervisor(self):
         return self.workspace_service.lsp_supervisor
 
-    def _on_file_saved_reindex(self, path: str) -> None:
-        self.indexing_service.reindex_file(path)
-
     def _on_workspace_files_changed(self, paths: list) -> None:
-        """External file change: incrementally re-index symbols in background."""
+        """External file change: keep LSP state in sync without competing with the agent."""
+        pending = list(getattr(self, "_deferred_watch_paths", []) or [])
+        pending.extend(str(p) for p in (paths or []))
+        if self._agent_busy():
+            from aura.ui.qt import QTimer
+
+            self._deferred_watch_paths = pending
+            timer = getattr(self, "_deferred_watch_timer", None)
+            if timer is None:
+                timer = QTimer(self)
+                timer.setSingleShot(True)
+                timer.setInterval(2000)
+                timer.timeout.connect(self._flush_deferred_watch_paths)
+                self._deferred_watch_timer = timer
+            if not timer.isActive():
+                timer.start()
+            return
+        self._deferred_watch_paths = []
         try:
-            self.indexing_service.on_files_changed(paths)
-            self.workspace_service.sync_lsp_files(list(paths or []))
+            self.workspace_service.sync_lsp_files(pending)
         except Exception:
             pass
-        self._update_index_status()
 
-    def _restart_lsp_supervisor(self, root) -> None:
-        """(Re)start workspace language servers for the newly opened root."""
-        self.workspace_service.restart_lsp(root)
+    def _flush_deferred_watch_paths(self) -> None:
+        paths = list(getattr(self, "_deferred_watch_paths", []) or [])
+        if not paths:
+            return
+        if self._agent_busy():
+            timer = getattr(self, "_deferred_watch_timer", None)
+            if timer is not None:
+                timer.start()
+            return
+        self._deferred_watch_paths = []
+        try:
+            self.workspace_service.sync_lsp_files(paths)
+        except Exception:
+            pass
 
     def _lsp_diagnostics_text(self, *, limit: int = 40, max_chars: int = 4000) -> str:
         """Merged LSP diagnostics: workspace servers + open-editor clients."""
@@ -100,44 +109,3 @@ class MainWindowWorkspaceMixin:
             lines.append("Working tree clean.")
         return "\n".join(lines)
 
-    def _update_index_status(self) -> None:
-        """Show honest workspace-index state in the status bar."""
-        label = getattr(self, "index_label", None)
-        if label is None:
-            return
-        try:
-            root = self.state.workspace.root
-        except Exception:
-            root = None
-        if root is None:
-            label.setText("")
-            label.setVisible(False)
-            return
-        key = str(root)
-        pending = key in self._workspace_index_pending
-        watch = getattr(self.indexing_service, "watch_worker", None) is not None
-        indexed = key in self._workspace_index_cache and self._workspace_index_cache[key].file_count > 0
-        if pending or watch:
-            label.setText("◌ Indexing…")
-            label.setToolTip("Workspace indexing in progress")
-        elif indexed:
-            label.setText("✓ Indexed")
-            label.setToolTip("Workspace index is up to date")
-        else:
-            label.setText("○ Not indexed")
-            label.setToolTip("Workspace has not been indexed yet")
-        label.setVisible(self.width() >= 1120)
-
-    def _on_watch_index_done(self) -> None:
-        # Keep git/branch indicators fresh after external edits too.
-        self._update_index_status()
-        try:
-            self._update_branch_label()
-            refresh = getattr(self.chat_panel, "_refresh_git_strip", None)
-            if callable(refresh):
-                refresh()
-        except Exception:
-            pass
-
-    def _prewarm_model(self) -> None:
-        self.ai_assistant_service.prewarm()

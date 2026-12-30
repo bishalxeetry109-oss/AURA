@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from aura.ui.qt import (
     QDialog,
+    QFrame,
     QHBoxLayout,
     QKeySequence,
     QLabel,
@@ -81,6 +82,25 @@ class KeybindingsDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(8)
+
+        header = QFrame(self)
+        header.setObjectName("keybindingsHeader")
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(0, 0, 0, 2)
+        header_layout.setSpacing(10)
+        header_text = QVBoxLayout()
+        header_text.setSpacing(1)
+        title = QLabel("Keyboard Shortcuts", header)
+        title.setObjectName("dialogTitle")
+        header_text.addWidget(title)
+        self.subtitle = QLabel(
+            f"{len(self._entries)} commands · double-click a row to record a new combo",
+            header,
+        )
+        self.subtitle.setObjectName("keybindingsSubtitle")
+        header_text.addWidget(self.subtitle)
+        header_layout.addLayout(header_text, 1)
+        layout.addWidget(header)
 
         self.search_edit = QLineEdit(self)
         self.search_edit.setObjectName("keybindingsSearch")

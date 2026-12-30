@@ -33,7 +33,7 @@ def _clean_lightweight_qss(theme: str, t: dict[str, Any]) -> str:
     faint = t["text_faint"]
     selection = t["selection"]
     primary_fg = "#061018" if theme == "cyber" else "#ffffff"
-    icons_dir = (Path(__file__).resolve().parents[2] / "assets" / "icons").as_posix()
+    icons_dir = (Path(__file__).absolute().parents[2] / "assets" / "icons").as_posix()
     menu_check = "check_ink.svg" if theme in LIGHT_THEMES else "check.svg"
 
     if theme == "cursor":
@@ -447,18 +447,10 @@ QFrame#kali-empty-card {{
     background: transparent;
     border: none;
 }}
-QFrame#kali-fanout-card-3d, QFrame#kali-verification-gate-3d {{
+QFrame#kali-verification-gate-3d {{
     background: {surface};
     border: 1px solid {border_subtle};
     border-radius: {r_md}px;
-}}
-QFrame#fanoutRow {{
-    background: transparent;
-    border: 1px solid transparent;
-    border-radius: {r_sm}px;
-}}
-QFrame#fanoutRow:hover {{
-    background: {surface_alt};
 }}
 QFrame#kali-checkpoint-bar-3d {{
     background: transparent;
@@ -492,8 +484,7 @@ QWidget#problemsPanel, QWidget#historyPage {{
     background: {t["bg"]};
 }}
 QWidget#openEditorsHeaderRow, QWidget#outlineHeaderRow, QWidget#timelineHeaderRow,
-QWidget#debugSection, QWidget#debugSectionHeaderRow,
-QWidget#kali-fanout-body {{
+QWidget#debugSection, QWidget#debugSectionHeaderRow {{
     background: transparent;
     border: none;
 }}

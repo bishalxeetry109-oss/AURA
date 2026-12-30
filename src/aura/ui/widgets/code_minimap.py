@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from aura.ui.qt import (
     QColor,
+    QEasingCurve,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -12,8 +13,12 @@ from aura.ui.qt import (
     QPointF,
     QRectF,
     Qt,
+    QTimer,
+    QVariantAnimation,
     QWidget,
 )
+
+_MINIMAP_DEBOUNCE_MS = 160
 
 
 class CodeMinimap(QWidget):
@@ -37,11 +42,23 @@ class CodeMinimap(QWidget):
         self._dragging = False
         self._drag_start_y = 0.0
         self._drag_start_value = 0.0
+        self._ripple_pos = QPointF()
+        self._ripple_t = 1.0
+        self._ripple_anim = QVariantAnimation(self)
+        self._ripple_anim.setDuration(340)
+        self._ripple_anim.setStartValue(0.0)
+        self._ripple_anim.setEndValue(1.0)
+        self._ripple_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._ripple_anim.valueChanged.connect(self._on_ripple_value)
+        self._render_timer = QTimer(self)
+        self._render_timer.setSingleShot(True)
+        self._render_timer.setInterval(_MINIMAP_DEBOUNCE_MS)
+        self._render_timer.timeout.connect(self._flush_render)
         self.setFixedWidth(84)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         sb = editor.verticalScrollBar()
         sb.valueChanged.connect(lambda _v: self.update())
-        editor.textChanged.connect(self._invalidate)
+        editor.textChanged.connect(self._on_text_changed)
         self._invalidate()
 
     def set_tokens(self, tokens: dict) -> None:
@@ -60,12 +77,26 @@ class CodeMinimap(QWidget):
         self.update()
 
     def _invalidate(self) -> None:
+        self._render_timer.stop()
+        self._cache_key = None
+        self.update()
+
+    def _on_text_changed(self) -> None:
+        """Coalesce per-keystroke edits into one density-map rebuild."""
+        self._render_timer.start()
+
+    def _flush_render(self) -> None:
         self._cache_key = None
         self.update()
 
     def _render(self, height: int) -> QPixmap:
         doc = self._editor.document()
-        lines = max(doc.blockCount(), 1)
+        texts: list[str] = []
+        block = doc.begin()
+        while block.isValid():
+            texts.append(block.text())
+            block = block.next()
+        lines = max(len(texts), 1)
         w = max(self.width() - 8, 10)
         # Short documents keep a readable 3 px rhythm; long documents are
         # bucketed into one row per pixel so the whole file always fits.
@@ -83,23 +114,24 @@ class CodeMinimap(QWidget):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(base)
         char_w = max(w / 100.0, 0.5)
-        for row in range(rows):
-            if bucket <= 1.0:
-                text = doc.findBlockByNumber(row).text().rstrip()
+        if bucket <= 1.0:
+            for row, raw in enumerate(texts):
+                text = raw.rstrip()
                 if not text:
                     continue
                 indent = len(text) - len(text.lstrip())
                 left = min(indent * char_w, w - 2)
                 width = max(min((len(text) - indent) * char_w, w - left), 1.5)
                 painter.drawRect(QRectF(left, row * row_h + 1, width, max(row_h - 1, 1)))
-            else:
+        else:
+            for row in range(rows):
                 start = int(row * bucket)
                 end = min(int((row + 1) * bucket) + 1, lines)
                 left_sum = 0
                 width_sum = 0
                 count = 0
-                for line_no in range(start, end):
-                    text = doc.findBlockByNumber(line_no).text().rstrip()
+                for line_no in range(start, min(end, lines)):
+                    text = texts[line_no].rstrip()
                     if text:
                         indent = len(text) - len(text.lstrip())
                         left_sum += indent
@@ -135,7 +167,12 @@ class CodeMinimap(QWidget):
         wash.setColorAt(0.5, bg)
         wash.setColorAt(1.0, bg.darker(108))
         painter.fillRect(self.rect(), wash)
-        key = (self._editor.document().revision(), self.width(), height)
+        # While typing, keep showing the cached map so keystrokes never pay for
+        # a full document rebuild; the debounce timer refreshes it once idle.
+        if self._render_timer.isActive():
+            key = self._cache_key
+        else:
+            key = (self._editor.document().revision(), self.width(), height)
         if self._cache_key != key or self._pixmap is None or self._pixmap.isNull():
             try:
                 self._pixmap = self._render(height)
@@ -188,6 +225,14 @@ class CodeMinimap(QWidget):
             QPointF(vp.right() - 3.0, vp.top() + 1.0),
         )
 
+        if self._ripple_t < 1.0:
+            radius = 4.0 + 16.0 * self._ripple_t
+            ring = QColor(accent)
+            ring.setAlpha(int(150 * (1.0 - self._ripple_t)))
+            painter.setPen(QPen(ring, 1.4))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(self._ripple_pos, radius, radius)
+
         edge = QColor(str(tokens.get("border", "#26272d")))
         edge.setAlpha(110)
         painter.setPen(QPen(edge, 1.0))
@@ -233,12 +278,32 @@ class CodeMinimap(QWidget):
         sb.setValue(int(frac * sb.maximum()))
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 (Qt API)
-        y = event.position().y() if hasattr(event, "position") else float(event.pos().y())
+        pos = event.position() if hasattr(event, "position") else event.pos()
+        y = float(pos.y())
+        self._play_ripple(float(pos.x()), y)
         self._jump_to(y)
         self._dragging = True
         self._drag_start_y = y
         self._drag_start_value = float(self._editor.verticalScrollBar().value())
         event.accept()
+
+    def _play_ripple(self, x: float, y: float) -> None:
+        from aura.ui.motion import motion_allowed
+
+        if not motion_allowed():
+            return
+        self._ripple_pos = QPointF(x, y)
+        self._ripple_t = 0.0
+        self._ripple_anim.stop()
+        self._ripple_anim.start()
+        self.update()
+
+    def _on_ripple_value(self, value) -> None:
+        self._ripple_t = float(value)
+        self.update()
+
+    def ripple_progress(self) -> float:
+        return self._ripple_t
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802 (Qt API)
         if not self._dragging:

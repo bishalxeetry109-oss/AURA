@@ -9,14 +9,10 @@ from aura.core.change_sets import ChangeSetService
 from aura.core.coding_plans import CodingPlanService
 from aura.core.coding_recovery import CodingRecoveryService
 from aura.core.coding_tasks import CodingTaskService
-from aura.core.coordination import WorkspaceCoordinationService
 from aura.core.service_registry import ServiceRegistry
 from aura.core.state import AppState
 from aura.core.task_manager import TaskManager
 from aura.services.agent_coordinator import AgentCoordinator
-from aura.services.ai_assistant_service import AIAssistantService
-from aura.services.automation_service import AutomationService
-from aura.services.indexing_service import IndexingService
 from aura.services.provider_health_service import ProviderHealthService
 from aura.services.workspace_service import WorkspaceService
 
@@ -40,12 +36,7 @@ class ApplicationController:
         state.agent_coordinator = self.agent_coordinator
 
         self.workspace_service = WorkspaceService(state, self.tasks)
-        self.indexing_service = IndexingService(state, self.tasks)
-        self.automation_service = AutomationService(state)
         self.provider_health_service = ProviderHealthService()
-        self.ai_assistant_service = AIAssistantService(
-            state, self.agent_coordinator, self.tasks
-        )
         self.change_proposal_service = ChangeProposalService(
             coordinator=self.agent_coordinator,
             storage=getattr(state, "storage", None),
@@ -113,32 +104,16 @@ class ApplicationController:
                 failure["stage"], failure["error"]
             )
         state.startup_recovery_failures = list(self.startup_recovery_failures)
-        self.coordination_service = WorkspaceCoordinationService(
-            self.agent_coordinator,
-            self.acp_session_registry,
-            self.coding_task_service,
-            recovery_service=self.coding_recovery_service,
-        )
-        state.coordination_service = self.coordination_service
-        try:
-            self.coordination_service.reconcile()
-        except Exception:
-            pass
-
         self.registry.register("tasks", self.tasks)
         self.registry.register("agent_coordinator", self.agent_coordinator)
         self.registry.register("workspace", self.workspace_service)
-        self.registry.register("indexing", self.indexing_service)
-        self.registry.register("automation", self.automation_service)
         self.registry.register("provider_health", self.provider_health_service)
-        self.registry.register("ai_assistant", self.ai_assistant_service)
         self.registry.register("change_proposals", self.change_proposal_service)
         self.registry.register("change_sets", self.change_set_service)
         self.registry.register("coding_tasks", self.coding_task_service)
         self.registry.register("coding_plans", self.coding_plan_service)
         self.registry.register("coding_recovery", self.coding_recovery_service)
         self.registry.register("acp_sessions", self.acp_session_registry)
-        self.registry.register("coordination", self.coordination_service)
         state.controller = self
 
     def initialize(self) -> None:
@@ -152,10 +127,6 @@ class ApplicationController:
         return self.agent_coordinator
 
     def shutdown(self) -> None:
-        try:
-            self.coordination_service.reconcile()
-        except Exception:
-            pass
         try:
             self.acp_session_registry.shutdown()
         except Exception:
@@ -177,10 +148,7 @@ class ApplicationController:
         except Exception:
             pass
         self.provider_health_service.cancel()
-        self.ai_assistant_service.cancel_all()
-        self.automation_service.shutdown()
         self.workspace_service.shutdown()
-        self.indexing_service.shutdown()
         self.registry.shutdown_all()
         self.tasks.shutdown()
         self.agent_coordinator.shutdown()

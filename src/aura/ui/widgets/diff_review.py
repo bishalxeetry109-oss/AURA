@@ -614,30 +614,6 @@ class DiffReviewDialog(QDialog):
         return self.session.result_text()
 
 
-def show_diff_review(
-    parent: QWidget | None,
-    *,
-    title: str,
-    path: str,
-    original: str,
-    proposed: str,
-    tokens: dict | None = None,
-    target_label: str = "",
-) -> str | None:
-    """Run the review dialog and return accepted text, or None when cancelled."""
-    dialog = DiffReviewDialog(
-        parent,
-        title=title,
-        path=path,
-        original=original,
-        proposed=proposed,
-        tokens=tokens,
-        target_label=target_label,
-    )
-    if dialog.exec() != QDialog.DialogCode.Accepted:
-        return None
-    return dialog.result_text()
-
 
 class ChangeSetReviewDialog(QDialog):
     """Review and drive a multi-file change set through the controlled pipeline."""

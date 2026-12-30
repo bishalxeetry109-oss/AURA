@@ -29,6 +29,8 @@ from aura.ui.qt import (
     QTransform,
     QVariantAnimation,
 )
+from aura.ui.theme.paint_utils import is_light as _is_light
+from aura.ui.theme.paint_utils import mix as _mix
 from aura.ui.theme.tokens import active_tokens
 from aura.ui.widgets.file_icons import ui_icon
 
@@ -37,10 +39,6 @@ def _with_alpha(color: QColor, alpha: float) -> QColor:
     out = QColor(color)
     out.setAlphaF(max(0.0, min(1.0, float(alpha))))
     return out
-
-
-def _is_light(tokens: dict[str, Any]) -> bool:
-    return QColor(str(tokens.get("bg") or "#121316")).lightness() > 128
 
 
 class StarterTile(QPushButton):
@@ -339,11 +337,3 @@ class StarterTile(QPushButton):
         painter.end()
 
 
-def _mix(a: QColor, b: QColor, t: float) -> QColor:
-    t = max(0.0, min(1.0, float(t)))
-    return QColor(
-        int(a.red() + (b.red() - a.red()) * t),
-        int(a.green() + (b.green() - a.green()) * t),
-        int(a.blue() + (b.blue() - a.blue()) * t),
-        int(a.alpha() + (b.alpha() - a.alpha()) * t),
-    )

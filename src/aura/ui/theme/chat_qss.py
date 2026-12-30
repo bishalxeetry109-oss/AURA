@@ -482,8 +482,8 @@ QWidget#kali-trace-body {{
     border-left: 1px solid {glass_border};
 }}
 
-/* Fan-out + verification + checkpoints */
-QFrame#kali-fanout-card-3d, QFrame#kali-verification-gate-3d {{
+/* Verification + checkpoints */
+QFrame#kali-verification-gate-3d {{
     background: transparent;
     border: none;
 }}

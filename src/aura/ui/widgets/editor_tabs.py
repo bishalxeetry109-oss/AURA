@@ -832,7 +832,7 @@ class EditorTabs(QTabWidget):
     session_requested = Signal(str)
     definition_side_requested = Signal(str, int)  # target path, line for "open to the side"
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, defer_welcome: bool = False) -> None:
         super().__init__(parent)
         self.setTabBar(_DepthTabBar(self))
         self._depth_rim = _DepthRim(self)
@@ -861,12 +861,10 @@ class EditorTabs(QTabWidget):
         self._bracket_colorization = True
         self._minimap_visible = True
         self._line_numbers_visible = True
-        self._completion_settings: tuple[bool, str, str] | None = None
-        self._completion_suppressed = None
-        self._completion_coordinator = None
         self._diff_tabs: dict[str, QPlainTextEdit] = {}
         self._markdown_previews: dict[str, QTextBrowser] = {}
         self.workspace_root = ""
+        self._workspace_root_resolved: Path | None = None
         self._engine_mode = "auto"
         self._lsp_supervisor = None
         self._pinned: set[CodeEditor] = set()
@@ -890,7 +888,9 @@ class EditorTabs(QTabWidget):
         self.tabCloseRequested.connect(self.close_tab)
         self.currentChanged.connect(self._on_current_changed)
         self.currentChanged.connect(lambda _i: self._update_welcome())
-        self._build_welcome_overlay()
+        self._welcome: WelcomeHero | None = None
+        if not defer_welcome:
+            self._build_welcome_overlay()
         self._tab_pointer_light = ChromePointerLight(self.tabBar())
 
     def _build_welcome_overlay(self) -> None:
@@ -912,14 +912,14 @@ class EditorTabs(QTabWidget):
         """Feed the hero's recent-file chips from the app's recent files list."""
         self._recent_files = list(paths or [])
         welcome = getattr(self, "_welcome", None)
-        if welcome is not None and welcome.isVisible():
+        if welcome is not None:
             welcome.set_recents(self._recent_files)
 
     def set_recent_sessions(self, sessions: list[tuple[str, str]]) -> None:
         """Feed the hero's recent-session chips from the session store."""
         self._recent_sessions = list(sessions or [])
         welcome = getattr(self, "_welcome", None)
-        if welcome is not None and welcome.isVisible():
+        if welcome is not None:
             welcome.set_recent_sessions(self._recent_sessions)
 
     def set_motion_enabled(self, enabled: bool) -> None:
@@ -1032,6 +1032,9 @@ class EditorTabs(QTabWidget):
     def _update_welcome(self) -> None:
         """Show the welcome pane only when the last tab is closed."""
         welcome = getattr(self, "_welcome", None)
+        if welcome is None and self.isVisible() and self.count() == 0:
+            self._build_welcome_overlay()
+            welcome = self._welcome
         if welcome is not None:
             was_visible = welcome.isVisible()
             visible = self.count() == 0
@@ -1049,6 +1052,11 @@ class EditorTabs(QTabWidget):
                 except Exception:
                     pass
 
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        super().showEvent(event)
+        if self.count() == 0:
+            self._update_welcome()
+
     def resizeEvent(self, event) -> None:  # noqa: N802 (Qt API)
         super().resizeEvent(event)
         welcome = getattr(self, "_welcome", None)
@@ -1064,14 +1072,24 @@ class EditorTabs(QTabWidget):
     def relative_path_for(self, path: str) -> str:
         if self.workspace_root:
             try:
-                return Path(path).resolve().relative_to(Path(self.workspace_root).resolve()).as_posix()
+                root = getattr(self, "_workspace_root_resolved", None)
+                if root is None:
+                    root = Path(self.workspace_root).resolve()
+                    self._workspace_root_resolved = root
+                return Path(path).resolve().relative_to(root).as_posix()
             except ValueError:
                 pass
         return str(path)
 
-    def set_workspace_root(self, root: str) -> None:
+    def set_workspace_root(self, root: str, *, resolved: Path | None = None) -> None:
         """Update the breadcrumb base for all open editors."""
         self.workspace_root = root or ""
+        if not self.workspace_root:
+            self._workspace_root_resolved = None
+        elif resolved is not None:
+            self._workspace_root_resolved = resolved
+        else:
+            self._workspace_root_resolved = Path(self.workspace_root).resolve()
         for editor in self._editors():
             editor.set_workspace_root(self.workspace_root)
             editor.set_lsp_supervisor(self._lsp_supervisor)
@@ -1174,23 +1192,6 @@ class EditorTabs(QTabWidget):
                 continue
             total += editor.rename_symbol_to(old_name, new_name)
         return total
-
-    def set_completion_settings(
-        self,
-        enabled: bool,
-        model: str,
-        base_url: str,
-        suppressed=None,
-        coordinator=None,
-    ) -> None:
-        """Ghost-text settings for current and future editors (Phase 5)."""
-        self._completion_settings = (bool(enabled), model, base_url)
-        self._completion_suppressed = suppressed
-        self._completion_coordinator = coordinator
-        for editor in self._editors():
-            editor.configure_completion(
-                enabled, model, base_url, suppressed, coordinator=coordinator
-            )
 
     # -- open / create -------------------------------------------------
     def open_file(self, path: str, line: int | None = None, preview: bool = False) -> CodeEditor:
@@ -1762,15 +1763,6 @@ class EditorTabs(QTabWidget):
         editor.set_word_wrap(word_wrap)
         editor.set_sticky_scroll(self._sticky_scroll)
         editor.set_breadcrumbs_visible(self._breadcrumbs_visible)
-        if self._completion_settings is not None:
-            enabled, model, base_url = self._completion_settings
-            editor.configure_completion(
-                enabled,
-                model,
-                base_url,
-                self._completion_suppressed,
-                coordinator=self._completion_coordinator,
-            )
 
     # -- lookup --------------------------------------------------------
     def current_editor(self) -> CodeEditor | None:

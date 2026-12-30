@@ -34,8 +34,9 @@ class MainWindowMenuMixin:
         # the logo pixmap inside an animated aurora halo ring.
         logo_pixmap = self._brand_logo_pixmap(16)
         self.brand_logo = GlowLogo(logo_pixmap)
-        self.brand_logo.setToolTip(f"{APP_DISPLAY_NAME} — Agent workspace")
+        self.brand_logo.setToolTip(f"{APP_DISPLAY_NAME} — click for About")
         self.brand_logo.setAccessibleName(f"{APP_DISPLAY_NAME} logo")
+        self.brand_logo.clicked.connect(self.show_about)
         if logo_pixmap is None or logo_pixmap.isNull():
             self.brand_logo.setText("K")
         menubar.setCornerWidget(self.brand_logo, Qt.Corner.TopLeftCorner)
@@ -326,7 +327,6 @@ class MainWindowMenuMixin:
         panel_action.setCheckable(True)
         panel_action.setChecked(False)
         panel_action.triggered.connect(self._toggle_panel)
-        self._view_panel_action = panel_action
         view_menu.addAction(panel_action)
 
         problems_action = QAction("Problems", self)

@@ -13,13 +13,8 @@ from aura.ui.qt import (
 from aura.ui.widgets.command_capsule import CommandCapsule
 from aura.ui.widgets.file_icons import ui_icon
 from aura.ui.widgets.living_chrome import ChromePointerLight
+from aura.ui.widgets.rail_icons import rail_icon
 from aura.ui.widgets.titlebar_controls import WindowControlButton
-
-
-def _rail_icon(name: str, color: str = ""):
-    from aura.ui.main_window import _rail_icon as impl
-
-    return impl(name, color)
 
 
 class MainWindowTitlebarMixin:
@@ -51,7 +46,7 @@ class MainWindowTitlebarMixin:
             btn.setFixedSize(26, 24)
             btn.setIconSize(QSize(14, 14))
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            icon = _rail_icon(icon_name, self._rail_icon_color())
+            icon = rail_icon(icon_name, self._rail_icon_color())
             if icon.isNull():
                 icon = ui_icon(icon_name, self._rail_icon_color(), size=14)
             if not icon.isNull():

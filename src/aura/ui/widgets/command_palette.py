@@ -711,7 +711,6 @@ class CommandPalette(_FloatingPalette):
         self.input.setPlaceholderText("Type a command or search\u2026")
         self.prefix.setText(">")
         self._recent_override: list[str] | None = None
-        self._build_ui_done = True
 
     def set_recent_labels(self, labels: list[str]) -> None:
         """Seed the recently-used list (passed from persisted settings)."""

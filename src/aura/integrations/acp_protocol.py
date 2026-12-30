@@ -8,20 +8,16 @@ single runtime path.
 from __future__ import annotations
 
 import json
-from collections import deque
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 ACP_PROTOCOL_VERSION = 1
 VERIFIED_KILO_VERSION = "7.8.40"
 
-PARSE_ERROR = -32700
 INVALID_REQUEST = -32600
 METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
-INTERNAL_ERROR = -32603
-
 
 class ACPValidationError(ValueError):
     """A protocol violation with a structured, recoverable error shape."""
@@ -32,26 +28,13 @@ class ACPValidationError(ValueError):
         self.code = code
         self.path = path
 
-    def as_error(self) -> dict[str, Any]:
-        data: dict[str, Any] = {}
-        if self.path:
-            data["path"] = self.path
-        return {"code": self.code, "message": self.message, "data": data or None}
-
-
-class ACPToolStateError(ACPValidationError):
-    """An invalid or out-of-order tool-call transition."""
-
-
 def _fail(message: str, *, path: str = "", code: int = INVALID_PARAMS) -> None:
     raise ACPValidationError(message, code=code, path=path)
-
 
 def _object(value: Any, path: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         _fail(f"{path} must be an object", path=path)
     return value
-
 
 def _string(value: Any, path: str, *, non_empty: bool = False, max_len: int | None = None) -> str:
     if not isinstance(value, str):
@@ -62,13 +45,6 @@ def _string(value: Any, path: str, *, non_empty: bool = False, max_len: int | No
         _fail(f"{path} exceeds {max_len} characters", path=path)
     return value
 
-
-def _optional_string(value: Any, path: str) -> str | None:
-    if value is None:
-        return None
-    return _string(value, path)
-
-
 def _bool(value: Any, path: str, *, default: bool = False) -> bool:
     if value is None:
         return default
@@ -76,10 +52,8 @@ def _bool(value: Any, path: str, *, default: bool = False) -> bool:
         _fail(f"{path} must be a boolean", path=path)
     return value
 
-
-def _valid_id(value: Any) -> bool:
+def valid_rpc_id(value: Any) -> bool:
     return isinstance(value, (int, str)) and not isinstance(value, bool)
-
 
 @dataclass(frozen=True)
 class JsonRpcEnvelope:
@@ -90,27 +64,6 @@ class JsonRpcEnvelope:
     result: Any = None
     error: dict[str, Any] | None = None
     extras: dict[str, Any] = field(default_factory=dict)
-
-    def as_message(self) -> dict[str, Any]:
-        if self.kind == "request":
-            return {
-                "jsonrpc": "2.0",
-                "id": self.id,
-                "method": self.method,
-                "params": dict(self.params or {}),
-                **self.extras,
-            }
-        if self.kind == "notification":
-            return {
-                "jsonrpc": "2.0",
-                "method": self.method,
-                "params": dict(self.params or {}),
-                **self.extras,
-            }
-        if self.kind == "error":
-            return {"jsonrpc": "2.0", "id": self.id, "error": dict(self.error or {}), **self.extras}
-        return {"jsonrpc": "2.0", "id": self.id, "result": self.result, **self.extras}
-
 
 def parse_rpc_envelope(payload: Any) -> JsonRpcEnvelope:
     """Validate a decoded JSON-RPC 2.0 message; raise ACPValidationError on violation."""
@@ -140,7 +93,7 @@ def parse_rpc_envelope(payload: Any) -> JsonRpcEnvelope:
         if not isinstance(params, dict):
             _fail("ACP message params must be an object", path="params")
         if has_id:
-            if not _valid_id(id_value):
+            if not valid_rpc_id(id_value):
                 _fail("ACP request has an invalid ID", path="id", code=INVALID_REQUEST)
             return JsonRpcEnvelope(
                 kind="request",
@@ -152,7 +105,7 @@ def parse_rpc_envelope(payload: Any) -> JsonRpcEnvelope:
         return JsonRpcEnvelope(kind="notification", method=method, params=dict(params), extras=extras)
     if not has_id:
         _fail("ACP message is neither a request nor a response", code=INVALID_REQUEST)
-    if not _valid_id(id_value):
+    if not valid_rpc_id(id_value):
         _fail("ACP response has an invalid ID", path="id", code=INVALID_REQUEST)
     if has_result == has_error:
         _fail("ACP response must contain exactly one of result or error", path="result", code=INVALID_REQUEST)
@@ -172,45 +125,12 @@ def parse_rpc_envelope(payload: Any) -> JsonRpcEnvelope:
         return JsonRpcEnvelope(kind="error", id=id_value, error=clean_error, extras=extras)
     return JsonRpcEnvelope(kind="response", id=id_value, result=payload["result"], extras=extras)
 
-
-def make_request(request_id: int | str, method: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    if not _valid_id(request_id):
-        _fail("JSON-RPC request ID must be an integer or string", path="id")
-    _string(method, "method", non_empty=True)
-    return {
-        "jsonrpc": "2.0",
-        "id": request_id,
-        "method": method,
-        "params": dict(params or {}),
-    }
-
-
-def make_notification(method: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    _string(method, "method", non_empty=True)
-    return {"jsonrpc": "2.0", "method": method, "params": dict(params or {})}
-
-
-def make_response(request_id: int | str, result: Any) -> dict[str, Any]:
-    return {"jsonrpc": "2.0", "id": request_id, "result": result}
-
-
-def make_error(request_id: int | str | None, code: int, message: str, data: Any = None) -> dict[str, Any]:
-    error: dict[str, Any] = {"code": int(code), "message": str(message)}
-    if data is not None:
-        error["data"] = data
-    payload: dict[str, Any] = {"jsonrpc": "2.0", "error": error}
-    if request_id is not None:
-        payload["id"] = request_id
-    return payload
-
-
 @dataclass(frozen=True)
 class CapabilityDefinition:
     name: str
     description: str
     capability_key: str
     required_methods: tuple[str, ...] = ()
-
 
 CAPABILITY_DEFINITIONS: tuple[CapabilityDefinition, ...] = (
     CapabilityDefinition("initialize", "ACP v1 initialization", "initialize"),
@@ -244,7 +164,6 @@ CAPABILITY_DEFINITIONS: tuple[CapabilityDefinition, ...] = (
 CAPABILITY_REGISTRY: dict[str, CapabilityDefinition] = {
     definition.name: definition for definition in CAPABILITY_DEFINITIONS
 }
-
 
 @dataclass(frozen=True)
 class AgentCapabilities:
@@ -312,7 +231,6 @@ class AgentCapabilities:
             "raw_agent": json.loads(json.dumps(self.raw_agent, default=str)),
         }
 
-
 def _lookup_capability(raw: Mapping[str, Any], dotted: str) -> bool:
     current: Any = raw
     for part in dotted.split("."):
@@ -320,7 +238,6 @@ def _lookup_capability(raw: Mapping[str, Any], dotted: str) -> bool:
             return False
         current = current[part]
     return current is not False and current is not None
-
 
 def negotiate_capabilities(initialize_result: dict[str, Any]) -> AgentCapabilities:
     """Validate initialize and produce the authoritative capability view."""
@@ -381,14 +298,12 @@ def negotiate_capabilities(initialize_result: dict[str, Any]) -> AgentCapabiliti
         raw_result=dict(result),
     )
 
-
 @dataclass(frozen=True)
 class MethodSpec:
     name: str
     direction: str  # client_request | client_notification | agent_notification | agent_request
     capability: str = ""
     description: str = ""
-
 
 METHOD_REGISTRY: dict[str, MethodSpec] = {
     "initialize": MethodSpec("initialize", "client_request", "initialize"),
@@ -413,23 +328,8 @@ METHOD_REGISTRY: dict[str, MethodSpec] = {
     ),
 }
 
-
-def method_spec(method: str) -> MethodSpec | None:
-    return METHOD_REGISTRY.get(method)
-
-
-def require_client_method(method: str, capabilities: AgentCapabilities | None = None) -> MethodSpec:
-    spec = METHOD_REGISTRY.get(method)
-    if spec is None or spec.direction not in {"client_request", "client_notification"}:
-        _fail(f"Unsupported ACP method: {method}", code=METHOD_NOT_FOUND)
-    if capabilities is not None and spec.capability:
-        capabilities.require(spec.capability)
-    return spec
-
-
 def _validate_cwd(params: dict[str, Any], path: str) -> str:
     return _string(params.get("cwd"), f"{path}.cwd", non_empty=True)
-
 
 def _validate_mcp_servers(params: dict[str, Any], path: str) -> list[Any]:
     servers = params.get("mcpServers", [])
@@ -438,7 +338,6 @@ def _validate_mcp_servers(params: dict[str, Any], path: str) -> list[Any]:
     for index, server in enumerate(servers):
         _object(server, f"{path}.mcpServers[{index}]")
     return list(servers)
-
 
 def validate_method_params(method: str, params: Any, *, direction: str | None = None) -> dict[str, Any]:
     """Validate params for protocol methods, keeping extension fields intact."""
@@ -513,7 +412,7 @@ def validate_method_params(method: str, params: Any, *, direction: str | None = 
         _string(payload.get("sessionId"), "sessionId", non_empty=True)
         return payload
     if method == "$/cancelRequest":
-        if not _valid_id(payload.get("id")):
+        if not valid_rpc_id(payload.get("id")):
             _fail("id must be an integer or string", path="id")
         return payload
     if method == "session/update":
@@ -523,10 +422,8 @@ def validate_method_params(method: str, params: Any, *, direction: str | None = 
         return payload
     return payload
 
-
 def validate_initialize_result(result: Any) -> AgentCapabilities:
     return negotiate_capabilities(_object(result, "initialize.result"))
-
 
 def validate_session_result(result: Any, *, expected_session_id: str = "") -> dict[str, Any]:
     payload = _object(result, "session.result")
@@ -547,25 +444,11 @@ def validate_session_result(result: Any, *, expected_session_id: str = "") -> di
                 )
     return payload
 
-
-def validate_session_list_result(result: Any) -> dict[str, Any]:
-    payload = _object(result, "session/list.result")
-    sessions = payload.get("sessions")
-    if not isinstance(sessions, list):
-        _fail("sessions must be an array", path="sessions")
-    for index, session in enumerate(sessions):
-        _object(session, f"sessions[{index}]")
-    if payload.get("nextCursor") is not None:
-        _string(payload["nextCursor"], "nextCursor")
-    return payload
-
-
 def validate_prompt_result(result: Any) -> dict[str, Any]:
     payload = _object(result, "session/prompt.result")
     stop_reason = _string(payload.get("stopReason"), "stopReason", non_empty=True)
     payload["stopReason"] = stop_reason
     return payload
-
 
 def validate_permission_request(params: Any) -> dict[str, Any]:
     payload = _object(params, "session/request_permission.params")
@@ -587,21 +470,6 @@ def validate_permission_request(params: Any) -> dict[str, Any]:
         if "kind" in item:
             _string(item["kind"], f"options[{index}].kind")
     return payload
-
-
-def validate_permission_response(outcome: Any) -> dict[str, Any]:
-    payload = _object(outcome, "permission.response")
-    kind = _string(payload.get("outcome"), "outcome", non_empty=True)
-    if kind == "selected":
-        _string(payload.get("optionId"), "optionId", non_empty=True)
-        if "optionId" in payload and not str(payload["optionId"]).strip():
-            _fail("optionId must be non-empty", path="optionId")
-    elif kind == "cancelled":
-        pass
-    else:
-        _fail(f"Unsupported permission outcome: {kind!r}", path="outcome")
-    return payload
-
 
 SESSION_UPDATE_SCHEMA: dict[str, dict[str, Any]] = {
     "agent_message_chunk": {"fields": {"content": "text_content"}},
@@ -715,7 +583,6 @@ _SESSION_UPDATE_EVENTS: dict[str, str] = {
     "config_option_update": "session_update",
 }
 
-
 def normalize_session_update(
     params: Any, *, replayed: bool = False
 ) -> list[NormalizedEvent]:
@@ -757,230 +624,6 @@ def normalize_session_update(
         )
     return events
 
-
-class ACPEventDispatcher:
-    """Validated message boundary for the Kilo ACP client callbacks."""
-
-    def __init__(
-        self,
-        *,
-        on_event: Callable[[NormalizedEvent], None] | None = None,
-        dedupe_window: int = 64,
-    ) -> None:
-        self.on_event = on_event
-        self._recent: deque[str] = deque(maxlen=max(0, dedupe_window))
-        self._recent_set: set[str] = set()
-        self.dropped_duplicates = 0
-
-    def _remember(self, fingerprint: str) -> bool:
-        if self._recent.maxlen == 0:
-            return False
-        if fingerprint in self._recent_set:
-            self.dropped_duplicates += 1
-            return True
-        if len(self._recent) == self._recent.maxlen:
-            oldest = self._recent.popleft()
-            self._recent_set.discard(oldest)
-        self._recent.append(fingerprint)
-        self._recent_set.add(fingerprint)
-        return False
-
-    def dispatch(self, message: Any) -> list[NormalizedEvent]:
-        envelope = parse_rpc_envelope(message)
-        if envelope.kind == "notification":
-            if envelope.method != "session/update":
-                if envelope.method == "session/update":
-                    pass
-                _fail(
-                    f"Unsupported ACP notification: {envelope.method}",
-                    path="method",
-                    code=METHOD_NOT_FOUND,
-                )
-            events = normalize_session_update(envelope.params)
-            fingerprint = json.dumps(envelope.params, sort_keys=True, default=str)
-            non_streaming = all(event.event_type != "agent_message_delta" for event in events)
-            if non_streaming and self._remember(fingerprint):
-                return []
-            if self.on_event is not None:
-                for event in events:
-                    self.on_event(event)
-            return events
-        if envelope.kind == "request":
-            if envelope.method != "session/request_permission":
-                _fail(
-                    f"Unsupported ACP agent request: {envelope.method}",
-                    path="method",
-                    code=METHOD_NOT_FOUND,
-                )
-            params = validate_permission_request(envelope.params)
-            event = NormalizedEvent(
-                event_type="permission_request",
-                session_id=str(params.get("sessionId", "")),
-                data={**params, "request_id": envelope.id},
-                raw_kind="session/request_permission",
-            )
-            if self.on_event is not None:
-                self.on_event(event)
-            return [event]
-        if envelope.kind == "error":
-            _fail(
-                f"Unexpected error envelope at notification boundary: {envelope.error}",
-                code=INVALID_REQUEST,
-            )
-        _fail("Unexpected response envelope at notification boundary", code=INVALID_REQUEST)
-        return []
-
-
-@dataclass(frozen=True)
-class ToolCallRecord:
-    tool_call_id: str
-    session_id: str
-    title: str = ""
-    state: str = "pending"
-    raw_input: Any = None
-    raw_output: Any = None
-    error: str = ""
-    updates: int = 0
-
-    @property
-    def terminal(self) -> bool:
-        return self.state in {"completed", "failed", "cancelled"}
-
-
-_TOOL_TRANSITIONS: dict[str, set[str]] = {
-    "pending": {"pending", "in_progress", "completed", "failed", "cancelled"},
-    "in_progress": {"in_progress", "completed", "failed", "cancelled"},
-    "completed": {"completed"},
-    "failed": {"failed"},
-    "cancelled": {"cancelled"},
-}
-
-
-def _fail_state(message: str, *, path: str = "status") -> None:
-    raise ACPToolStateError(message, path=path)
-
-
-def _normal_tool_state(status: str) -> str:
-    status = status.lower()
-    if status in {"complete", "done"}:
-        return "completed"
-    if status == "error":
-        return "failed"
-    return status
-
-
-class ToolCallStateMachine:
-    """Tracks tool calls per session with idempotent duplicate handling."""
-
-    def __init__(self) -> None:
-        self._calls: dict[tuple[str, str], ToolCallRecord] = {}
-        self._order: list[tuple[str, str]] = []
-        self.transitions: list[tuple[str, str, str]] = []
-
-    def apply(self, event: NormalizedEvent) -> str:
-        kind = event.event_type
-        data = event.data
-        tool_call_id = str(data.get("toolCallId", ""))
-        if not tool_call_id:
-            _fail_state("tool call event missing toolCallId", path="toolCallId")
-        key = (event.session_id, tool_call_id)
-        existing = self._calls.get(key)
-        if kind == "tool_call_start":
-            state = _normal_tool_state(str(data.get("status", "pending")))
-            if state not in _TOOL_TRANSITIONS:
-                _fail_state(f"Unsupported tool state: {state}", path="status")
-            if existing is not None:
-                if existing.state == state and existing.title == str(data.get("title", "")):
-                    return "duplicate"
-                _fail_state(
-                    f"duplicate tool call start for {tool_call_id}",
-                    path="toolCallId",
-                )
-            record = ToolCallRecord(
-                tool_call_id=tool_call_id,
-                session_id=event.session_id,
-                title=str(data.get("title", "")),
-                state=state,
-                raw_input=data.get("rawInput"),
-                updates=1,
-            )
-            self._calls[key] = record
-            self._order.append(key)
-            self.transitions.append((tool_call_id, "start", state))
-            return "started"
-        if kind not in {"tool_call_update", "tool_call_complete", "tool_failure"}:
-            return "ignored"
-        if existing is None:
-            _fail_state(
-                f"tool call update without a start event: {tool_call_id}",
-                path="toolCallId",
-            )
-        if kind == "tool_call_complete":
-            target = "completed"
-        elif kind == "tool_failure":
-            target = "failed"
-        else:
-            target = _normal_tool_state(str(data.get("status", "in_progress")))
-        if target not in _TOOL_TRANSITIONS:
-            _fail_state(f"Unsupported tool state: {target}", path="status")
-        if target not in _TOOL_TRANSITIONS[existing.state]:
-            if existing.terminal:
-                _fail_state(
-                    f"tool call {tool_call_id} already finished as {existing.state}; got {target}",
-                    path="status",
-                )
-            _fail_state(
-                f"invalid tool call transition {existing.state} -> {target}",
-                path="status",
-            )
-        if existing.state == target and target in {"pending", "in_progress"}:
-            return "duplicate"
-        if existing.state == target and existing.terminal:
-            return "duplicate"
-        raw_output = data.get("rawOutput", existing.raw_output)
-        error = existing.error
-        if kind == "tool_failure":
-            raw_error = data.get("error", "")
-            if isinstance(raw_error, dict):
-                raw_error = raw_error.get("message", str(raw_error))
-            error = str(raw_error or "Tool failed")
-        self._calls[key] = ToolCallRecord(
-            tool_call_id=tool_call_id,
-            session_id=existing.session_id,
-            title=str(data.get("title", existing.title)) or existing.title,
-            state=target,
-            raw_input=data.get("rawInput", existing.raw_input),
-            raw_output=raw_output,
-            error=error,
-            updates=existing.updates + 1,
-        )
-        self.transitions.append((tool_call_id, existing.state, target))
-        return "updated"
-
-    def get(self, session_id: str, tool_call_id: str) -> ToolCallRecord | None:
-        return self._calls.get((session_id, tool_call_id))
-
-    def records(self, session_id: str | None = None) -> list[ToolCallRecord]:
-        return [
-            self._calls[key]
-            for key in self._order
-            if key in self._calls and (session_id is None or key[0] == session_id)
-        ]
-
-    def active(self, session_id: str | None = None) -> list[ToolCallRecord]:
-        return [record for record in self.records(session_id) if not record.terminal]
-
-    def reset(self, session_id: str | None = None) -> None:
-        if session_id is None:
-            self._calls.clear()
-            self._order.clear()
-            self.transitions.clear()
-            return
-        for key in [key for key in self._calls if key[0] == session_id]:
-            self._calls.pop(key, None)
-        self._order = [key for key in self._order if key[0] != session_id]
-
-
 @dataclass(frozen=True)
 class ACPCompatibility:
     protocol_version: int = ACP_PROTOCOL_VERSION
@@ -1017,9 +660,5 @@ class ACPCompatibility:
             "observed_methods": list(self.observed_methods),
         }
 
-
 PROTOCOL_COMPATIBILITY = ACPCompatibility()
 
-
-def iter_event_types() -> Iterable[str]:
-    return EVENT_REGISTRY.keys()

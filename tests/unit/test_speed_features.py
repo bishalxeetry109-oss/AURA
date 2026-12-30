@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import pytest
 
-from aura.core.fast_apply import apply_search_replace, parse_search_replace_blocks
 from aura.core.output_truncate import truncate_output
 from aura.core.prompt_layout import CompactedMessage, assemble_prompt, compact_history, dynamic_num_ctx
 from aura.core.stream_batcher import StreamBatcher
@@ -70,32 +69,6 @@ def test_dynamic_num_ctx_tiers():
     assert dynamic_num_ctx(100_000) == 32768
 
 
-def test_fast_apply_exact_and_multi_block():
-    src = "def f():\n    x = 1\n    return x\n"
-    patch = (
-        "<<<<<<< SEARCH\n    x = 1\n=======\n    x = 2\n>>>>>>> REPLACE\n"
-        "<<<<<<< SEARCH\n    return x\n=======\n    return x + 1\n>>>>>>> REPLACE\n"
-    )
-    result = apply_search_replace(src, patch)
-    assert result.ok and result.applied == 2
-    assert result.content == "def f():\n    x = 2\n    return x + 1\n"
-
-
-def test_fast_apply_fuzzy_indent_and_spacing_drift():
-    src = "def f():\n    x = 1\n    return x\n"
-    patch = "<<<<<<< SEARCH\n        x=1   \n=======\n    x = 3\n>>>>>>> REPLACE"
-    result = apply_search_replace(src, patch)
-    assert result.ok
-    assert result.content == "def f():\n    x = 3\n    return x\n"
-
-
-def test_fast_apply_no_match_reports_error():
-    patch = "<<<<<<< SEARCH\n    y = 999\n=======\n    y = 0\n>>>>>>> REPLACE"
-    result = apply_search_replace("x = 1\n", patch)
-    assert not result.ok and result.applied == 0
-    assert parse_search_replace_blocks(patch)[0].search == "    y = 999"
-
-
 def test_extract_python_symbols_ranges():
     text = "class Foo:\n    def bar(self, x: int) -> int:\n        return x\n\ndef top(a):\n    pass\n"
     symbols = extract_symbols(text, "m.py")
@@ -157,58 +130,6 @@ def test_merkle_diff_detects_edit_and_delete(tmp_path):
         index.close()
 
 
-def test_warm_test_daemon_reuses_worker_and_matches_cold(tmp_path):
-    import subprocess
-    import sys as _sys
-
-    from aura.core.test_daemon import TestDaemon
-
-    test_file = tmp_path / "test_smoke.py"
-    test_file.write_text(
-        "def test_ok():\n    assert 1 + 1 == 2\n\n\ndef test_fail():\n    assert 1 == 2\n",
-        encoding="utf-8",
-    )
-    targets = ["test_smoke.py"]
-    cold = subprocess.run(
-        [_sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *targets],
-        cwd=str(tmp_path),
-        capture_output=True,
-        text=True,
-    )
-    daemon = TestDaemon()
-    try:
-        daemon.ensure_workers(1)
-        assert len(daemon._workers) == 1
-        rc, out = daemon.run(targets, str(tmp_path))
-        assert rc == cold.returncode
-        assert "1 failed" in out
-        # Second run must reuse the same worker (no respawn).
-        rc2, _ = daemon.run(targets, str(tmp_path))
-        assert rc2 == cold.returncode
-        assert daemon.spawn_count == 1
-        assert len(daemon._workers) == 1
-    finally:
-        daemon.shutdown()
-        assert daemon._workers == []
-
-
-def test_ide_context_symbol_tools_and_parallel_search(tmp_path, monkeypatch):
-    monkeypatch.setenv("AURA_DATA_DIR", str(tmp_path / "data"))
-    (tmp_path / "a.py").write_text("def needle_fn():\n    return 'needle-value'\n", encoding="utf-8")
-    (tmp_path / "b.py").write_text("# needle-value in comment\nx = 1\n", encoding="utf-8")
-
-    from aura.integrations.ide_context_server import IdeContext
-
-    ctx = IdeContext(tmp_path)
-    hits = ctx.search("needle-value")
-    assert "a.py:2" in hits
-    assert "b.py:1" in hits
-    assert hits.index("a.py:2") < hits.index("b.py:1")
-    symbols = ctx.symbol_search("needle_fn")
-    assert "a.py:1-2" in symbols
-    assert "needle_fn" in ctx.repo_map("needle")
-
-
 def test_virtual_file_overlay_ram_staging_and_commit(tmp_path):
     from aura.core.virtual_file_overlay import VirtualFileOverlay
 
@@ -220,21 +141,15 @@ def test_virtual_file_overlay_ram_staging_and_commit(tmp_path):
     ov.stage_text("a.txt", "RAM edit\n")
     assert ov.read_text("a.txt") == "RAM edit\n"
     assert (tmp_path / "a.txt").read_bytes() == b"original\n"
-    assert ov.has_staged("a.txt")
-    orig, cur = ov.diff_preview("a.txt")
-    assert orig == b"original\n"
-    assert cur == b"RAM edit\n"
 
     # Discard reverts to disk (never modified).
     assert ov.discard("a.txt") is True
-    assert ov.staged_paths() == []
     assert ov.read_text("a.txt") == "original\n"
 
     # Flush commits and removes the entry (disk authoritative).
     ov.stage_text("a.txt", "flushed\n")
     assert ov.flush("a.txt") is True
     assert (tmp_path / "a.txt").read_bytes() == b"flushed\n"
-    assert ov.has_staged("a.txt") is False
     # Re-stage captures flushed bytes as original.
     ov.stage_text("a.txt", "second\n")
     assert ov.original_bytes("a.txt") == b"flushed\n"
@@ -245,13 +160,13 @@ def test_virtual_file_overlay_ram_staging_and_commit(tmp_path):
     assert ov.flush("new.txt") is True
     assert (tmp_path / "new.txt").read_bytes() == b"brand new\n"
 
-    # flush_all commits everything.
+    # Flushing the remaining staged files commits both.
     ov.stage_text("a.txt", "x\n")
     ov.stage_text("new.txt", "y\n")
-    assert ov.flush_all() == 2
+    assert ov.flush("a.txt") is True
+    assert ov.flush("new.txt") is True
     assert (tmp_path / "a.txt").read_bytes() == b"x\n"
     assert (tmp_path / "new.txt").read_bytes() == b"y\n"
-    assert ov.staged_paths() == []
 
 def test_virtual_file_overlay_path_escape_and_missing(tmp_path):
     from aura.core.virtual_file_overlay import OverlayError, VirtualFileOverlay
@@ -262,127 +177,8 @@ def test_virtual_file_overlay_path_escape_and_missing(tmp_path):
         ov.stage_text("../escape.txt", "x")
     with pytest.raises(OverlayError):
         ov.read_text("nope.txt")
-    assert ov.has_staged("../escape.txt") is False
     # Absolute-ish traversal via .. is blocked even when it resolves inside? no: outside blocked.
     assert ov.read_text("ok.txt") == "ok\n"  # overlay is byte-faithful (no newline translation)
-
-
-def test_embedding_cache_incremental_and_search(tmp_path):
-    from aura.core.embedding_cache import EmbeddingCache
-
-    (tmp_path / "retry.py").write_text(
-        "def retry_with_backoff(fn, attempts=3):\n"
-        "    for i in range(attempts):\n"
-        "        try:\n            return fn()\n        except Exception:\n            pass\n"
-        "    return None\n",
-        encoding="utf-8",
-    )
-    (tmp_path / "auth.py").write_text(
-        "import hmac\n\n\ndef verify_token(token, secret):\n"
-        "    return hmac.compare_digest(token, secret)\n",
-        encoding="utf-8",
-    )
-    cache = EmbeddingCache(tmp_path / "emb.db")
-    try:
-        stats = cache.index_project(tmp_path)
-        assert stats["changed"] == 2
-        assert stats["chunks"] >= 2
-        # Reindex with no edits -> nothing changed.
-        again = cache.index_project(tmp_path)
-        assert again["changed"] == 0 and again["chunks"] == 0
-
-        retry_hits = cache.search(tmp_path, "retry with backoff on failure", limit=3)
-        assert retry_hits and retry_hits[0].path == "retry.py"
-        auth_hits = cache.search(tmp_path, "verify token hmac constant time", limit=3)
-        assert auth_hits and auth_hits[0].path == "auth.py"
-
-        # Edit a file -> that file re-chunks (changed == 1).
-        (tmp_path / "retry.py").write_text(
-            "def retry_with_backoff(fn, attempts=5):\n"
-            "    for i in range(attempts):\n"
-            "        try:\n            return fn()\n"
-            "        except Exception:\n            pass\n"
-            '    raise RuntimeError("failed")\n',
-            encoding="utf-8",
-        )
-        edited = cache.index_project(tmp_path)
-        assert edited["changed"] == 1
-        post = cache.search(tmp_path, "retry backoff attempts", limit=2)
-        assert post and post[0].path == "retry.py"
-    finally:
-        cache.close()
-
-
-def test_hybrid_search_fuses_keyword_and_vector_channels(tmp_path):
-    from aura.core.embedding_cache import EmbeddingCache
-
-    (tmp_path / "zeta.py").write_text(
-        "def quuxflib_thing():\n    return 'quuxflib'\n", encoding="utf-8"
-    )
-    (tmp_path / "alpha.py").write_text(
-        "def totally_unrelated_fn():\n    return 42\n", encoding="utf-8"
-    )
-    cache = EmbeddingCache(tmp_path / "emb.db")
-    try:
-        cache.index_project(tmp_path)
-        # Force the two channels to disagree: keyword channel finds zeta, the
-        # vector channel is steered empty. RRF must still surface zeta, and the
-        # pure semantic channel must not leak keyword-only hits.
-        orig_vec = cache._vector_scores
-        orig_kw = cache._fts5_keyword_hits
-        cache._vector_scores = lambda base, query_vec: []
-        cache._fts5_keyword_hits = lambda base, query, *, limit: orig_kw(
-            base, query, limit=limit
-        )
-        try:
-            hits = cache.search(tmp_path, "quuxflib", limit=5)
-            assert hits and hits[0].path == "zeta.py"
-            semantic = cache.search_semantic(tmp_path, "quuxflib", limit=5)
-            assert semantic == []
-        finally:
-            cache._vector_scores = orig_vec
-            cache._fts5_keyword_hits = orig_kw
-    finally:
-        cache.close()
-
-
-def test_hash_embedder_deterministic_and_ordered():
-    from aura.core.embedding_cache import _cosine, _hash_embed
-
-    assert _hash_embed("same text") == _hash_embed("same text")
-    assert _cosine(_hash_embed("a b c"), _hash_embed("a b c")) > 0.99
-    # Related text should score clearly higher than unrelated text.
-    related = _cosine(_hash_embed("retry backoff attempts failure"), _hash_embed("retry with backoff attempts"))
-    unrelated = _cosine(_hash_embed("retry backoff attempts failure"), _hash_embed("zzz yyy qqq"))
-    assert related > unrelated
-    assert related > 0.1
-
-
-def test_ide_semantic_search_tool(tmp_path):
-    (tmp_path / "cache_test.py").write_text(
-        "def parse_config(path):\n"
-        "    with open(path) as f:\n"
-        "        return f.read()\n",
-        encoding="utf-8",
-    )
-    import aura.core.embedding_cache as ec
-
-    # Point the per-process cache store at tmp to keep the test hermetic.
-    original = ec._EMB_CACHE
-    ec._EMB_CACHE = {}
-    try:
-        from aura.integrations.ide_context_server import IdeContext
-
-        ctx = IdeContext(tmp_path)
-        # Force indexing so search has content regardless of TTL timing.
-        store = ctx._embedding_store()
-        assert store is not None
-        store.index_project(tmp_path)
-        out = ctx.semantic_search("read a config file contents", limit=3)
-        assert "cache_test.py" in out
-        assert "parse_config" in out or "read" in out.lower()
-    finally:
-        ec._EMB_CACHE = original
 
 
 def test_chat_think_defaults_off_and_explicit_on_wins():
@@ -411,25 +207,6 @@ def test_chat_think_defaults_off_and_explicit_on_wins():
     assert captured.get("think") is False
     asyncio.run(_run(think=True))
     assert captured.get("think") is True
-
-
-def test_preview_search_replace_tool_dry_run(tmp_path):
-    (tmp_path / "code.py").write_text("x = 1\nreturn x\n", encoding="utf-8")
-    from aura.integrations.ide_context_server import IdeContext
-
-    ctx = IdeContext(tmp_path)
-    ok_patch = "<<<<<<< SEARCH\nx = 1\n=======\nx = 2\n>>>>>>> REPLACE"
-    out = ctx.preview_search_replace("code.py", ok_patch)
-    assert out.startswith("Preview OK")
-    assert "-x = 1" in out and "+x = 2" in out
-    assert (tmp_path / "code.py").read_text(encoding="utf-8") == "x = 1\nreturn x\n"
-
-    fuzzy_patch = "<<<<<<< SEARCH\n    x=1\n=======\n    x = 3\n>>>>>>> REPLACE"
-    assert ctx.preview_search_replace("code.py", fuzzy_patch).startswith("Preview OK")
-
-    bad_patch = "<<<<<<< SEARCH\ny = 9\n=======\ny = 0\n>>>>>>> REPLACE"
-    assert ctx.preview_search_replace("code.py", bad_patch).startswith("Preview FAILED")
-    assert ctx.preview_search_replace("../outside.py", ok_patch).startswith("Error")
 
 
 def test_format_forwarded_to_ollama_provider():

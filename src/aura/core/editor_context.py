@@ -6,8 +6,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from aura.core.editor_ai_api import surrounding_context
-
 INLINE_SCOPES = ("selection", "function", "file", "multi_file")
 
 
@@ -283,13 +281,6 @@ def _slice_lines(text: str, start_line: int, end_line: int) -> str:
     return "\n".join(lines[start - 1 : end])
 
 
-def line_offsets(text: str) -> list[int]:
-    offsets = [0]
-    for index, character in enumerate(text):
-        if character == "\n":
-            offsets.append(index + 1)
-    return offsets
-
 
 def range_for_original(text: str, original: str, *, search_from_line: int = 1) -> dict[str, int]:
     """Compute one-based start/end line/column for the authorized slice."""
@@ -556,20 +547,4 @@ def build_chat_context(context: EditorContext, *, include_diagnostics: bool = Tr
     return "\n\n".join(parts)
 
 
-def context_summary(context: EditorContext) -> dict[str, Any]:
-    return {
-        "path": context.path,
-        "language": context.language,
-        "cursor": dict(context.cursor),
-        "selection_lines": [
-            context.selection.get("startLine"),
-            context.selection.get("endLine"),
-        ],
-        "diagnostic_count": len(context.diagnostics),
-        "dirty": context.dirty,
-        "lines": len(context.text.splitlines()),
-    }
 
-
-def surrounding_from_context(text: str, line: int, column: int = 1) -> dict[str, Any]:
-    return surrounding_context(text, line, column)

@@ -174,26 +174,6 @@ class ActivityPanel(QWidget):
         bar = self.scroll.verticalScrollBar()
         bar.setValue(bar.maximum())
 
-    def mark_last(self, state: str, detail: str = "") -> None:
-        if not self._rows:
-            return
-        row, _ = self._rows[-1]
-        if hasattr(row, "set_state"):
-            row.set_state(state)
-        row.setProperty("state", state)
-        row.style().unpolish(row)
-        row.style().polish(row)
-        label = row.findChild(QLabel, "activityDetail")
-        if label is not None and detail:
-            label.setText(detail)
-            label.setVisible(True)
-        glyph = row.findChild(QLabel, "activityGlyph")
-        if glyph is not None:
-            icon = _state_icon(state, self._tokens)
-            if not icon.isNull():
-                glyph.setPixmap(icon.pixmap(14, 14))
-        self._rows[-1] = (row, state)
-
     def clear(self) -> None:
         while self.rows.count() > 1:
             item = self.rows.takeAt(0)

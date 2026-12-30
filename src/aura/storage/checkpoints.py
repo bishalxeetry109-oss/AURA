@@ -10,6 +10,7 @@ import hashlib
 import json
 import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -65,6 +66,10 @@ class CheckpointManager:
         safe_name = rel_path.replace("/", "__").replace("\\", "__")
         return self._checkpoint_dir(checkpoint_id) / safe_name
 
+    def stored_path(self, checkpoint_id: str, rel_path: str) -> Path:
+        """Return the on-disk copy of one checkpointed file."""
+        return self._file_path(checkpoint_id, rel_path)
+
     def _sha256(self, path: Path) -> str:
         """Calculate SHA256 hash of a file."""
         hasher = hashlib.sha256()
@@ -93,39 +98,50 @@ class CheckpointManager:
         checkpoint_dir = self._checkpoint_dir(checkpoint_id)
         checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
-        manifest: list[dict[str, Any]] = []
         root = Path(project_root).resolve()
+        resolved_files = [Path(item) for item in files]
 
-        for file_path in files:
-            file_path = Path(file_path)
+        def snapshot_one(file_path: Path) -> dict[str, Any] | None:
             # Resolve relative to project root
             if not file_path.is_absolute():
                 file_path = root / file_path
             file_path = file_path.resolve()
-
             try:
                 rel_path = str(file_path.relative_to(root))
             except ValueError:
-                # File is outside project root, skip
-                continue
+                return None
 
             existed = file_path.exists()
             sha256 = ""
             mode = 0o644
-
             if existed and file_path.is_file():
-                # Copy file to checkpoint directory
+                # Copy and hash in a single read pass.
                 stored_path = self._file_path(checkpoint_id, rel_path)
-                shutil.copy2(file_path, stored_path)
-                sha256 = self._sha256(file_path)
-                mode = file_path.stat().st_mode
-
-            manifest.append({
+                hasher = hashlib.sha256()
+                try:
+                    with file_path.open("rb") as src, stored_path.open("wb") as dst:
+                        for chunk in iter(lambda: src.read(1024 * 1024), b""):
+                            hasher.update(chunk)
+                            dst.write(chunk)
+                    shutil.copystat(file_path, stored_path)
+                    sha256 = hasher.hexdigest()
+                    mode = file_path.stat().st_mode
+                except OSError:
+                    return None
+            return {
                 "path": rel_path,
                 "sha256": sha256,
                 "existed": existed,
                 "mode": mode,
-            })
+            }
+
+        if len(resolved_files) > 1:
+            workers = min(8, len(resolved_files))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                rows = list(pool.map(snapshot_one, resolved_files))
+        else:
+            rows = [snapshot_one(item) for item in resolved_files]
+        manifest: list[dict[str, Any]] = [row for row in rows if row is not None]
 
         # Write manifest
         checkpoint_data = {
@@ -138,6 +154,19 @@ class CheckpointManager:
 
         manifest_path = self._manifest_path(checkpoint_id)
         manifest_path.write_text(json.dumps(checkpoint_data, indent=2), encoding="utf-8")
+        summary_path = checkpoint_dir / "summary.json"
+        summary_path.write_text(
+            json.dumps(
+                {
+                    "id": checkpoint_data["id"],
+                    "label": checkpoint_data["label"],
+                    "created_at": checkpoint_data["created_at"],
+                    "project_root": checkpoint_data["project_root"],
+                    "files_count": len(manifest),
+                }
+            ),
+            encoding="utf-8",
+        )
 
         return checkpoint_id
 
@@ -207,6 +236,71 @@ class CheckpointManager:
 
         checkpoints.sort(key=lambda c: c.created_at, reverse=True)
         return checkpoints
+
+    def list_summaries(
+        self, project_root: Path, *, limit: int = 25
+    ) -> list[tuple[str, str, float, int]]:
+        """Newest checkpoints for a project as (id, label, created_at, file_count).
+
+        Checkpoint ids start with the creation time in milliseconds, so the
+        directories sort newest-first and only the first ``limit`` manifests
+        for the project have to be parsed.
+        """
+        root_str = str(Path(project_root).resolve())
+        candidates = sorted(
+            (d for d in self._checkpoints_dir.iterdir() if d.is_dir()),
+            key=lambda d: d.name,
+            reverse=True,
+        )
+        rows: list[tuple[str, str, float, int]] = []
+        for checkpoint_dir in candidates:
+            manifest_path = checkpoint_dir / "manifest.json"
+            summary_path = checkpoint_dir / "summary.json"
+            data: dict[str, Any] | None = None
+            if summary_path.exists():
+                try:
+                    data = json.loads(summary_path.read_text(encoding="utf-8"))
+                except Exception:
+                    data = None
+            if not isinstance(data, dict):
+                if not manifest_path.exists():
+                    continue
+                try:
+                    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                try:
+                    summary_path.write_text(
+                        json.dumps(
+                            {
+                                "id": data.get("id", ""),
+                                "label": data.get("label", ""),
+                                "created_at": data.get("created_at", 0.0),
+                                "project_root": data.get("project_root", ""),
+                                "files_count": len(data.get("files") or []),
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                except OSError:
+                    pass
+            if data.get("project_root") != root_str:
+                continue
+            files_count = data.get("files_count")
+            if files_count is None:
+                files_count = len(data.get("files") or [])
+            rows.append(
+                (
+                    str(data.get("id", "")),
+                    str(data.get("label", "")),
+                    float(data.get("created_at", 0.0)),
+                    int(files_count),
+                )
+            )
+            if len(rows) >= limit:
+                break
+        rows.sort(key=lambda row: row[2], reverse=True)
+        return rows
 
     def restore_file(self, checkpoint_id: str, file_path: Path) -> bool:
         """Restore a single file from a checkpoint.

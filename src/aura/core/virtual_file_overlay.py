@@ -102,11 +102,6 @@ class VirtualFileOverlay:
         path = self._resolve(rel_path)
         return self._entries.pop(self._rel(path), None) is not None
 
-    def discard_all(self) -> int:
-        count = len(self._entries)
-        self._entries.clear()
-        return count
-
     # -- flush (accept) ----------------------------------------------------
     def flush(self, rel_path: str) -> bool:
         """Commit staged content to disk and drop it from the overlay.
@@ -124,32 +119,6 @@ class VirtualFileOverlay:
         self._entries.pop(rel, None)
         return True
 
-    def flush_all(self) -> int:
-        """Flush every staged entry. Returns count written."""
-        count = 0
-        for rel in list(self._entries):
-            if self.flush(rel):
-                count += 1
-        return count
-
-    def has_staged(self, rel_path: str) -> bool:
-        try:
-            return self._rel(self._resolve(rel_path)) in self._entries
-        except OverlayError:
-            return False
-
-    def staged_paths(self) -> list[str]:
-        return sorted(self._entries)
-
-    def diff_preview(self, rel_path: str) -> tuple[bytes | None, bytes]:
-        """Return (original_or_None, current) for a staged entry, for diffing."""
-        path = self._resolve(rel_path)
-        rel = self._rel(path)
-        entry = self._entries.get(rel)
-        if entry is None:
-            raise OverlayError(f"No staged changes for {rel_path}")
-        return entry.original, entry.current
-
     def original_bytes(self, rel_path: str) -> bytes | None:
         path = self._resolve(rel_path)
         entry = self._entries.get(self._rel(path))
@@ -164,10 +133,3 @@ class VirtualFileOverlay:
             return ""
         return hashlib.sha256(data).hexdigest()
 
-    def staged_hash(self, rel_path: str) -> str:
-        if not self.has_staged(rel_path):
-            return ""
-        try:
-            return self.sha256(self.read_bytes(rel_path))
-        except OverlayError:
-            return ""

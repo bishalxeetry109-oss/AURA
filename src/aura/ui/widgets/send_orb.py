@@ -28,18 +28,9 @@ from aura.ui.qt import (
     QTimer,
     QVariantAnimation,
 )
+from aura.ui.theme.paint_utils import mix as _mix
 from aura.ui.theme.tokens import active_tokens
 from aura.ui.widgets.sidebar_3d import is_light_tokens, qcolor, with_alpha
-
-
-def _mix(a: QColor, b: QColor, t: float) -> QColor:
-    t = max(0.0, min(1.0, float(t)))
-    return QColor(
-        int(a.red() + (b.red() - a.red()) * t),
-        int(a.green() + (b.green() - a.green()) * t),
-        int(a.blue() + (b.blue() - a.blue()) * t),
-        int(a.alpha() + (b.alpha() - a.alpha()) * t),
-    )
 
 
 class DepthSendButton(QPushButton):

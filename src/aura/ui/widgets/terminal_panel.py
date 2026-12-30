@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 from collections.abc import Callable
+from functools import lru_cache
 
 from aura.core.process_supervisor import ProcessSession, ProcessSupervisor
 from aura.ui.qt import (
@@ -33,6 +34,11 @@ from aura.ui.qt import (
 from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
 from aura.ui.widgets.depth_empty import DepthEmptyState
 from aura.ui.widgets.file_icons import ui_icon
+
+
+@lru_cache(maxsize=16)
+def _which_cached(name: str) -> str | None:
+    return shutil.which(name)
 
 
 class _TerminalSessionWidget(QWidget):
@@ -712,9 +718,9 @@ class TerminalPanel(QWidget):
             if "PowerShell" not in seen_labels:
                 profiles.append(("PowerShell", configured or "powershell.exe"))
                 seen_labels.add("PowerShell")
-            if shutil.which("cmd.exe") or shutil.which("cmd"):
+            if os.environ.get("COMSPEC") or _which_cached("cmd.exe") or _which_cached("cmd"):
                 profiles.append(("Command Prompt", "cmd.exe"))
-            if shutil.which("pwsh"):
+            if _which_cached("pwsh"):
                 profiles.append(("PowerShell 7", "pwsh.exe"))
             for candidate in (
                 r"C:\Program Files\Git\bin\bash.exe",
@@ -729,7 +735,7 @@ class TerminalPanel(QWidget):
                 seen_labels.add("Default")
             seen = {shell for _label, shell in profiles}
             for name in ("bash", "zsh", "fish"):
-                path = shutil.which(name)
+                path = _which_cached(name)
                 if path and path not in seen:
                     profiles.append((name.capitalize(), path))
                     seen.add(path)
@@ -754,12 +760,6 @@ class TerminalPanel(QWidget):
         tabs.setTabIcon(index, ui_icon("terminal", color, 16))
         tabs.setTabToolTip(index, self._cwd)
         tabs.setCurrentIndex(index)
-
-    def close_current(self) -> None:
-        tabs = self._active_tabs()
-        index = tabs.currentIndex()
-        if index >= 0:
-            self._close_in(tabs, index)
 
     def close_tab(self, index: int) -> None:
         self._close_in(self.tabs, index)

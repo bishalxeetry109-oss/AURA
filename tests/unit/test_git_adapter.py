@@ -214,3 +214,52 @@ def test_apply_index_patch_stages_and_unstages_selected_hunks(tmp_path: Path) ->
         ["git", "diff", "--cached", "--", "tracked.txt"], cwd=repo, capture_output=True, check=True, text=True
     ).stdout
     assert "changed-top" not in staged_diff
+
+
+def test_discard_changes_restores_tracked_and_removes_untracked(tmp_path: Path) -> None:
+    repo = _repo_with_commit(tmp_path / "repo")
+    adapter = GitAdapter(repo)
+    target = repo / "tracked.txt"
+    original = target.read_text(encoding="utf-8")
+    target.write_text(original + "changed\n", encoding="utf-8")
+    subprocess.run(["git", "add", "tracked.txt"], cwd=repo, capture_output=True, check=True)
+    adapter.discard_changes("tracked.txt")
+    assert target.read_text(encoding="utf-8") == original
+
+    fresh = repo / "fresh.txt"
+    fresh.write_text("new\n", encoding="utf-8")
+    adapter.discard_changes("fresh.txt")
+    assert not fresh.exists()
+
+
+def test_stash_pop_by_index(tmp_path: Path) -> None:
+    repo = _repo_with_commit(tmp_path / "repo")
+    adapter = GitAdapter(repo)
+    target = repo / "tracked.txt"
+    original = target.read_text(encoding="utf-8")
+    target.write_text(original + "change1\n", encoding="utf-8")
+    adapter.stash_push("first")
+    target.write_text(original + "change2\n", encoding="utf-8")
+    adapter.stash_push("second")
+    assert len(adapter.stash_list()) == 2
+    adapter.stash_pop(1)
+    assert "change1" in target.read_text(encoding="utf-8")
+    assert len(adapter.stash_list()) == 1
+
+
+def test_stash_push_list_and_pop(tmp_path: Path) -> None:
+    repo = _repo_with_commit(tmp_path / "repo")
+    adapter = GitAdapter(repo)
+    target = repo / "tracked.txt"
+    original = target.read_text(encoding="utf-8")
+    target.write_text(original + "dirty change\n", encoding="utf-8")
+
+    adapter.stash_push("wip work")
+    stashes = adapter.stash_list()
+    assert len(stashes) == 1
+    assert "wip work" in stashes[0]
+    assert target.read_text(encoding="utf-8") == original
+
+    adapter.stash_pop()
+    assert adapter.stash_list() == []
+    assert "dirty change" in target.read_text(encoding="utf-8")

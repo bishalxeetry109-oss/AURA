@@ -8,10 +8,7 @@ from aura.core.editor_context import (
     build_chat_context,
     build_workspace_edit_prompt,
 )
-from aura.services.editor_agent_service import InlineEditProposal
 from aura.ui.qt import QInputDialog, QMessageBox
-from aura.ui.widgets.diff_review import ChangeSetReviewDialog, DiffReviewDialog
-from aura.ui.widgets.editor_tabs import EditorTabs
 
 
 class MainWindowAIActionsMixin:
@@ -172,125 +169,6 @@ class MainWindowAIActionsMixin:
         for path in self.editor_tabs.open_paths():
             self._sync_external_change(path)
 
-    def _generate_commit_message(self, diff_text: str) -> None:
-        """Generate a commit message from the diff via the configured model."""
-        started, error = self.ai_assistant_service.generate_commit_message(
-            diff_text,
-            self._on_commit_message_done,
-            self._on_commit_message_failed,
-        )
-        if not started:
-            self.statusBar().showMessage(error or "Commit message unavailable", 4000)
-            return
-        self.git_panel.ai_msg_btn.setEnabled(False)
-        self.statusBar().showMessage("Generating commit message\u2026", 2500)
-
-    def _on_commit_message_done(self, message: str) -> None:
-        self.git_panel.ai_msg_btn.setEnabled(True)
-        stripped = message.strip().strip('"')
-        if not stripped:
-            self.statusBar().showMessage("Model returned an empty message", 4000)
-            return
-        self.git_panel.commit_input.setText(stripped.splitlines()[0][:100])
-        self.statusBar().showMessage("Commit message generated", 3000)
-
-    def _on_commit_message_failed(self, err: str) -> None:
-        self.git_panel.ai_msg_btn.setEnabled(True)
-        self.statusBar().showMessage(f"Commit message failed: {err}", 5000)
-
-    def _on_inline_edit(self, instruction: str, code: str) -> None:
-        """Run Ctrl+K through the real Kilo ACP agent and show a hunk review."""
-        group = self.sender()
-        editor = group.current_editor() if isinstance(group, EditorTabs) else None
-        if editor is None:
-            editor = self.editor_tabs.current_editor() or (
-                self.editor_tabs_b.current_editor() if hasattr(self, "editor_tabs_b") else None
-            )
-        if editor is None:
-            self.statusBar().showMessage("Open a file in the editor first", 3000)
-            return
-        if self.coordinator.has_active_kilo_task():
-            self.statusBar().showMessage("Kilo is busy with another task; wait or cancel it first", 5000)
-            return
-        self._inline_edit_editor = editor
-        root = str(self.state.workspace.root) if self.state.workspace.root else ""
-        has_selection = bool(str(editor.get_selected_text() or "").strip())
-        scope = "selection" if has_selection else "function"
-        started, error = self.editor_agent_service.request_inline_edit(
-            editor,
-            instruction,
-            scope=scope,
-            workspace_root=root,
-        )
-        if not started:
-            self.statusBar().showMessage(error or "AI edit unavailable", 5000)
-            return
-        self.statusBar().showMessage("Kilo is drafting a read-only proposal\u2026", 3000)
-
-    def _on_ai_edit_proposal(self, proposal: object) -> None:
-        if not isinstance(proposal, InlineEditProposal):
-            return
-        editor = self._inline_edit_editor or self._active_editor()
-        if editor is None:
-            self.statusBar().showMessage("The target editor is no longer open", 4000)
-            return
-        if not proposal.changed:
-            self.statusBar().showMessage("Kilo returned the same code; no proposal changes", 4000)
-            return
-        self._inline_edit_proposal = proposal
-        root = self.state.workspace.root
-        service = self.change_proposal_service
-        if root is None or service is None:
-            self.statusBar().showMessage(
-                "Proposal review requires an open workspace and proposal service", 5000
-            )
-            return
-        try:
-            raw_path = Path(proposal.path)
-            relative = (
-                raw_path.resolve().relative_to(Path(root).resolve()).as_posix()
-                if raw_path.is_absolute()
-                else raw_path.as_posix()
-            )
-            change = service.create_proposal(
-                root,
-                relative,
-                proposal.original,
-                proposal.proposed,
-                summary=proposal.instruction or f"Proposed change to {relative}",
-                instruction=proposal.instruction,
-                task_id=proposal.task_id,
-            )
-        except Exception as exc:
-            self.statusBar().showMessage(f"Proposal blocked: {exc}", 6000)
-            return
-        if change.state.value == "invalidated":
-            self.statusBar().showMessage(
-                f"Proposal invalidated: {change.invalidation_reason}", 6000
-            )
-        dialog = DiffReviewDialog(
-            self,
-            title="Review agent change proposal",
-            path=change.file_path,
-            original=change.original_content,
-            proposed=change.proposed_content,
-            tokens=self._tokens,
-            target_label=str((proposal.context or {}).get("label", proposal.scope)),
-            read_only=True,
-            proposal=change,
-            proposal_service=service,
-            on_before_apply=lambda: self._prepare_proposal_apply(change),
-            on_after_file_change=self._after_proposal_file_change,
-        )
-        dialog.rejected.connect(lambda: self.statusBar().showMessage("Proposal review closed", 3000))
-        self._diff_review_dialog = dialog
-        dialog.show()
-        dialog.raise_()
-        self.statusBar().showMessage(
-            "Proposal ready for review; approval never writes. Apply is a separate explicit action",
-            4000,
-        )
-
     def _prepare_proposal_apply(self, change) -> tuple[bool, str]:
         target = str(Path(change.workspace_root) / change.file_path)
         for group in self._editor_groups():
@@ -337,6 +215,8 @@ class MainWindowAIActionsMixin:
         if service is None:
             self.statusBar().showMessage("Change set service is unavailable", 5000)
             return None
+        from aura.ui.widgets.diff_review import ChangeSetReviewDialog
+
         dialog = ChangeSetReviewDialog(
             self,
             title="Review change set",
@@ -349,7 +229,6 @@ class MainWindowAIActionsMixin:
                 change_set_id
             ),
         )
-        self._change_set_dialog = dialog
         dialog.show()
         dialog.raise_()
         self.statusBar().showMessage(
@@ -407,26 +286,6 @@ class MainWindowAIActionsMixin:
             pass
         label = "rolled back" if action == "rollback" else "applied"
         self.statusBar().showMessage(f"Change set file {label}: {Path(path).name}", 4000)
-
-    def _on_inline_edit_done(self, new_code: str) -> None:
-        editor = getattr(self, "_inline_edit_editor", None)
-        if editor is None:
-            return
-        target_path = str(getattr(editor, "path", "") or "")
-        if target_path and self.coordinator.is_locked(target_path):
-            self.statusBar().showMessage(
-                "AI edit blocked: the file is locked by an active agent task", 5000
-            )
-            return
-        if not new_code.strip():
-            self.statusBar().showMessage("AI edit: model returned nothing", 4000)
-            return
-        editor.show_inline_diff(new_code)
-        self.statusBar().showMessage("AI edit ready \u2014 Accept or Reject in the editor", 4000)
-
-    def _on_inline_edit_failed(self, err: str) -> None:
-        self._inline_edit_proposal = None
-        self.statusBar().showMessage(err if str(err).startswith("AI edit") else f"AI edit failed: {err}", 5000)
 
     def _show_changes_dock(self) -> None:
         """Agent changes run internally; surfaces a lightweight status note."""

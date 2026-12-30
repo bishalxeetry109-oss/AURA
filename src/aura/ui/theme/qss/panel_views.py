@@ -171,4 +171,41 @@ QComboBox#tasksHistoryCombo::drop-down {{
     border: none;
     width: 18px;
 }}
+
+/* ---- Hunk staging dialog ----------------------------------------- */
+QDialog#hunkDialog QScrollArea,
+QDialog#hunkDialog QScrollArea > QWidget > QWidget,
+QDialog#hunkDialog QWidget#qt_scrollarea_viewport {{
+    background: transparent;
+    border: none;
+}}
+QFrame#hunkDialogHeader {{
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid {stroke_soft};
+}}
+QFrame#hunkRow {{
+    background: {row_bg};
+    border: 1px solid {stroke_soft};
+    border-radius: 9px;
+}}
+QFrame#hunkRow:hover {{
+    border-color: {accent_45};
+}}
+QFrame#hunkRow QCheckBox::indicator {{
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+}}
+QLabel#hunkHeader {{
+    color: {text};
+    font-family: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+    font-size: 8.5pt;
+    font-weight: 600;
+}}
+QLabel#hunkPreview {{
+    color: {muted};
+    font-family: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+    font-size: 8pt;
+}}
 """

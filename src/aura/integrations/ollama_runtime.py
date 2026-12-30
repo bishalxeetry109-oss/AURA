@@ -38,6 +38,20 @@ MANAGED_OLLAMA_ENV = {
     "OLLAMA_MAX_LOADED_MODELS": "2",
 }
 
+# /api/show answers (model context length) are static between model pulls, and
+# /api/ps only needs to be fresh enough for memory planning. These small TTL
+# caches keep the GUI thread's prompt-budget check off blocking Ollama calls
+# on every send.
+_MODEL_CONTEXT_TTL_SECONDS = 600.0
+_RUNNING_MODELS_TTL_SECONDS = 5.0
+_MODEL_CONTEXT_CACHE: dict[tuple[str, str], tuple[float, int]] = {}
+_RUNNING_MODELS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+
+
+def clear_runtime_caches() -> None:
+    _MODEL_CONTEXT_CACHE.clear()
+    _RUNNING_MODELS_CACHE.clear()
+
 
 def _now() -> float:
     return time.time()
@@ -85,7 +99,6 @@ class OllamaRuntimeManager:
         self.base_url = _normalize_base_url(base_url)
         self.state_path = state_path or (data_dir() / "ollama_runtime.json")
         self._command_runner = command_runner
-        self._managed_process: subprocess.Popen | None = None
 
     def set_base_url(self, base_url: str) -> str:
         """Update and normalize the Ollama endpoint URL."""
@@ -124,6 +137,19 @@ class OllamaRuntimeManager:
         models = data.get("models")
         return models if isinstance(models, list) else []
 
+    def _cached_running_models(self, *, refresh: bool = True) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        cached = _RUNNING_MODELS_CACHE.get(self.base_url)
+        if cached is not None and now - cached[0] <= _RUNNING_MODELS_TTL_SECONDS:
+            return cached[1]
+        if not refresh:
+            # Callers on the send path must not block the GUI thread on a
+            # synchronous /api/ps HTTP call while Ollama is busy loading.
+            return cached[1] if cached is not None else []
+        models = self.list_running_models()
+        _RUNNING_MODELS_CACHE[self.base_url] = (now, models)
+        return models
+
     def effective_context(
         self,
         model: str,
@@ -131,6 +157,7 @@ class OllamaRuntimeManager:
         configured_context: int | None = None,
         model_max_context: int | None = None,
         pinned_context: int | None = None,
+        refresh_running: bool = True,
     ) -> dict[str, Any]:
         """Resolve the context Ollama will actually use for ``model``.
 
@@ -146,7 +173,7 @@ class OllamaRuntimeManager:
         clean = str(model or "").removeprefix("ollama/").strip()
         runtime_context = 0
         loaded = False
-        for entry in self.list_running_models():
+        for entry in self._cached_running_models(refresh=refresh_running):
             if not isinstance(entry, dict):
                 continue
             name = str(entry.get("name") or entry.get("model") or "").removeprefix("ollama/").strip()
@@ -239,7 +266,7 @@ class OllamaRuntimeManager:
     ) -> dict[str, Any]:
         """Unload idle models only; never touches models in active inference."""
         plan = self.plan_loaded_models(
-            self.list_running_models(),
+            self._cached_running_models(),
             target_model=target_model,
             active_models=active_models,
         )
@@ -303,7 +330,6 @@ class OllamaRuntimeManager:
             creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0,
             start_new_session=os.name != "nt",
         )
-        self._managed_process = proc
         self._save_state({"pid": proc.pid, "owned_by_kali": True, "base_url": self.base_url, "started_at": _now()})
         deadline = time.monotonic() + wait_seconds
         while time.monotonic() < deadline:
@@ -358,6 +384,10 @@ class OllamaRuntimeManager:
         clean = str(name or "").removeprefix("ollama/").strip()
         if not clean:
             return 0
+        cache_key = (self.base_url, clean)
+        cached = _MODEL_CONTEXT_CACHE.get(cache_key)
+        if cached is not None and time.monotonic() - cached[0] <= _MODEL_CONTEXT_TTL_SECONDS:
+            return cached[1]
         try:
             info = self.show_model(clean).get("model_info")
         except Exception:
@@ -365,6 +395,7 @@ class OllamaRuntimeManager:
         if isinstance(info, dict):
             for key, value in info.items():
                 if str(key).endswith(".context_length") and isinstance(value, int) and value > 0:
+                    _MODEL_CONTEXT_CACHE[cache_key] = (time.monotonic(), value)
                     return value
         return 0
 
@@ -440,13 +471,6 @@ class OllamaRuntimeManager:
             {"model": name, "prompt": prompt, "stream": False, "options": {"num_predict": 16}},
         )
 
-    def capability_probe(self, name: str) -> Any:
-        """Run the 5-point capability matrix (chat/stream/json/tool/loop)."""
-        from aura.core.capability_probe import run_capability_probe
-
-        return run_capability_probe(name, self._post_json)
-
-    @staticmethod
     def format_running_models(running_models: list[dict[str, Any]]) -> str:
         """Format /api/ps entries with RAM/VRAM usage and expiry info."""
         if not running_models:

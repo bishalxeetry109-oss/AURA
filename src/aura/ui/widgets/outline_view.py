@@ -41,6 +41,7 @@ class OutlineView(QWidget):
         self.setObjectName("outlineSection")
         self._collapsed = False
         self._symbols: list[tuple[str, str, int, str]] = []
+        self._last_highlight_line = -1
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -107,6 +108,7 @@ class OutlineView(QWidget):
     def _apply_filter(self, *_args) -> None:
         query = self.filter_edit.text().strip().lower()
         self.list.clear()
+        self._last_highlight_line = -1
         for kind, name, line, signature in self._symbols:
             haystack = f"{name} {signature} {kind}".lower()
             if query and query not in haystack:
@@ -129,15 +131,19 @@ class OutlineView(QWidget):
         self._refresh_header()
 
     def highlight_line(self, line: int) -> None:
+        target = int(line)
+        if target == self._last_highlight_line:
+            return
+        self._last_highlight_line = target
         best_row = -1
         best_line = -1
         for row in range(self.list.count()):
             item = self.list.item(row)
             symbol_line = item.data(Qt.ItemDataRole.UserRole)
-            if isinstance(symbol_line, int) and symbol_line <= int(line) and symbol_line >= best_line:
+            if isinstance(symbol_line, int) and symbol_line <= target and symbol_line >= best_line:
                 best_line = symbol_line
                 best_row = row
-        if best_row >= 0:
+        if best_row >= 0 and self.list.currentRow() != best_row:
             self.list.setCurrentRow(best_row)
 
     def _on_item_clicked(self, item: QListWidgetItem) -> None:

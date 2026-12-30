@@ -147,6 +147,9 @@ class MainWindowFilesMixin:
         """Keep the Explorer selection in sync with the active editor tab."""
         if not getattr(self, "_auto_reveal_explorer", True) or not path:
             return
+        if path == getattr(self, "_last_auto_revealed_path", None):
+            return
+        self._last_auto_revealed_path = str(path)
         self.explorer.reveal_path(path)
 
     def _on_file_renamed(self, old_path: str, new_path: str) -> None:
@@ -264,7 +267,6 @@ class MainWindowFilesMixin:
         self._set_title_project("")
         self.output_panel.log("Closed workspace", "Output")
         self.statusBar().showMessage("Workspace closed", 3000)
-        self._update_index_status()
 
     def _restore_last_workspace(self) -> None:
         config = self.state.config_service.config

@@ -70,7 +70,7 @@ class WorkspaceLSP:
     """Manages one LSP server per language for a workspace root."""
 
     def __init__(self, root: str | Path) -> None:
-        self.root = str(Path(root).resolve())
+        self.root = str(Path(root).absolute())
         self._clients: dict[str, LSPClient] = {}
         self._starting: set[str] = set()
         self._open_docs: dict[str, str] = {}  # uri -> language_id

@@ -19,10 +19,8 @@ from aura.ai.model_catalog import (
     parse_model_memory_gb,
     recommend_profiles,
 )
-from aura.ai.providers.anthropic import AnthropicProvider
 from aura.ai.providers.ollama import OllamaProvider
 from aura.ai.providers.ollama_openai import OllamaOpenAICompatProvider
-from aura.ai.providers.openai_compat import OpenAICompatibleProvider
 from aura.core.config import AppConfig
 from aura.core.hardware import HardwareSnapshot
 
@@ -70,88 +68,31 @@ class ModelManager:
     def _provider_config(self) -> ProviderConfig:
         ai = self.config.ai
         provider = (ai.provider or "ollama").lower()
+        if provider not in ("ollama", "ollama_v1"):
+            raise ModelConnectionError(
+                f"Provider '{provider}' is not supported. KALI runs only the local Ollama provider."
+            )
         base_url = ai.base_url or ""
-        api_key = ai.api_key or ""
-
-        # Local-only mode: block remote providers/endpoints.
-        if getattr(ai, "local_only", False):
-            local_providers = {"ollama", "ollama_v1", "llamacpp", "openai_compatible"}
-            if provider not in local_providers:
-                raise ModelConnectionError(
-                    f"Local-only mode is enabled; provider '{provider}' is blocked. "
-                    "Use Ollama or a local OpenAI-compatible server."
-                )
-            if base_url and not self._is_local_url(base_url):
-                raise ModelConnectionError(
-                    f"Local-only mode is enabled; remote base URL blocked: {base_url}"
-                )
-
-        # Try to get API key from keyring if not in config
-        if not api_key and provider not in ("ollama", "ollama_v1", "llamacpp"):
-            store = self._get_secret_store()
-            keyring_key = store.get(provider)
-            if keyring_key:
-                api_key = keyring_key
-
+        if getattr(ai, "local_only", False) and base_url and not self._is_local_url(base_url):
+            raise ModelConnectionError(
+                f"Local-only mode is enabled; remote base URL blocked: {base_url}"
+            )
         model = ai.model_name or ai.model_path or ""
-        if provider == "ollama":
-            base_url = base_url or "http://127.0.0.1:11434"
-            model = model or "qwen2.5-coder:3b"
-        elif provider == "ollama_v1":
+        if provider == "ollama_v1":
             base_url = base_url or "http://127.0.0.1:11434/v1"
-            model = model or "qwen3-coder:30b"
-        elif provider == "ollama_cloud":
-            base_url = base_url or "https://ollama.com/v1"
-            model = model or "qwen2.5-coder:3b"
-        elif provider == "llamacpp":
-            base_url = base_url or "http://127.0.0.1:8080/v1"
-            model = model or "local-model"
-        elif provider == "anthropic":
-            base_url = base_url or "https://api.anthropic.com"
-        elif provider == "openai":
-            base_url = base_url or "https://api.openai.com/v1"
-        elif provider == "gemini":
-            base_url = base_url or "https://generativelanguage.googleapis.com/v1beta/openai/"
-            model = model or "gemini-2.0-flash-exp"
-        elif provider == "groq":
-            base_url = base_url or "https://api.groq.com/openai/v1"
-            model = model or "llama-3.3-70b-versatile"
-        elif provider == "openrouter":
-            base_url = base_url or "https://openrouter.ai/api/v1"
-            model = model or "anthropic/claude-3.5-sonnet"
-        return ProviderConfig(provider=provider, base_url=base_url, api_key=api_key, model=model)
+        else:
+            base_url = base_url or "http://127.0.0.1:11434"
+        model = model or "qwen2.5-coder:3b"
+        return ProviderConfig(provider=provider, base_url=base_url, api_key="", model=model)
 
     def get_provider(self):
         pc = self._provider_config()
-        if pc.provider == "ollama":
-            # If user configured /v1 endpoint, use OpenAI-compatible transport.
-            if pc.base_url.rstrip("/").endswith("/v1"):
-                return OllamaOpenAICompatProvider(base_url=pc.base_url)
+        if not pc.base_url.rstrip("/").endswith("/v1"):
             return OllamaProvider(base_url=pc.base_url)
-        if pc.provider == "ollama_v1":
-            return OllamaOpenAICompatProvider(base_url=pc.base_url)
-        if pc.provider == "ollama_cloud":
-            return OpenAICompatibleProvider(base_url=pc.base_url, api_key=pc.api_key)
-        if pc.provider == "anthropic":
-            return AnthropicProvider(base_url=pc.base_url, api_key=pc.api_key)
-        # llamacpp, openai, gemini, groq, openrouter, openai_compatible all use OpenAI-compatible API
-        return OpenAICompatibleProvider(base_url=pc.base_url, api_key=pc.api_key)
+        return OllamaOpenAICompatProvider(base_url=pc.base_url)
 
     def get_model(self, role: str = "") -> str:
-        """Return model for a role, falling back to active model."""
-        role_map = {
-            "coding_agent": "role_coding_agent",
-            "fast_assistant": "role_fast_assistant",
-            "code_review": "role_code_review",
-            "prompt_enhancement": "role_prompt_enhancement",
-            "documentation": "role_documentation",
-        }
-        ai = self.config.ai
-        attr = role_map.get(role or "")
-        if attr:
-            value = str(getattr(ai, attr, "") or "").strip()
-            if value:
-                return value
+        """Return the single active Ollama model."""
         return self._provider_config().model
 
     def suggest_ollama_model(
@@ -196,6 +137,23 @@ class ModelManager:
             "devstral:24b",
             "llama3.2:3b",
         ]
+        try:
+            from aura.core.hardware import platform_cpu_only
+
+            if platform_cpu_only():
+                # CPU-only local platforms are prefill-bound; prefer smaller
+                # coder models when the user has not chosen a model.
+                preferred = [
+                    "qwen2.5-coder:3b",
+                    "qwen2.5-coder:1.5b",
+                    "granite4.1:3b",
+                    "qwen2.5-coder:7b",
+                    "qwen3-coder:30b",
+                    "devstral:24b",
+                    "llama3.2:3b",
+                ]
+        except Exception:
+            pass
         for candidate in preferred:
             if candidate.lower() in lower:
                 return lower[candidate.lower()]
@@ -272,19 +230,6 @@ class ModelManager:
             tool_calling_validated=False,
             notes=notes,
         )
-
-    def set_api_key(self, provider: str, api_key: str) -> bool:
-        """Store an API key for a provider in the keyring.
-
-        Args:
-            provider: Provider name (e.g., "openai", "anthropic")
-            api_key: The API key to store
-
-        Returns:
-            True if stored successfully, False otherwise
-        """
-        store = self._get_secret_store()
-        return store.set(provider, api_key)
 
     def get_api_key(self, provider: str) -> str | None:
         """Get the API key for a provider from the keyring.
@@ -394,11 +339,8 @@ class ModelManager:
                     kwargs["cancel"] = cancel
         max_attempts = max(1, int(getattr(self.config.ai, "retry_max_attempts", 3) or 3))
         base_delay = float(getattr(self.config.ai, "retry_base_delay", 1.0) or 1.0)
-        fallback_model = str(getattr(self.config.ai, "fallback_model", "") or "").strip()
 
         models_to_try = [use_model]
-        if fallback_model and fallback_model != use_model:
-            models_to_try.append(fallback_model)
 
         last_error: Exception | None = None
         for try_model in models_to_try:

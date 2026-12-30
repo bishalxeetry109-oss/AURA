@@ -85,10 +85,6 @@ class ChangeSetFile:
     evidence: list[str] = field(default_factory=list)
     operation: str = "modify"
 
-    @property
-    def proposed_hash_value(self) -> str:
-        return self.proposed_hash
-
     def to_safe_dict(self) -> dict[str, Any]:
         return {
             "proposal_id": self.proposal_id,

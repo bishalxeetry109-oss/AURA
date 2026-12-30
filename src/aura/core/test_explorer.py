@@ -7,6 +7,7 @@ when the runner reports a zero exit code with no failed tests.
 from __future__ import annotations
 
 import ast
+import os
 import re
 import sys
 from dataclasses import dataclass
@@ -47,28 +48,31 @@ def discover_tests(root: str | Path, *, max_files: int = 400) -> list[TestItem]:
         return []
     items: list[TestItem] = []
     scanned = 0
-    for path in sorted(base.rglob("*.py")):
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+        for name in sorted(filenames):
+            if scanned >= max_files:
+                break
+            if not (name.startswith("test_") or name.endswith("_test.py")):
+                continue
+            path = Path(dirpath) / name
+            scanned += 1
+            try:
+                tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                continue
+            rel = path.relative_to(base).as_posix()
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+                    items.append(TestItem(rel, node.name, node.lineno))
+                elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+                    for child in node.body:
+                        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name.startswith(
+                            "test_"
+                        ):
+                            items.append(TestItem(rel, f"{node.name}::{child.name}", child.lineno))
         if scanned >= max_files:
             break
-        rel_parts = set(path.relative_to(base).parts[:-1])
-        if rel_parts & _SKIP_DIRS:
-            continue
-        name = path.name
-        if not (name.startswith("test_") or name.endswith("_test.py")):
-            continue
-        scanned += 1
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
-        except Exception:
-            continue
-        rel = path.relative_to(base).as_posix()
-        for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
-                items.append(TestItem(rel, node.name, node.lineno))
-            elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
-                for child in node.body:
-                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name.startswith("test_"):
-                        items.append(TestItem(rel, f"{node.name}::{child.name}", child.lineno))
     return items
 
 

@@ -8,8 +8,58 @@ import html
 from pathlib import Path
 
 from aura.integrations.git import GitAdapter
-from aura.ui.qt import QHBoxLayout, QLabel, QPushButton, QTextEdit, QVBoxLayout, QWidget
+from aura.ui.qt import (
+    QHBoxLayout,
+    QLabel,
+    QObject,
+    QPushButton,
+    QRunnable,
+    QTextEdit,
+    QThreadPool,
+    QVBoxLayout,
+    QWidget,
+    Signal,
+)
 from aura.ui.theme.tokens import active_tokens
+
+
+class _GitDetailsSignals(QObject):
+    done = Signal(str, object)
+
+
+class _GitDetailsWorker(QRunnable):
+    """Collects git status/log off the GUI thread for the details panel."""
+
+    def __init__(self, root: str) -> None:
+        super().__init__()
+        self.root = root
+        self.signals = _GitDetailsSignals()
+
+    def run(self) -> None:  # noqa: D102 (QRunnable API)
+        data: dict[str, object] = {"is_repo": True, "error": ""}
+        try:
+            adapter = GitAdapter(self.root)
+            if not adapter.is_repo():
+                data["is_repo"] = False
+            else:
+                status = adapter.status()
+                data["branch"] = status.branch
+                data["ahead"] = status.ahead
+                data["behind"] = status.behind
+                data["entries"] = [
+                    (entry.path, entry.index_status, entry.worktree_status, bool(entry.is_conflict))
+                    for entry in status.entries
+                ]
+                try:
+                    data["log"] = adapter.log(5)
+                except Exception as exc:
+                    if "does not have any commits yet" in str(exc):
+                        data["log"] = []
+                    else:
+                        raise
+        except Exception as exc:
+            data["error"] = str(exc)
+        self.signals.done.emit(self.root, data)
 
 
 class GitDetailsPanel(QWidget):
@@ -32,7 +82,7 @@ class GitDetailsPanel(QWidget):
         self.refresh_button = QPushButton("Refresh", bar)
         self.refresh_button.setObjectName("compactButton")
         self.refresh_button.setProperty("secondary", True)
-        self.refresh_button.clicked.connect(self.refresh)
+        self.refresh_button.clicked.connect(self.refresh_async)
         row.addWidget(self.refresh_button)
         layout.addWidget(bar)
 
@@ -45,9 +95,46 @@ class GitDetailsPanel(QWidget):
     def set_root(self, path: str) -> None:
         self._root = str(path or "")
         if self.isVisible():
-            self.refresh()
+            self.refresh_async()
+
+    def refresh_async(self) -> None:
+        """Refresh without blocking the UI thread on git subprocesses."""
+        root = self._root
+        if not root:
+            self.body.setPlainText("Open a workspace to see repository details.")
+            self.summary_label.setText("Git details")
+            return
+        worker = _GitDetailsWorker(root)
+        worker.signals.done.connect(self._apply_details)
+        QThreadPool.globalInstance().start(worker)
+
+    def _apply_details(self, root: str, data: object) -> None:
+        if root != self._root:
+            return
+        payload = data if isinstance(data, dict) else {}
+        if payload.get("error"):
+            self.body.setPlainText(f"Git details unavailable: {payload['error']}")
+            return
+        if not payload.get("is_repo", True):
+            self.body.setPlainText("This workspace is not a Git repository.")
+            self.summary_label.setText("Git details")
+            return
+        entries = [
+            (str(path), str(index), str(worktree), bool(conflict))
+            for path, index, worktree, conflict in payload.get("entries", []) or []
+        ]
+        log = payload.get("log", []) or []
+        self._render_details(
+            root,
+            str(payload.get("branch") or "(detached)"),
+            int(payload.get("ahead") or 0),
+            int(payload.get("behind") or 0),
+            entries,
+            log,
+        )
 
     def refresh(self) -> None:
+        """Synchronous refresh, kept for direct callers and tests."""
         root = self._root
         if not root:
             self.body.setPlainText("Open a workspace to see repository details.")
@@ -71,8 +158,29 @@ class GitDetailsPanel(QWidget):
             else:
                 self.body.setPlainText(f"Git details unavailable: {exc}")
                 return
-        branch = status.branch or "(detached)"
-        counts = f"\u2191{status.ahead} \u2193{status.behind}" if (status.ahead or status.behind) else ""
+        entries = [
+            (entry.path, entry.index_status, entry.worktree_status, bool(entry.is_conflict))
+            for entry in status.entries
+        ]
+        self._render_details(
+            root,
+            status.branch or "(detached)",
+            status.ahead,
+            status.behind,
+            entries,
+            log,
+        )
+
+    def _render_details(
+        self,
+        root: str,
+        branch: str,
+        ahead: int,
+        behind: int,
+        entries: list[tuple[str, str, str, bool]],
+        log: list[dict],
+    ) -> None:
+        counts = f"\u2191{ahead} \u2193{behind}" if (ahead or behind) else ""
         self.summary_label.setText(f"Git · {branch} {counts}".strip())
         tokens = active_tokens()
         text = str(tokens.get("text") or "#e7eaf0")
@@ -93,28 +201,28 @@ class GitDetailsPanel(QWidget):
         rows.append('<div style="height:8px;"></div>')
         rows.append(
             f'<div style="color:{text};font-weight:700;">'
-            f'Changed files ({len(status.entries)}):</div>'
+            f'Changed files ({len(entries)}):</div>'
         )
-        if status.entries:
-            for entry in status.entries[:80]:
-                if entry.is_conflict:
+        if entries:
+            for path, index_status, worktree_status, is_conflict in entries[:80]:
+                if is_conflict:
                     marker = "!"
                     marker_color = error
-                elif entry.worktree_status.strip():
-                    marker = entry.worktree_status
+                elif worktree_status.strip():
+                    marker = worktree_status
                     marker_color = warning if marker != "?" else accent
                 else:
-                    marker = entry.index_status
+                    marker = index_status
                     marker_color = success
                 rows.append(
                     f'<div>&nbsp;&nbsp;<span style="color:{marker_color};font-weight:700;">'
                     f'{html.escape(marker)}</span> '
-                    f'<span style="color:{text};">{html.escape(str(entry.path))}</span></div>'
+                    f'<span style="color:{text};">{html.escape(str(path))}</span></div>'
                 )
-            if len(status.entries) > 80:
+            if len(entries) > 80:
                 rows.append(
                     f'<div style="color:{muted};">&nbsp;&nbsp;'
-                    f'… {len(status.entries) - 80} more</div>'
+                    f'… {len(entries) - 80} more</div>'
                 )
         else:
             rows.append(f'<div style="color:{muted};">&nbsp;&nbsp;(working tree clean)</div>')
@@ -148,4 +256,4 @@ class GitDetailsPanel(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
         super().showEvent(event)
-        self.refresh()
+        self.refresh_async()

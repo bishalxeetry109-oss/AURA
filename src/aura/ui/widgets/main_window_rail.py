@@ -8,21 +8,9 @@ from aura.ui.qt import QFrame, QLabel, QSize, Qt, QToolBar, QToolButton, QWidget
 from aura.ui.theme.tokens import PANEL, active_tokens, resolve_theme, tokens_for
 from aura.ui.widgets.file_icons import ui_icon
 from aura.ui.widgets.living_chrome import ChromePointerLight
+from aura.ui.widgets.rail_icons import RAIL_ICON_GLYPHS, rail_icon
 from aura.ui.widgets.sidebar_3d import RailActiveIndicator, RailButton3D
 from aura.ui.widgets.workspace_stage import WorkspaceStage
-
-_RAIL_ICON_GLYPHS = {
-    "agent": "◈", "files": "▣", "search": "⌕", "git": "⑂", "plan": "☰",
-    "models": "◉", "history": "≡", "palette": "⌘", "theme": "◐",
-    "privacy": "⛨", "settings": "⚙", "debug": "▷", "extensions": "⊞",
-    "testing": "✓",
-}
-
-
-def _rail_icon(name: str, color: str = ""):
-    from aura.ui.main_window import _rail_icon as impl
-
-    return impl(name, color)
 
 
 class MainWindowRailMixin:
@@ -64,8 +52,8 @@ class MainWindowRailMixin:
             rail.addWidget(sep)
 
         def style_icon_button(btn: QToolButton, icon_name: str) -> None:
-            glyph = _RAIL_ICON_GLYPHS.get(icon_name, "")
-            icon = _rail_icon(icon_name, self._rail_icon_color())
+            glyph = RAIL_ICON_GLYPHS.get(icon_name, "")
+            icon = rail_icon(icon_name, self._rail_icon_color())
             if icon.isNull():
                 btn.setText(glyph)
             else:
@@ -160,10 +148,10 @@ class MainWindowRailMixin:
         add_button("Models", "models", "Ollama & Kilo models", "models")
         add_button("History", "history", "Session history", "history")
         separator()
-        self.palette_button = add_action_button(
+        add_action_button(
             "Palette", "palette", "Command Palette (Ctrl+K)", self.show_command_palette
         )
-        self.theme_button = add_action_button("Theme", "theme", "Cycle theme", self._cycle_theme)
+        add_action_button("Theme", "theme", "Cycle theme", self._cycle_theme)
         self.privacy_button = add_action_button(
             "Privacy", "privacy", "Toggle local-only privacy", self._toggle_privacy_mode, checkable=True
         )
@@ -290,7 +278,7 @@ class MainWindowRailMixin:
         for btn in getattr(self, "_rail_icon_buttons", []):
             name = btn.property("railIcon")
             if name:
-                btn.setIcon(_rail_icon(str(name), color))
+                btn.setIcon(rail_icon(str(name), color))
         self._refresh_dock_icons(color)
 
     def _accent_icon_color(self) -> str:

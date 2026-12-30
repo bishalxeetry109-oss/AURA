@@ -55,25 +55,7 @@ from aura.ui.widgets.sidebar_3d import (
     rounded_path,
     with_alpha,
 )
-
-
-def _relative_time(timestamp: float) -> str:
-    if timestamp <= 0:
-        return ""
-    diff = time.time() - timestamp
-    if diff < 60:
-        return "just now"
-    minutes = int(diff // 60)
-    if minutes < 60:
-        return f"{minutes} min ago"
-    hours = int(minutes // 60)
-    if hours < 24:
-        return f"{hours} hour{'s' if hours != 1 else ''} ago"
-    days = int(hours // 24)
-    if days < 30:
-        return f"{days} day{'s' if days != 1 else ''} ago"
-    months = int(days // 30)
-    return f"{months} month{'s' if months != 1 else ''} ago"
+from aura.ui.widgets.time_format import relative_time
 
 
 def _day_bucket(timestamp: float) -> str:
@@ -163,7 +145,7 @@ class SessionRow(QWidget):
         meta = f"{record.mode or 'agent'} · {len(record.messages or [])} msg"
         if len(record.messages or []) != 1:
             meta += "s"
-        meta += f" · {_relative_time(record.updated_at)}"
+        meta += f" · {relative_time(record.updated_at)}"
         if record.archived:
             meta += " · archived"
         detail = QLabel(meta)
@@ -792,7 +774,7 @@ class SessionsSidebar(QWidget):
         self.search_edit.setClearButtonEnabled(True)
         search_icon = ui_icon("search", _muted_color(), size=12)
         if not search_icon.isNull():
-            self.search_action = self.search_edit.addAction(
+            self.search_edit.addAction(
                 search_icon, QLineEdit.ActionPosition.LeadingPosition
             )
         self.search_edit.textChanged.connect(self._rebuild)
@@ -1666,9 +1648,6 @@ class SessionsSidebar(QWidget):
         if archived and self._active_id == record.id:
             self._active_id = ""
         self.sessions_changed.emit()
-
-    def _archive(self, record) -> None:
-        self._set_archived(record, True)
 
     def _fork_record(self, record):
         if self._storage is None:

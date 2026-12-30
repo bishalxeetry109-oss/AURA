@@ -1,5 +1,5 @@
-"""Background workers for the chat panel: verification, agents, symbol/embedding
-indexing and the Kilo ACP worker.
+"""Background workers for the chat panel: Git strip, model discovery and the
+Kilo ACP worker.
 
 Split out of ``chat_panel.py`` (which re-exports these names for backwards
 compatibility). No panel/widget code lives here: workers talk to the GUI only
@@ -7,14 +7,11 @@ through signals.
 """
 from __future__ import annotations
 
-import os
-import shlex
-import subprocess
 import threading
-import time
 from collections.abc import Callable
 
 from aura.ai.providers.ollama import OllamaProvider
+from aura.core.native_change_review import review_permission_request
 from aura.core.permissions import decide_kilo_permission, is_blocked, kilo_command_text
 from aura.integrations.kilo_acp import (
     ACPEvent,
@@ -40,234 +37,6 @@ from aura.ui.qt import (
 )
 
 
-class _VerifyWorker(QThread):
-    """Runs auto-verify checks off the GUI thread.
-
-    Accepts one command for backward compatibility, or an ordered ``steps``
-    list of ``(command, targets, label)`` checks for mixed-language changes.
-    Uses the warm test daemon for pytest steps when available and falls back
-    to a cold subprocess otherwise.
-    """
-
-    finished_with_result = Signal(int, str, str)  # exit code, command, output tail
-
-    def __init__(
-        self,
-        command: str,
-        cwd: str,
-        targets: list[str] | None = None,
-        use_daemon: bool = True,
-        steps: list[tuple[str, list[str], str]] | None = None,
-        parent: QObject | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self._command = command
-        self._cwd = cwd
-        self._targets = targets or []
-        self._use_daemon = use_daemon
-        self._steps = [(str(c), list(t or []), str(label)) for c, t, label in (steps or [])] or None
-        self._cancelled = False
-
-    def cancel(self) -> None:
-        self._cancelled = True
-
-    def _run_step(self, command: str, targets: list[str], label: str) -> tuple[int, str]:
-        if self._cancelled:
-            return -999, "[verify cancelled]"
-        if targets and self._use_daemon and label in ("", "pytest"):
-            try:
-                from aura.core.test_daemon import get_daemon
-
-                code, output = get_daemon().run(targets, self._cwd)
-                if code != -1:
-                    return code, output
-            except Exception:
-                pass
-        try:
-            argv = shlex.split(command, posix=os.name != "nt")
-            proc = subprocess.Popen(
-                argv,
-                cwd=self._cwd or None,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-            deadline = time.monotonic() + 600
-            while proc.poll() is None:
-                if self._cancelled or time.monotonic() > deadline:
-                    proc.kill()
-                    break
-                time.sleep(0.05)
-            out, err = proc.communicate()
-            output = (out or "") + (("\n" + err) if err else "")
-            code = -999 if self._cancelled else proc.returncode
-            return code, output
-        except (OSError, ValueError) as exc:
-            return -1, f"{type(exc).__name__}: {exc}"
-
-    def run(self) -> None:  # noqa: D102 (QThread API)
-        if self._steps:
-            steps = self._steps
-        else:
-            label = "pytest" if self._targets else ""
-            steps = [(self._command, self._targets, label)]
-        code, parts, labels = 0, [], []
-        for command, targets, label in steps:
-            code, output = self._run_step(command, targets, label)
-            if output:
-                parts.append(output)
-            labels.append(label or command)
-            if code != 0:
-                break
-        if self._cancelled:
-            code = -999
-        combined = "\n\n".join(parts)
-        if self._cancelled and "[verify cancelled]" not in combined:
-            combined = (combined + "\n[verify cancelled]").strip()
-        display = steps[0][0] if len(steps) == 1 else " + ".join(labels or [self._command])
-        self.finished_with_result.emit(code, display, combined[-20000:])
-class _BackgroundAgentWorker(QThread):
-    """Runs ``kilo run`` in its own process for a parallel background agent.
-
-    Each worker owns a private ``KiloCLI`` instance, so concurrent runs never
-    share a subprocess or an ACP session — true parallelism alongside the
-    main chat agent.
-    """
-
-    line = Signal(str)
-    finished_run = Signal(int)
-    failed = Signal(str)
-
-    def __init__(
-        self,
-        prompt: str,
-        *,
-        model: str,
-        cwd: str,
-        auto_approve: bool,
-        parent: QObject | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self._cli = KiloCLI()
-        self._prompt = prompt
-        self._model = model
-        self._cwd = cwd
-        self._auto_approve = auto_approve
-        self._cancelled = False
-
-    def cancel(self) -> None:
-        self._cancelled = True
-        self._cli.terminate_current()
-
-    def run(self) -> None:  # noqa: D102 (QThread API)
-        try:
-            code = self._cli.run_stream(
-                self._prompt,
-                model=self._model,
-                cwd=self._cwd or None,
-                auto_approve=self._auto_approve,
-                on_line=self.line.emit,
-                cancelled=lambda: self._cancelled,
-            )
-            self.finished_run.emit(code)
-        except Exception as exc:
-            self.failed.emit(f"{type(exc).__name__}: {exc}")
-ACTIVE_INDEX_WORKERS: dict[int, str] = {}
-_ACTIVE_INDEX_LOCK = threading.Lock()
-
-
-def _track_index_worker(worker: object, label: str) -> None:
-    with _ACTIVE_INDEX_LOCK:
-        ACTIVE_INDEX_WORKERS[id(worker)] = label
-
-
-def _untrack_index_worker(worker: object) -> None:
-    with _ACTIVE_INDEX_LOCK:
-        ACTIVE_INDEX_WORKERS.pop(id(worker), None)
-
-
-class _SymbolIndexSignals(QObject):
-    ready = Signal(object)
-class _SymbolIndexWorker(QRunnable):
-    """Builds/refreshes the symbol index off the GUI thread."""
-
-    def __init__(self, root: str) -> None:
-        super().__init__()
-        self._root = root
-        self.signals = _SymbolIndexSignals()
-        self._cancelled = threading.Event()
-
-    def cancel(self) -> None:
-        self._cancelled.set()
-
-    def run(self) -> None:
-        if self._cancelled.is_set():
-            return
-        index = None
-        _track_index_worker(self, f"symbol:{self._root}")
-        try:
-            from aura.core.config import data_dir
-            from aura.core.symbol_index import SymbolIndex
-
-            index = SymbolIndex(data_dir() / "symbols.db")
-            index.index_merkle(self._root)
-        except Exception:
-            index = None
-        finally:
-            _untrack_index_worker(self)
-        if not self._cancelled.is_set():
-            try:
-                self.signals.ready.emit(index)
-            except RuntimeError:
-                pass
-class _EmbeddingIndexSignals(QObject):
-    ready = Signal(object)
-class _EmbeddingIndexWorker(QRunnable):
-    """Builds/refreshes the embedding cache off the GUI thread."""
-
-    def __init__(self, root: str) -> None:
-        super().__init__()
-        self._root = root
-        self.signals = _EmbeddingIndexSignals()
-        self._cancelled = threading.Event()
-
-    def cancel(self) -> None:
-        self._cancelled.set()
-
-    def run(self) -> None:
-        if self._cancelled.is_set():
-            return
-        cache = None
-        _track_index_worker(self, f"embedding:{self._root}")
-        try:
-            from aura.core.config import AppConfig, data_dir
-            from aura.core.embedding_cache import get_embedding_cache
-
-            cfg = AppConfig()
-            embed_model = getattr(cfg.ai, "embed_model", "") or ""
-            chunk_lines = getattr(cfg.ai, "embed_chunk_lines", 40) or 40
-            cache = get_embedding_cache(
-                self._root,
-                model=embed_model,
-                chunk_lines=chunk_lines,
-                data_dir=data_dir(),
-            )
-            cache.index_project(self._root)
-        except Exception:
-            cache = None
-        finally:
-            _untrack_index_worker(self)
-        if self._cancelled.is_set():
-            return
-        try:
-            try:
-                self.signals.ready.emit(cache)
-            except RuntimeError:
-                pass
-        except RuntimeError:
-            pass  # panel (signal source) was deleted while indexing
 class _GitStripWorkerSignals(QObject):
     done = Signal(object)
     failed = Signal(object, str)
@@ -334,6 +103,7 @@ class KiloWorker(QObject):
     prompt_started = Signal()
     permission_requested = Signal(object)
     permission_decided = Signal(object, str)
+    native_change_auto_allowed = Signal(object)
     finished_ok = Signal(int, str, str)
     failed = Signal(str)
     phase = Signal(str)
@@ -357,7 +127,6 @@ class KiloWorker(QObject):
         deferred: object | None = None,
         raw_prompt: str = "",
         event_sink: Callable[[ACPEvent], None] | None = None,
-        mcp_servers: list[dict] | None = None,
         coordinator: object | None = None,
         task_id: str = "",
         parent: QObject | None = None,
@@ -382,7 +151,6 @@ class KiloWorker(QObject):
         self.deferred = deferred
         self.raw_prompt = raw_prompt or prompt
         self.event_sink = event_sink
-        self.mcp_servers = list(mcp_servers or [])
         self._cancelled = False
         self._thread: threading.Thread | None = None
 
@@ -463,6 +231,19 @@ class KiloWorker(QObject):
         self.event.emit(event)
 
     def _request_permission(self, request: PermissionRequest) -> None:
+        # A native file change outside the active workspace is never allowed:
+        # Kilo applies its own writes, so KALI refuses those requests before
+        # any approval mode or auto-approve setting can act on them.
+        review = review_permission_request(request.tool_call, self.cwd)
+        self.last_permission_review = review
+        if review.has_outside_workspace:
+            self._deny_permission(
+                request,
+                "KALI refused a Kilo file change outside the active workspace: "
+                + "; ".join(item.path for item in review.outside_workspace),
+            )
+            return
+
         # Per-command policy first (config approval mode), then the legacy
         # all-or-nothing auto-approve checkbox, otherwise ask the user.
         decision = "ask"
@@ -497,6 +278,26 @@ class KiloWorker(QObject):
         verb = "Auto-approved" if decision == "allow" else "Auto-denied"
         self.status.emit(f"{verb} ({decision}): {request.title}")
         self.permission_decided.emit(request, selected or "")
+        if decision == "allow":
+            self.native_change_auto_allowed.emit(
+                {
+                    "request": request,
+                    "review": review,
+                    "mode": self.approval_mode or "auto_approve",
+                }
+            )
+
+    def _deny_permission(self, request: PermissionRequest, message: str) -> None:
+        option = next((o for o in request.options if o.kind in {"reject_once", "reject_always"}), None)
+        if option is not None and self.client is not None:
+            try:
+                self.client.resolve_permission(request.request_id, option.option_id)
+            except Exception:
+                pass
+        else:
+            self.client and self.client.resolve_permission(request.request_id, None)
+        self.status.emit(message)
+        self.permission_decided.emit(request, option.option_id if option is not None else "")
 
     def run(self) -> None:
         self._register_with_coordinator()
@@ -524,7 +325,13 @@ class KiloWorker(QObject):
             if not client.initialized:
                 self._set_phase("initializing")
             capabilities = client.get_capabilities() if client.initialized else client.initialize()
-            auth_result = client.get_auth_status() if capabilities.auth_status else None
+            # The auth state belongs to the long-lived ACP process: probe once
+            # per connection instead of adding a round-trip to every turn.
+            auth_result = (
+                client.get_auth_status()
+                if capabilities.auth_status and client.auth_status == "unknown"
+                else None
+            )
             auth_status = client.auth_status
             if auth_result is not None and auth_status == "unknown":
                 auth_status = "status returned"
@@ -551,7 +358,6 @@ class KiloWorker(QObject):
                         self.session_id,
                         self.cwd,
                         replay_events=self.replay_history,
-                        mcp_servers=self.mcp_servers,
                     )
                 except Exception as exc:
                     raise KiloACPError(
@@ -564,7 +370,7 @@ class KiloWorker(QObject):
                         f"started a replacement session {active_session_id}."
                     )
             else:
-                session = client.create_session(self.cwd, mcp_servers=self.mcp_servers)
+                session = client.create_session(self.cwd)
                 active_session_id = str(session.get("sessionId", ""))
             if self.model:
                 self._set_phase("selecting_model")
@@ -733,6 +539,8 @@ class _KiloConnectWorker(QThread):
         super().__init__(parent)
         self._client = client
         self._cwd = cwd
+        self.prepare: Callable[[], object] | None = None
+        self.prepared: object | None = None
 
     def run(self) -> None:
         try:
@@ -747,6 +555,13 @@ class _KiloConnectWorker(QThread):
                 pass
             self.failed.emit(f"{type(exc).__name__}: {exc}")
             return
+        if self.prepare is not None:
+            # Optional warm-up work (e.g. creating the first session) runs on
+            # this worker; a failure here must not discard a healthy connection.
+            try:
+                self.prepared = self.prepare()
+            except Exception:
+                self.prepared = None
         self.connected.emit(self._client)
 
 

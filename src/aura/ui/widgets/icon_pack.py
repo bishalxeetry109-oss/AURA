@@ -20,7 +20,7 @@ except Exception:  # pragma: no cover - PyQt6 fallback
     except Exception:
         QSvgRenderer = None  # type: ignore
 
-ICON_DIR = Path(__file__).resolve().parent.parent / "assets" / "icons"
+ICON_DIR = Path(__file__).absolute().parent.parent / "assets" / "icons"
 _SCALE = 2
 
 

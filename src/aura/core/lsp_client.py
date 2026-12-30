@@ -20,8 +20,6 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from pathlib import Path
 
-_URI_SCHEME = "file"
-
 
 def _path_to_uri(path: str | Path) -> str:
     p = Path(path).resolve()
@@ -29,7 +27,6 @@ def _path_to_uri(path: str | Path) -> str:
         # Windows: file:///C:/Users/... (drive letter after //)
         return f"file:///{p.as_posix()}"
     return f"file://{p.as_posix()}"
-
 
 def _uri_to_path(uri: str) -> str:
     if not uri.startswith("file://"):
@@ -39,7 +36,6 @@ def _uri_to_path(uri: str) -> str:
         # file:///C:/path -> C:/path
         return rest[1] + ":" + rest[3:]
     return rest
-
 
 class LSPClient:
     """A single language-server session over stdio.
@@ -332,11 +328,6 @@ class LSPClient:
             params["text"] = text
         self._send_notification("textDocument/didSave", params)
 
-    @property
-    def server_capabilities(self) -> dict:
-        """Capabilities advertised by the server during initialize."""
-        return dict(self._server_capabilities)
-
     def supports(self, capability: str) -> bool:
         """True when the server advertised a top-level or textDocument capability."""
         caps = self._server_capabilities or {}
@@ -433,7 +424,6 @@ class LSPClient:
                 except Exception:
                     pass
 
-
 # -- convenience: language server command selection -----------------------
 
 _LS_COMMANDS: dict[str, list[str]] = {
@@ -442,6 +432,14 @@ _LS_COMMANDS: dict[str, list[str]] = {
     "javascript": ["typescript-language-server", "--stdio"],
     "go": ["gopls"],
     "rust": ["rust-analyzer"],
+}
+
+_LS_INSTALL_HINTS: dict[str, str] = {
+    "python": "pip install python-lsp-server",
+    "typescript": "npm install -g typescript typescript-language-server",
+    "javascript": "npm install -g typescript typescript-language-server",
+    "go": "go install golang.org/x/tools/gopls@latest",
+    "rust": "rustup component add rust-analyzer",
 }
 
 _SUFFIX_TO_LANGUAGE: dict[str, str] = {
@@ -454,12 +452,14 @@ _SUFFIX_TO_LANGUAGE: dict[str, str] = {
     ".rs": "rust",
 }
 
-
 def language_id_for_path(path: str | Path) -> str | None:
     """Map a file suffix to an LSP language id (None when unsupported)."""
     return _SUFFIX_TO_LANGUAGE.get(Path(path).suffix.lower())
 
-
 def language_server_command(language_id: str) -> list[str] | None:
     """Return a default command for a language id, or None if unknown."""
     return _LS_COMMANDS.get(language_id)
+
+def language_server_install_hint(language_id: str) -> str:
+    """Return the install command for a language's default server, or ''."""
+    return _LS_INSTALL_HINTS.get(language_id, "")

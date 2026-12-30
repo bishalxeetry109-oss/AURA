@@ -135,4 +135,23 @@ QLineEdit#keybindingsCapture {{
     font-family: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
     font-size: 8.5pt;
 }}
+/* ---- Launch card -------------------------------------------------- */
+QLabel#splashSubtitle {{
+    color: {muted};
+    font-size: 9.5pt;
+    background: transparent;
+    border: none;
+}}
+
+/* ---- Keybindings dialog header ----------------------------------- */
+QFrame#keybindingsHeader {{
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid {stroke_soft};
+    padding-bottom: 6px;
+}}
+QLabel#keybindingsSubtitle {{
+    color: {muted};
+    font-size: 8.5pt;
+}}
 """

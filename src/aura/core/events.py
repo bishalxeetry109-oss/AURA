@@ -13,9 +13,7 @@ class EventBus(QObject):
     file_open_requested = Signal(str)
     file_saved = Signal(str)
     output_message = Signal(str, str)  # channel, message
-    problem_added = Signal(dict)
     status_message = Signal(str, int)
-    settings_changed = Signal()
 
     def __init__(self) -> None:
         super().__init__()

@@ -43,6 +43,7 @@ from aura.ui.qt import (
     QVBoxLayout,
     QWidget,
 )
+from aura.ui.theme.paint_utils import aurora as _aurora
 from aura.ui.theme.tokens import active_theme_name, active_tokens
 from aura.ui.widgets.art_assets import room_art_for
 from aura.ui.widgets.file_icons import ui_icon
@@ -69,13 +70,6 @@ def _tint(value: str, alpha: int) -> QColor:
     color = QColor(value)
     color.setAlpha(max(0, min(255, int(alpha))))
     return color
-
-
-def _aurora(tokens: dict[str, Any]) -> tuple[str, str, str]:
-    colors = tokens.get("aurora")
-    if isinstance(colors, (list, tuple)) and len(colors) >= 3:
-        return (str(colors[0]), str(colors[1]), str(colors[2]))
-    return _DEFAULT_AURORA
 
 
 class AuroraEmblem(QWidget):
@@ -285,6 +279,9 @@ class GradientTextLabel(QLabel):
         font.setWeight(QFont.Weight.DemiBold)
         font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.4)
         self.setFont(font)
+        self._wrap_cache: dict[tuple[int, str, str], list[str]] = {}
+        self._metrics_cache: QFontMetrics | None = None
+        self._metrics_key = ""
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
 
@@ -342,15 +339,33 @@ class GradientTextLabel(QLabel):
         self.setSizePolicy(policy)
         self.updateGeometry()
 
+    def _font_metrics(self) -> QFontMetrics:
+        key = self.font().key()
+        if self._metrics_cache is None or self._metrics_key != key:
+            self._metrics_cache = QFontMetrics(self.font())
+            self._metrics_key = key
+        return self._metrics_cache
+
+    def _lines_for_width(self, width: int) -> list[str]:
+        key = (max(16, int(width)), self.text(), self.font().key())
+        cached = self._wrap_cache.get(key)
+        if cached is not None:
+            return cached
+        lines = self._wrap_lines(self._font_metrics(), key[1], key[0])
+        if len(self._wrap_cache) > 32:
+            self._wrap_cache.clear()
+        self._wrap_cache[key] = lines
+        return lines
+
     def heightForWidth(self, width: int) -> int:  # noqa: N802 (Qt API)
-        metrics = QFontMetrics(self.font())
+        metrics = self._font_metrics()
         if not self.wordWrap():
             return metrics.height() + 6
-        lines = self._wrap_lines(metrics, self.text(), max(16, int(width)))
+        lines = self._lines_for_width(width)
         return metrics.height() * max(1, len(lines)) + 6
 
     def sizeHint(self) -> QSize:  # noqa: N802 (Qt API)
-        metrics = QFontMetrics(self.font())
+        metrics = self._font_metrics()
         if self.wordWrap():
             width = self.width() if self.width() > 32 else 220
             return QSize(width, self.heightForWidth(width))
@@ -358,7 +373,7 @@ class GradientTextLabel(QLabel):
 
     def minimumSizeHint(self) -> QSize:  # noqa: N802 (Qt API)
         if self.wordWrap():
-            return QSize(48, QFontMetrics(self.font()).height() + 6)
+            return QSize(48, self._font_metrics().height() + 6)
         return QSize(min(48, self.sizeHint().width()), self.sizeHint().height())
 
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
@@ -376,9 +391,9 @@ class GradientTextLabel(QLabel):
         accent = qcolor(tokens.get("accent"), aurora[1])
         accent_soft = qcolor(tokens.get("accent_soft"), aurora[0])
         rect = self.contentsRect()
-        metrics = QFontMetrics(self.font())
+        metrics = self._font_metrics()
         if self.wordWrap():
-            lines = self._wrap_lines(metrics, text, max(16, rect.width()))
+            lines = self._lines_for_width(rect.width())
         else:
             lines = [metrics.elidedText(text, Qt.TextElideMode.ElideRight, max(8, rect.width()))]
         line_h = metrics.height()

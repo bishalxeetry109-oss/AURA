@@ -21,7 +21,9 @@
     selection: { startLine: 1, startColumn: 1, endLine: 1, endColumn: 1, text: "" },
     initialized: false,
     changeTimer: 0,
-    cursorTimer: 0
+    cursorTimer: 0,
+    pendingChanges: [],
+    changeBursts: 0
   };
 
   var DEFAULT_SYNTAX = {
@@ -290,7 +292,7 @@
     }
   }
 
-  function emitTextChanged() {
+  function emitFullText() {
     if (!state.model || !state.bridge || state.suppressChange) return;
     var payload = {
       path: state.path,
@@ -298,13 +300,55 @@
       version: state.model.getVersionId(),
       language: state.language
     };
+    state.pendingChanges = [];
+    state.changeBursts = 0;
     try { state.bridge.textChanged(JSON.stringify(payload)); } catch (err) { /* bridge closed */ }
+  }
+
+  function emitTextChanged() {
+    if (!state.model || !state.bridge || state.suppressChange) return;
+    // Typing sends only the edits that changed; Python applies them to its
+    // cache. Every 25 bursts (or after a huge edit) a full snapshot resyncs
+    // the document so the two sides can never drift apart.
+    if (!state.pendingChanges.length || state.changeBursts >= 25 || state.pendingChanges.length > 400) {
+      emitFullText();
+      return;
+    }
+    var payload = {
+      path: state.path,
+      changes: state.pendingChanges,
+      version: state.model.getVersionId(),
+      language: state.language
+    };
+    state.pendingChanges = [];
+    state.changeBursts += 1;
+    try { state.bridge.textChanged(JSON.stringify(payload)); } catch (err) { /* bridge closed */ }
+  }
+
+  function queueChanges(changes) {
+    if (state.suppressChange || !Array.isArray(changes)) return;
+    for (var i = 0; i < changes.length; i++) {
+      var change = changes[i];
+      var range = change && change.range;
+      if (!range) continue;
+      state.pendingChanges.push({
+        startLine: range.startLineNumber,
+        startColumn: range.startColumn,
+        endLine: range.endLineNumber,
+        endColumn: range.endColumn,
+        text: change.text || ""
+      });
+    }
+    scheduleTextChanged();
   }
 
   function scheduleTextChanged() {
     if (state.suppressChange) return;
     clearTimeout(state.changeTimer);
-    state.changeTimer = setTimeout(emitTextChanged, 90);
+    // Keystrokes coalesce into one sync; large buffers wait a little longer.
+    var length = state.model ? state.model.getValueLength() : 0;
+    var delay = length > 500000 ? 360 : length > 100000 ? 220 : 90;
+    state.changeTimer = setTimeout(emitTextChanged, delay);
   }
 
   function emitCursor() {
@@ -635,7 +679,7 @@
     });
 
     state.model = state.editor.getModel();
-    state.editor.onDidChangeModelContent(function () { scheduleTextChanged(); });
+    state.editor.onDidChangeModelContent(function (event) { queueChanges(event.changes); });
     state.editor.onDidChangeCursorSelection(function () { scheduleCursor(); });
     state.editor.onDidBlurEditorText(function () { /* keep focus style subtle */ });
 
@@ -725,6 +769,9 @@
   function loadFile(payload) {
     var data = typeof payload === "string" ? JSON.parse(payload) : (payload || {});
     if (!state.editor) createEditor();
+    clearTimeout(state.changeTimer);
+    state.pendingChanges = [];
+    state.changeBursts = 0;
     state.suppressChange = true;
     try {
       var language = data.language || "plaintext";
@@ -778,7 +825,7 @@
     } finally {
       state.suppressChange = false;
     }
-    emitTextChanged();
+    emitFullText();
     return edits.length;
   }
 
@@ -939,7 +986,7 @@
       if (!state.model) return;
       state.suppressChange = true;
       try { state.model.setValue(String((data && data.text) || "")); } finally { state.suppressChange = false; }
-      emitTextChanged();
+      emitFullText();
     },
     getValue: function () { return state.model ? state.model.getValue() : ""; },
     focus: focus,

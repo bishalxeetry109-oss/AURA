@@ -104,11 +104,7 @@ def terminate_process_tree(proc: subprocess.Popen, grace_period: float = 3.0) ->
             pass
 
 
-def launch_acp_process(
-    binary: str = "kilo",
-    *,
-    cwd: str,
-) -> subprocess.Popen:
+def launch_acp_process(binary: str = "kilo", *, cwd: str) -> subprocess.Popen:
     """Start Kilo ACP with protocol stdout isolated from diagnostics."""
     command = resolve_kilo_command(binary)
     command.extend(["acp", "--log-level", "ERROR", "--cwd", cwd])

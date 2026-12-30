@@ -176,10 +176,6 @@ class MainWindowEditorGroupsMixin:
         for group in self._editor_groups():
             group.set_preferences(*args)
 
-    def _editor_set_completion(self, *args, **kwargs) -> None:
-        for group in self._editor_groups():
-            group.set_completion_settings(*args, **kwargs)
-
     def _sync_external_change(self, path: str) -> None:
         for group in self._editor_groups():
             group.handle_external_change(path)

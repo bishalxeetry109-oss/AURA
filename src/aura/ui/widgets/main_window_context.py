@@ -3,15 +3,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from aura.core.context_budget import MAX_INDEX_FILES, format_bytes
 from aura.ui.qt import QDialog, QVBoxLayout
 from aura.ui.widgets.explorer_panel import TAB_FILES, TAB_GIT
 
 
 class MainWindowContextMixin:
-    def _show_agent(self) -> None:
-        self._select_workspace("agent")
-
     def _execute_plan_from_sidebar(self) -> None:
         """Hand the sidebar plan off to the agent chat in Code mode."""
         self._show_chat_dock(True)
@@ -65,47 +61,17 @@ class MainWindowContextMixin:
         if key == "agent":
             mode_label = getattr(self.chat_panel, "_mode_label", "") or "Code"
             task = self.chat_panel.task_title.text() if self.chat_panel.task_card.isVisible() else ""
-            memory_count = 0
-            if root and self.state.project_memory is not None:
-                try:
-                    memory_count = len(self.state.project_memory.facts(root))
-                except Exception:
-                    memory_count = 0
             rows = [
                 ("Project", project),
                 ("Mode", mode_label),
                 ("Agent status", self.chat_panel.status_label.text() or "Ready"),
                 ("Current task", task or "No task started in this session"),
-                ("Project memory", f"{memory_count} facts indexed" if root else "No project"),
             ]
             files: list[str] = []
-            if root:
-                stats = self._workspace_index(root)
-                if stats.file_count:
-                    rows.append(
-                        (
-                            "Workspace index",
-                            f"{stats.file_count} files · {stats.dir_count} dirs"
-                            f" · {format_bytes(stats.total_bytes)}",
-                        )
-                    )
-                    if stats.top_languages:
-                        langs = ", ".join(
-                            f"{name} ({count})" for name, count in stats.top_languages[:3]
-                        )
-                        rows.append(("Top languages", langs))
-                    if stats.truncated:
-                        rows.append(("Index note", f"Scan capped at {MAX_INDEX_FILES} files"))
-                    files = [
-                        entry if Path(entry).is_absolute() else str(Path(root) / entry)
-                        for entry in stats.entrypoints
-                    ]
             actions = [
                 ("New task", "agent.new"),
                 ("Clear conversation", "agent.clear"),
             ]
-            if root:
-                actions.append(("Reindex project", "memory.refresh"))
             note = "" if root else "Open a project so the agent has a workspace."
             return ("Agent", rows, actions, files, note, "Kilo Code task workspace")
 
@@ -171,24 +137,6 @@ class MainWindowContextMixin:
                 "Local web preview",
             )
 
-        if key == "automation":
-            runs = self.automation_panel.engine.list_runs(limit=5)
-            workflows = self.automation_panel.engine.list_workflows()
-            last = runs[0].summary if runs else "No runs yet"
-            rows = [
-                ("Workflows", str(len(workflows))),
-                ("Enabled", str(len([w for w in workflows if w.enabled]))),
-                ("Last run", last),
-            ]
-            return (
-                "Automation",
-                rows,
-                [("Open automations", "automation.open"), ("Refresh index", "memory.refresh")],
-                [],
-                "Automations run local workflows. Agent-task actions use the configured Kilo/runtime settings.",
-                "Workflows and schedules",
-            )
-
         rows = [
             ("Theme", cfg.theme),
             ("Provider", cfg.ai.provider),
@@ -237,8 +185,4 @@ class MainWindowContextMixin:
             self.preview_panel.open_external()
         elif action_id == "settings.open":
             self.open_settings()
-        elif action_id == "automation.open":
-            self._select_workspace("automation")
-        elif action_id == "memory.refresh":
-            self._reindex_project()
         self._refresh_context()

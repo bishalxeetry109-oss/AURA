@@ -73,26 +73,12 @@ except ModuleNotFoundError:
     _kr_stub.delete_password = lambda *a, **kw: None  # type: ignore[attr-defined]
     sys.modules["keyring"] = _kr_stub
 
-from aura.ai.base import ChatMessage, StreamChunk
+from aura.ai.base import ChatMessage
 from aura.ai.providers.ollama import OllamaProvider
 from aura.core.permissions import decide
 from aura.integrations.kilo_config import discover_rules, read_rule_file, save_rule_file
 from aura.integrations.ollama_runtime import OllamaRuntimeManager
 from aura.ui.theme.tokens import DARK, LIGHT, RADIUS, build_qss
-
-
-class _FakeModelManager:
-    def __init__(self, chunks: list[StreamChunk] | None = None, fail: bool = False) -> None:
-        self.chunks = chunks or []
-        self.fail = fail
-        self.calls: list[dict] = []
-
-    async def chat(self, messages, **kwargs):
-        self.calls.append({"messages": list(messages), **kwargs})
-        if self.fail:
-            raise RuntimeError("offline")
-        for chunk in self.chunks:
-            yield chunk
 
 
 class _FakeStreamResponse:
@@ -259,8 +245,8 @@ class ThemeUpgradeContractTests(unittest.TestCase):
     def test_dark_contract_and_refined_card_qss(self) -> None:
         from aura.ui.theme.tokens import FONT_STACK, theme_contract
 
-        self.assertEqual(DARK["bg"], "#0f1115")
-        self.assertEqual(DARK["accent"], "#3b82f6")
+        self.assertEqual(DARK["bg"], "#121316")
+        self.assertEqual(DARK["accent"], "#6c94f5")
         self.assertNotEqual(LIGHT["bg"], DARK["bg"])
         self.assertIn("Segoe UI", FONT_STACK)
         self.assertIn("Segoe UI", theme_contract()["fonts"]["ui"])

@@ -8,6 +8,7 @@ suite on every edit.
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 _IGNORED_PARTS = {".pytest_cache", "__pycache__", ".git", "node_modules"}
@@ -180,6 +181,13 @@ def targeted_verify_commands(
         if safe_targets:
             command += " -- " + " ".join(safe_targets)
         steps.append((command, safe_targets, "npm test"))
+    if root is not None:
+        root_path = Path(root)
+        suffixes = {Path(_normalize(str(path))).suffix.lower() for path in changed_paths or []}
+        if ".rs" in suffixes and (root_path / "Cargo.toml").is_file() and shutil.which("cargo"):
+            steps.append(("cargo test", [], "cargo test"))
+        if ".go" in suffixes and (root_path / "go.mod").is_file() and shutil.which("go"):
+            steps.append(("go test ./...", [], "go test"))
     return steps
 
 

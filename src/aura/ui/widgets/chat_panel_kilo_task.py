@@ -57,12 +57,22 @@ class ChatPanelKiloTaskMixin:
         if getattr(self, "_kilo_shutting_down", False):
             self._set_status("Shutting down")
             return
+        self._kilo_last_full_prompt = text
+        selected_model = self._routed_kilo_model_id()
         client = self._kilo_acp_client
         if (client is None or not client.initialized) and self._kilo_connect_worker is not None:
-            # A handshake is already in flight: keep this prompt in the box
-            # instead of printing a second banner and overwriting the pending send.
-            self.input.setPlainText((display_title or text).strip())
-            self._set_status("Connecting to Kilo...")
+            if self._kilo_connect_pending is None:
+                # Handshake in flight (prewarm or an earlier connect): wait for
+                # it and resume this prompt when the client is ready.
+                self._kilo_connect_pending = (text, status, display_title, deferred)
+                self.input.clear()
+                self.send_btn.setEnabled(False)
+                self._set_agent_phase("connecting")
+                self._set_status("Connecting to Kilo...")
+            else:
+                # Keep this prompt in the box instead of overwriting the pending send.
+                self.input.setPlainText((display_title or text).strip())
+                self._set_status("Connecting to Kilo...")
             return
         if not proposal_retry:
             self._proposal_retry_attempted = False
@@ -72,9 +82,9 @@ class ChatPanelKiloTaskMixin:
         shown_title = (display_title or text).strip()
         self._last_prompt = shown_title
         self._kilo_turn_started_at = time.time()
+        self._mark_turn_span("task_start")
         self._kilo_last_error = ""
         self._kilo_timeout_stage = ""
-        self._kilo_prompt_budget = {}
         self._kilo_resource_plan = {}
         self._kilo_assistant_json_warnings = 0
         self._kilo_tool_execution_result = ""
@@ -94,48 +104,6 @@ class ChatPanelKiloTaskMixin:
             self.send_btn.setEnabled(True)
             return
 
-        selected_model = self._kilo_model_id()
-        if (
-            selected_model.startswith("ollama/")
-            and not proposal_retry
-            and not getattr(self, "_kilo_skip_config_sync", False)
-        ):
-            try:
-                from aura.ai.model_compatibility import (
-                    capability_gate,
-                    prompt_requires_tools,
-                    selection_warning,
-                )
-
-                cap, cap_state = self._kilo_model_capability_record(selected_model)
-                cfg_ai = self.state.config_service.config.ai
-                warning = selection_warning(
-                    selected_model,
-                    capability_state=cap_state,
-                    failure_reason=str(getattr(cap, "failure_reason", "") or ""),
-                )
-                if warning and bool(getattr(cfg_ai, "warn_unverified_local_model", True)):
-                    self._append_html(
-                        f"<i style='color:{self._tokens['warning']}'>{_esc(warning)}</i><br>"
-                    )
-                decision = capability_gate(
-                    selected_model,
-                    state=cap_state,
-                    requires_tools=prompt_requires_tools(shown_title),
-                    allow_unverified=bool(
-                        getattr(cfg_ai, "allow_unverified_tool_models", False)
-                    ),
-                    failure_reason=str(getattr(cap, "failure_reason", "") or ""),
-                )
-                if decision.requires_acknowledgement and not self._acknowledge_local_model_tools(
-                    decision.warning or warning, shown_title
-                ):
-                    self.input.setPlainText(shown_title)
-                    self.send_btn.setEnabled(True)
-                    self._set_status("Model not verified for tools")
-                    return
-            except Exception:
-                pass
         continuation_context = getattr(self, "_continuation_context", None)
         if (
             continuation_context
@@ -150,25 +118,6 @@ class ChatPanelKiloTaskMixin:
             except Exception:
                 pass
             self._continuation_context = None
-        if not proposal_retry:
-            text = self._apply_mode_contract(text)
-        try:
-            text, self._kilo_prompt_budget = self._fit_prompt_to_budget(
-                text, shown_title, selected_model
-            )
-        except Exception as exc:
-            self._append_html(
-                f"<i style='color:{self._tokens['warning']}'>{_esc(str(exc))}</i><br>"
-            )
-            self.input.setPlainText(shown_title)
-            self.send_btn.setEnabled(True)
-            self._set_status("Prompt exceeds context budget")
-            return
-        if self._kilo_prompt_budget.get("warnings"):
-            self._append_html(
-                f"<i style='color:{self._tokens['text_muted']}'>"
-                f"{_esc(self._kilo_prompt_budget['warnings'][0])}</i><br>"
-            )
         if selected_model.startswith("ollama/"):
             wanted = selected_model.removeprefix("ollama/")
             if self._needs_ollama_probe(wanted):
@@ -191,13 +140,9 @@ class ChatPanelKiloTaskMixin:
                 ).start()
                 return
             # Keep the model resident so mid-task eviction can't force a
-            # multi-second reload. Fire-and-forget: never block the send path.
-            threading.Thread(
-                target=self._ollama_keep_alive,
-                args=(wanted,),
-                daemon=True,
-                name="ollama-keep-alive",
-            ).start()
+            # multi-second reload. Fire-and-forget and throttled: never block
+            # the send path or hit Ollama on every turn.
+            self._request_ollama_keep_alive(wanted)
         root = self.state.workspace.root
         if root is None and not proposal_retry:
             chosen = QFileDialog.getExistingDirectory(
@@ -272,10 +217,6 @@ class ChatPanelKiloTaskMixin:
             self._kilo_task_id = uuid.uuid4().hex[:12]
             if coordinator is not None:
                 try:
-                    coordinator.cancel_helpers_by_role("ghost_text")
-                except Exception:
-                    pass
-                try:
                     coordinator.register_task(
                         self._kilo_task_id,
                         session_id=self._kilo_session_id,
@@ -319,10 +260,6 @@ class ChatPanelKiloTaskMixin:
         self._active_thought = None
         self._active_assistant = None
         self._active_trace = None
-        if getattr(self, "_active_fanout", None) is not None:
-            self._active_fanout.clear()
-            self._active_fanout.setVisible(False)
-        self._kilo_running_tools = {}
         self._tool_cards = {}
         self._tool_terminal = set()
         if use_legacy:
@@ -355,6 +292,7 @@ class ChatPanelKiloTaskMixin:
                 f"<b>You</b><br><pre style='white-space:pre-wrap'>{_esc(shown_title)}</pre>"
             )
             self._kilo_prompt_rendered = True
+        selected_model = self._routed_kilo_model_id()
         interface = "Kilo CLI (legacy text)" if use_legacy else "Kilo ACP"
         self._append_html(
             f"<b>{interface}</b> v{_esc(status.version)} — {_esc(self._kilo_model_id())}<br>"
@@ -374,25 +312,9 @@ class ChatPanelKiloTaskMixin:
             self.transcript.clear()
             self._kilo_replay_agent_open = False
             self._kilo_replay_user_open = False
-        selected_model = self._kilo_model_id()
-        if selected_model.startswith("ollama/"):
-            unloaded = self._unload_other_ollama_models(selected_model.removeprefix("ollama/"))
-            if unloaded:
-                self._append_html(
-                    f"<i style='color:{self._tokens['text_muted']}'>"
-                    f"Unloaded other Ollama models to free memory: {_esc(', '.join(unloaded))}</i><br>"
-                )
         if not getattr(self, "_kilo_skip_config_sync", False):
             try:
-                config_note = self._ensure_kilo_ollama_config(root, selected_model)
-                if config_note or selected_model.startswith("ollama/"):
-                    # The local model is picked in the UI; keep the project Kilo
-                    # config in sync so ACP can resolve the model and receives a
-                    # compact local-agent prompt that fits a small context.
-                    config_note = self._write_kilo_ollama_config(root, selected_model) or config_note
-                policy_note = self._ensure_reviewed_kilo_agent(root)
-                if policy_note:
-                    config_note = f"{config_note}; {policy_note}" if config_note else policy_note
+                config_note = self._sync_kilo_project_config(root, selected_model)
             except Exception as exc:
                 self._append_html(
                     f"<i style='color:{self._tokens['warning']}'>"
@@ -427,8 +349,12 @@ class ChatPanelKiloTaskMixin:
             self._set_agent_phase("connecting")
             self._set_status("Connecting to Kilo...")
             worker = _KiloConnectWorker(self._kilo_acp_client, str(root), self)
-            worker.connected.connect(self._on_kilo_connect_ready)
-            worker.failed.connect(self._on_kilo_connect_failed)
+            worker.connected.connect(
+                lambda client, w=worker: self._on_kilo_connect_ready(client, w)
+            )
+            worker.failed.connect(
+                lambda err, w=worker: self._on_kilo_connect_failed(err, w)
+            )
             worker.finished.connect(worker.deleteLater)
             self._kilo_connect_worker = worker
             worker.start()
@@ -459,7 +385,6 @@ class ChatPanelKiloTaskMixin:
             deferred=deferred,
             raw_prompt=display_title or text,
             event_sink=self._dispatch_acp_event,
-            mcp_servers=self._kilo_mcp_specs(root),
             coordinator=coordinator,
             task_id=self._kilo_task_id,
             parent=self,
@@ -473,6 +398,7 @@ class ChatPanelKiloTaskMixin:
         worker.status.connect(self._on_kilo_status)
         worker.permission_requested.connect(self._on_kilo_permission)
         worker.permission_decided.connect(self._on_kilo_permission_decided)
+        worker.native_change_auto_allowed.connect(self._on_kilo_native_auto_allowed)
         worker.finished_ok.connect(self._on_kilo_done)
         worker.failed.connect(self._on_kilo_failed)
         worker.finished.connect(self._cleanup_kilo_worker)

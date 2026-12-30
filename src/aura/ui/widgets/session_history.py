@@ -43,25 +43,7 @@ from aura.ui.widgets.premium_pages import (
     SessionCardDelegate,
     StatPill,
 )
-
-
-def _relative_time(timestamp: float) -> str:
-    if timestamp <= 0:
-        return ""
-    diff = time.time() - timestamp
-    if diff < 60:
-        return "just now"
-    minutes = int(diff // 60)
-    if minutes < 60:
-        return f"{minutes} min ago"
-    hours = int(minutes // 60)
-    if hours < 24:
-        return f"{hours} hour{'s' if hours != 1 else ''} ago"
-    days = int(hours // 24)
-    if days < 30:
-        return f"{days} day{'s' if days != 1 else ''} ago"
-    months = int(days // 30)
-    return f"{months} month{'s' if months != 1 else ''} ago"
+from aura.ui.widgets.time_format import relative_time
 
 
 class SessionHistoryPage(QWidget):
@@ -270,7 +252,7 @@ class SessionHistoryPage(QWidget):
         for record in visible:
             title = record.title or "Untitled session"
             count = len(record.messages or [])
-            meta = f"{record.mode or 'agent'} · {count} msg(s) · {_relative_time(record.updated_at)}"
+            meta = f"{record.mode or 'agent'} · {count} msg(s) · {relative_time(record.updated_at)}"
             flags = []
             if record.pinned:
                 flags.append("Pinned")

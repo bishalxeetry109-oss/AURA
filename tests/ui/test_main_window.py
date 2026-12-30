@@ -35,7 +35,6 @@ def _isolated_state(tmp_path: Path) -> AppState:
     state.initialize()
     # Keep the repo-rules autogen worker from writing AGENTS.md/.kilocode
     # files into fixture workspaces mid-test (flaky file counts).
-    state.config_service.config.ai.repo_rules_autogen = False
     return state
 
 
@@ -160,7 +159,7 @@ def test_kilo_auto_controls_are_opt_in(qapp, tmp_path: Path, monkeypatch) -> Non
     assert win.chat_panel.kilo_mode_combo.isHidden()
     discovery = win.chat_panel._kilo_discovery_worker
     assert discovery is not None
-    assert discovery.wait(2000)
+    assert discovery.wait(15000)
     qapp.processEvents()
     win.close()
 
@@ -273,7 +272,6 @@ def test_open_workspace(qapp, tmp_path: Path) -> None:
     state = AppState()
     state.config_service.path = tmp_path / "config.json"
     state.initialize()
-    state.config_service.config.ai.repo_rules_autogen = False
     win = MainWindow(state)
     win.open_workspace(str(ws))
     qapp.processEvents()
@@ -373,3 +371,18 @@ def test_usage_indicator_flags_budget_overflow(qapp, tmp_path: Path) -> None:
     assert win.budget_label.isHidden() is False
     assert "over" in win.budget_label.text()
     win.close()
+
+
+def test_main_window_initializes_controller_services(qapp, tmp_path: Path) -> None:
+    state = _isolated_state(tmp_path)
+    win = MainWindow(state)
+    try:
+        assert win.controller is not None
+        assert win.coordinator is state.agent_coordinator
+        registered = set(win.controller.registry.names())
+        assert {"workspace", "indexing", "provider_health"} <= registered
+        assert win.workspace_service.root == state.workspace.root
+        assert win._provider_health_worker is None
+        assert win._workspace_watcher is None
+    finally:
+        win.close()

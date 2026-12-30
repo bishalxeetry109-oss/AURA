@@ -192,9 +192,6 @@ class GitStatusProvider(QObject):
     def status(self) -> dict[str, tuple[str, str]]:
         return self._status
 
-    def entry_count(self) -> int:
-        return len(self._status)
-
     def set_root(self, root: str | list[str], force: bool = False) -> None:
         if isinstance(root, list):
             self._roots = [r or "" for r in root if r]
@@ -246,7 +243,6 @@ class ExplorerPanel(QWidget):
     """Project selector + Explorer / Source Control / Search sections."""
 
     tab_changed = Signal(str)
-    collapse_requested = Signal()
     project_open_requested = Signal()
     git_count_changed = Signal(int)
 
@@ -333,7 +329,6 @@ class ExplorerPanel(QWidget):
 
         # Legacy handle: callers/tests that reached for the old tab strip
         # buttons now find the view switcher buttons keyed by tab.
-        self._tab_buttons = dict(self._view_buttons)
 
     def _build_view_switcher(self) -> QWidget:
         """Slim icon tab row — a segmented glass capsule of sidebar views."""
@@ -518,21 +513,12 @@ class ExplorerPanel(QWidget):
         chevron = "▾" if body.isVisible() else "▸"
         btn.setText(f"{chevron}  {title}")
 
-    def _expand_section(self, key: str) -> None:
-        _btn, body, _badge, _title = self._sections[key]
-        body.setVisible(True)
-        self._refresh_section_header(key)
-
     def _toggle_section(self, key: str) -> None:
         self.switch_tab(key)
 
     def section_body(self, key: str) -> QWidget | None:
         entry = self._sections.get(key)
         return entry[1] if entry is not None else None
-
-    def section_header(self, key: str) -> QToolButton | None:
-        entry = self._sections.get(key)
-        return entry[0] if entry is not None else None
 
     # ------------------------------------------------------------- public
     def switch_tab(self, key: str) -> None:

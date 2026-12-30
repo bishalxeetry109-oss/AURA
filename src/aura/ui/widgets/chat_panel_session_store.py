@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from pathlib import Path
 
 from aura.ui.motion import single_shot
 from aura.ui.qt import Slot
@@ -130,6 +131,18 @@ class ChatPanelSessionStoreMixin:
             return False
         if record is None:
             return False
+        current_root = getattr(getattr(self.state, "workspace", None), "root", None)
+        record_root = str(getattr(record, "workspace_root", "") or "").strip()
+        if current_root is None or not record_root:
+            self._set_status("Saved chat has no matching workspace")
+            return False
+        try:
+            same_root = Path(record_root).resolve() == Path(current_root).resolve()
+        except OSError:
+            same_root = record_root == str(current_root)
+        if not same_root:
+            self._set_status("Saved chat belongs to another workspace")
+            return False
         messages = [m for m in (record.messages or []) if isinstance(m, dict)]
         if not messages:
             return False
@@ -177,17 +190,6 @@ class ChatPanelSessionStoreMixin:
                 if isinstance(steps, list):
                     self.plan_card.set_steps(steps)
                     self.update_plan_sidebar(steps)
-                continue
-            elif role == "verification":
-                gate = getattr(self, "_verification_gate", None)
-                if gate is not None:
-                    exit_code = int(message.get("exit_code", 1) or 0)
-                    gate.set_result(
-                        bool(message.get("ok", exit_code == 0)),
-                        exit_code,
-                        str(message.get("output") or ""),
-                        content or "verification",
-                    )
                 continue
             elif role == "checkpoint":
                 bar = getattr(self, "_checkpoint_bar", None)

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
-from pathlib import Path
 
 from aura.ui.qt import (
     QColor,
@@ -23,7 +22,6 @@ from aura.ui.qt import (
     Signal,
 )
 
-_MENTION_AGENT_DIRS = (".kilo/agents", ".kilo/agent", ".kilocode/agents", ".kilocode/agent")
 _MENTION_QUICK_CONTEXTS: list[tuple[str, str]] = [
     ("active_file", "Active Editor File"),
     ("git_diff", "Uncommitted Git Diff"),
@@ -52,7 +50,6 @@ class _TaskInput(QPlainTextEdit):
         self._slash_commands: list[tuple[str, str]] = []
         self._slash_execute: Callable[[str], None] | None = None
         self._file_provider: Callable[[], list[str]] | None = None
-        self._agent_provider: Callable[[], list[tuple[str, str]]] | None = None
         self._slash_popup = self._make_popup()
         self._slash_popup.itemClicked.connect(self._accept_slash_item)
         self._mention_popup = self._make_popup()
@@ -132,10 +129,6 @@ class _TaskInput(QPlainTextEdit):
     def set_file_provider(self, provider: Callable[[], list[str]] | None) -> None:
         self._file_provider = provider
 
-    def set_agent_provider(self, provider: Callable[[], list[tuple[str, str]]] | None) -> None:
-        """Provider of (agent_name, description) pairs for @-mentions."""
-        self._agent_provider = provider
-
     # -- slash popup -----------------------------------------------------
     def _slash_matches(self, token: str) -> list[tuple[str, str]]:
         return [(c, d) for c, d in self._slash_commands if c.startswith(token)]
@@ -150,12 +143,6 @@ class _TaskInput(QPlainTextEdit):
         self._slash_popup.hide()
         cmd = str(item.data(Qt.ItemDataRole.UserRole) or "")
         if not cmd:
-            return
-        if cmd == "/enhance":
-            self.setPlainText(f"{cmd} ")
-            cursor = self.textCursor()
-            cursor.movePosition(cursor.MoveOperation.End)
-            self.setTextCursor(cursor)
             return
         if self._slash_execute is not None:
             self._slash_execute(cmd)
@@ -174,15 +161,6 @@ class _TaskInput(QPlainTextEdit):
         for kind_id, label in _MENTION_QUICK_CONTEXTS:
             if query in label.lower() or query in kind_id:
                 entries.append((("quick", kind_id), f"@ {label}"))
-        if self._agent_provider is not None:
-            try:
-                agents = self._agent_provider()
-            except Exception:
-                agents = []
-            for name, desc in agents:
-                if query in name.lower() or query in desc.lower():
-                    suffix = f" â€” {desc}" if desc else ""
-                    entries.append((("agent", name), f"@{name}{suffix}"))
         for path in self._file_provider():
             if query in path.lower():
                 entries.append((("file", path), f"@{path}"))
@@ -289,7 +267,6 @@ class _TaskInput(QPlainTextEdit):
             return
         super().keyPressEvent(event)
 _MENTION_MAX_FILES = 3000
-_MENTION_MAX_AGENTS = 24
 _MENTION_SKIP_DIRS = {
     ".git",
     ".hg",
@@ -317,22 +294,4 @@ _AUTONOMOUS_PREAMBLE = (
     "and final test results instead of asking questions.\n\n"
 )
 _SLASH_TOKEN_RE = re.compile(r"^/[A-Za-z0-9_]*$")
-def _agent_file_description(path: Path) -> str:
-    """Best-effort ``description`` from an agent markdown file's frontmatter."""
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[:40]
-    except OSError:
-        return ""
-    if lines and lines[0].strip() == "---":
-        for ln in lines[1:]:
-            stripped = ln.strip()
-            if stripped == "---":
-                break
-            if stripped.startswith("description:"):
-                return stripped.split(":", 1)[1].strip().strip("\"'")[:120]
-    for ln in lines:
-        stripped = ln.strip()
-        if stripped and not stripped.startswith(("---", "#")):
-            return stripped[:120]
-    return ""
 _MENTION_CACHE_SECONDS = 5.0

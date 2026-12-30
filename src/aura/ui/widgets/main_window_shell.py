@@ -44,7 +44,7 @@ class MainWindowShellMixin:
             foreground.follow_host()
 
     _TEXT_STATUS_CHIPS = frozenset(
-        {"blame_label", "cost_label", "usage_label", "agent_label", "index_label"}
+        {"blame_label", "cost_label", "usage_label", "agent_label"}
     )
 
     @staticmethod
@@ -72,7 +72,6 @@ class MainWindowShellMixin:
             ("agent_label", width >= 1340),
             ("status_beacon", width >= 1340),
             ("model_label", width >= 1200),
-            ("index_label", width >= 1120),
             ("privacy_label", width >= 1560),
             ("notification_button", width >= 1560),
         ):

@@ -32,7 +32,10 @@ class _BreadcrumbBar(QWidget):
         self._update_symbol_label()
 
     def set_cursor_line(self, line: int) -> None:
-        self._cursor_line = max(1, int(line or 1))
+        target = max(1, int(line or 1))
+        if target == self._cursor_line:
+            return
+        self._cursor_line = target
         self._update_symbol_label()
 
     def _symbols(self) -> list[tuple[str, int, str]]:
@@ -58,12 +61,16 @@ class _BreadcrumbBar(QWidget):
         if button is None:
             return
         name = self._current_symbol_name()
-        button.setText(name if name else "Symbols")
-        button.setToolTip(
+        label = name if name else "Symbols"
+        if button.text() != label:
+            button.setText(label)
+        tooltip = (
             f"Current symbol: {name}\nClick to jump to a symbol (Ctrl+Shift+O)"
             if name
             else "Go to Symbol in Editor (Ctrl+Shift+O)"
         )
+        if button.toolTip() != tooltip:
+            button.setToolTip(tooltip)
 
     def _populate_symbol_menu(self) -> None:
         menu = getattr(self, "_symbol_menu", None)
@@ -175,6 +182,9 @@ class _BreadcrumbBar(QWidget):
             )
             self._row.insertWidget(self._row.count() - 1, button)
         self._add_symbol_button()
+        from aura.ui.motion import fade_in
+
+        fade_in(self, 150)
 
     @staticmethod
     def _segments(path: str, root: str) -> list[str]:

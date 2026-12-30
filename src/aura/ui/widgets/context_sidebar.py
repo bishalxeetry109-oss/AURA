@@ -31,7 +31,6 @@ _WORKSPACE_ICONS: dict[str, str] = {
     "git": "git_branch",
     "changes": "activity",
     "preview": "expand",
-    "automation": "activity",
     "models": "models",
     "settings": "settings",
 }

@@ -1,6 +1,7 @@
 """Central application state container."""
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -9,7 +10,6 @@ from aura.ai.usage_tracker import UsageTracker
 from aura.core.config import ConfigService
 from aura.core.events import EventBus
 from aura.core.process_supervisor import ProcessSupervisor
-from aura.core.project_index import ProjectMemoryService
 from aura.core.workspace import WorkspaceManager
 from aura.storage.db import Storage
 
@@ -23,7 +23,6 @@ class AppState:
     process_supervisor: ProcessSupervisor = field(default_factory=ProcessSupervisor)
     model_manager: ModelManager | None = None
     usage_tracker: UsageTracker | None = None
-    project_memory: ProjectMemoryService | None = None
     agent_coordinator: Any = None
     controller: Any = None
 
@@ -39,11 +38,14 @@ class AppState:
             self.storage,
             budget_usd=cfg.ai.session_budget_usd,
         )
-        self.project_memory = ProjectMemoryService(self.storage)
-        from aura.integrations.mcp_client import MCPManager
-
-        self.mcp_manager = MCPManager()
-        self._auto_configure_ollama(cfg)
+        # Ollama discovery is a network probe with a multi-second timeout;
+        # run it off the startup path so the window can paint first.
+        threading.Thread(
+            target=self._auto_configure_ollama,
+            args=(cfg,),
+            daemon=True,
+            name="ollama-autoconfig",
+        ).start()
 
     def _auto_configure_ollama(self, cfg) -> None:
         """Use an installed local Ollama model when config still points to a missing default."""
@@ -73,9 +75,3 @@ class AppState:
         cfg.ai.model_path = suggested
         self.config_service.save()
 
-    def refresh_project_memory(self) -> int:
-        """Scan the open project and store its facts. Returns the fact count."""
-        if self.project_memory is None or self.workspace.root is None:
-            return 0
-        result = self.project_memory.refresh(self.workspace.root)
-        return len(result.facts)

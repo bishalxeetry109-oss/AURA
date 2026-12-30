@@ -1,6 +1,8 @@
 """Workspace lifecycle: roots, file watching, LSP supervision, repo rules."""
 from __future__ import annotations
 
+import threading
+from collections import deque
 from pathlib import Path
 
 from aura.core.state import AppState
@@ -9,6 +11,7 @@ from aura.ui.qt import QFileSystemWatcher, QObject, QTimer, Signal
 
 _WATCH_MAX_DIRS = 800
 _WATCH_MAX_FILES = 2500
+_WATCH_ADD_BATCH = 120
 
 
 class _WorkspaceWatcher(QObject):
@@ -19,6 +22,7 @@ class _WorkspaceWatcher(QObject):
     """
 
     files_changed = Signal(list)
+    _tree_scanned = Signal(int, object)
 
     def __init__(self, parent: QObject | None = None, *, debounce_ms: int = 400) -> None:
         super().__init__(parent)
@@ -28,6 +32,9 @@ class _WorkspaceWatcher(QObject):
         self._root: Path | None = None
         self._pending: set[str] = set()
         self._pending_rescan = False
+        self._pending_paths: deque[str] = deque()
+        self._scan_generation = 0
+        self._tree_scanned.connect(self._on_tree_scanned)
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setInterval(debounce_ms)
@@ -39,12 +46,22 @@ class _WorkspaceWatcher(QObject):
         if not base.is_dir():
             return
         self._root = base
-        self._add_tree(base)
+        self._prime_root(base)
+        self._scan_generation += 1
+        generation = self._scan_generation
+        threading.Thread(
+            target=self._scan_tree,
+            args=(base, generation),
+            name="kali-watcher-scan",
+            daemon=True,
+        ).start()
 
     def stop(self) -> None:
         self._timer.stop()
         self._pending.clear()
+        self._pending_paths.clear()
         self._pending_rescan = False
+        self._scan_generation += 1
         watched = self._fs.files() + self._fs.directories()
         if watched:
             self._fs.removePaths(watched)
@@ -59,7 +76,25 @@ class _WorkspaceWatcher(QObject):
             and not _is_secret(path.name)
         )
 
-    def _add_tree(self, base: Path) -> None:
+    def _prime_root(self, base: Path) -> None:
+        from aura.core.project_index import IGNORE_DIRS
+
+        paths = [str(base)]
+        try:
+            for entry in base.iterdir():
+                try:
+                    if entry.is_dir():
+                        if entry.name not in IGNORE_DIRS:
+                            paths.append(str(entry))
+                    elif self._indexable(entry):
+                        paths.append(str(entry))
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        self._fs.addPaths(paths)
+
+    def _collect_tree(self, base: Path) -> list[str]:
         from aura.core.project_index import IGNORE_DIRS
 
         dirs: list[Path] = []
@@ -78,9 +113,32 @@ class _WorkspaceWatcher(QObject):
                         stack.append(entry)
                 elif len(files) < _WATCH_MAX_FILES and self._indexable(entry):
                     files.append(entry)
-        paths = [str(p) for p in dirs] + [str(p) for p in files]
-        if paths:
-            self._fs.addPaths(paths)
+        return [str(p) for p in dirs] + [str(p) for p in files]
+
+    def _scan_tree(self, base: Path, generation: int) -> None:
+        paths = self._collect_tree(base)
+        try:
+            self._tree_scanned.emit(generation, paths)
+        except RuntimeError:
+            return
+
+    def _on_tree_scanned(self, generation: int, paths) -> None:
+        if generation != self._scan_generation or self._root is None:
+            return
+        self._pending_paths.extend(paths or [])
+        self._drain_watch_paths()
+
+    def _drain_watch_paths(self) -> None:
+        batch: list[str] = []
+        while self._pending_paths and len(batch) < _WATCH_ADD_BATCH:
+            batch.append(self._pending_paths.popleft())
+        if batch:
+            watched = set(self._fs.directories()) | set(self._fs.files())
+            fresh = [p for p in batch if p not in watched]
+            if fresh:
+                self._fs.addPaths(fresh)
+        if self._pending_paths:
+            QTimer.singleShot(0, self._drain_watch_paths)
 
     def _on_directory_changed(self, path: str) -> None:
         self._pending_rescan = True
@@ -88,9 +146,12 @@ class _WorkspaceWatcher(QObject):
         changed = Path(path)
         if self._root is not None and changed.is_dir():
             try:
+                watched = set(self._fs.directories()) | set(self._fs.files())
                 for child in changed.iterdir():
-                    if child.is_dir() and str(child) not in self._fs.directories():
-                        self._add_tree(child)
+                    if child.is_dir() and str(child) not in watched:
+                        fresh = [p for p in self._collect_tree(child) if p not in watched]
+                        if fresh:
+                            self._fs.addPaths(fresh)
                         break
             except OSError:
                 pass
@@ -126,7 +187,6 @@ class WorkspaceService(QObject):
 
     workspace_opened = Signal(str)
     files_changed = Signal(list)
-    repo_rules_generated = Signal(str)
 
     def __init__(
         self,
@@ -225,33 +285,6 @@ class WorkspaceService(QObject):
             return list(supervisor.diagnostics(limit=limit))
         except Exception:
             return []
-
-    def generate_repo_rules(self, root) -> None:
-        try:
-            from aura.core import repo_rules
-
-            if not bool(getattr(self.state.config_service.config.ai, "repo_rules_autogen", True)):
-                return
-            needs_rules = not repo_rules.has_agent_rules(root)
-            needs_agents = not repo_rules.has_agent_templates(root)
-            if not (needs_rules or needs_agents):
-                return
-        except Exception:
-            return
-
-        def _run(_task=None) -> None:
-            try:
-                written = repo_rules.ensure_repo_rules(root) if needs_rules else []
-                written += repo_rules.ensure_agent_templates(root) if needs_agents else []
-            except Exception:
-                return
-            if written:
-                names = ", ".join(str(p.relative_to(root)) for p in written)
-                self.repo_rules_generated.emit(
-                    f"Generated agent rules for {root.name}: {names}"
-                )
-
-        self.tasks.submit("repo-rules", _run, kind="repo-rules")
 
     def shutdown(self) -> None:
         self.stop_watching()

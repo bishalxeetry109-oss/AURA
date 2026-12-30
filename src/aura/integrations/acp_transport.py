@@ -11,6 +11,8 @@ from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from typing import Any
 
+from aura.integrations.acp_protocol import valid_rpc_id
+
 
 class ACPTransportError(RuntimeError):
     """Base error for a failed ACP transport."""
@@ -279,10 +281,10 @@ class ACPTransport:
                 raise ACPProtocolError("ACP message has an invalid method")
             if "params" in message and not isinstance(message["params"], dict):
                 raise ACPProtocolError("ACP message params must be an object")
-            if has_id and not self._valid_id(message["id"]):
+            if has_id and not valid_rpc_id(message["id"]):
                 raise ACPProtocolError("ACP server request has an invalid ID")
         elif has_id:
-            if not self._valid_id(message["id"]):
+            if not valid_rpc_id(message["id"]):
                 raise ACPProtocolError("ACP response has an invalid ID")
             has_result = "result" in message
             has_error = "error" in message

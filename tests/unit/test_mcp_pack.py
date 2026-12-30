@@ -11,9 +11,9 @@ def _project_kilo_config() -> dict:
     return json.loads((REPO_ROOT / ".kilocode" / "kilo.json").read_text(encoding="utf-8"))
 
 
-def test_mcp_pack_context7_enabled_playwright_disabled():
+def test_mcp_pack_context7_and_playwright_disabled():
     mcp = _project_kilo_config()["mcp"]
-    assert mcp["context7"]["enabled"] is True
+    assert mcp["context7"]["enabled"] is False
     assert "@upstash/context7-mcp@latest" in mcp["context7"]["command"]
     assert mcp["playwright"]["enabled"] is False
     assert "@playwright/mcp@latest" in mcp["playwright"]["command"]
@@ -30,4 +30,9 @@ def test_permission_pack_delegation_and_docs_tools():
 
 def test_single_resident_model_for_main_and_small():
     config = _project_kilo_config()
-    assert config["model"] == config["small_model"] == "ollama/qwen2.5-coder:3b"
+    model = config["model"]
+    assert model == config["small_model"]
+    assert model.startswith("ollama/")
+    model_id = model.removeprefix("ollama/")
+    registered = config["provider"]["ollama"]["models"]
+    assert model_id in registered

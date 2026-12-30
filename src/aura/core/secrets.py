@@ -6,18 +6,38 @@ macOS Keychain, Linux Secret Service).
 """
 from __future__ import annotations
 
+import importlib.util
 import logging
 from typing import Any
 
-try:
-    import keyring
-    from keyring.errors import KeyringError, KeyringLocked
-    KEYRING_AVAILABLE = True
-except ImportError:
-    KEYRING_AVAILABLE = False
-    keyring = None  # type: ignore
+# Importing keyring pulls in its backend discovery (~1 s on Windows), so only
+# probe for it at import time and load the module on first credential access.
+KEYRING_AVAILABLE = importlib.util.find_spec("keyring") is not None
+keyring = None  # type: ignore[assignment]
+_KEYRING_ERRORS: tuple[type[BaseException], ...] = (Exception,)
+_keyring_loaded = False
 
 logger = logging.getLogger(__name__)
+
+
+def _load_keyring() -> bool:
+    """Import keyring on first use; returns False when it is unusable."""
+    global keyring, _KEYRING_ERRORS, _keyring_loaded, KEYRING_AVAILABLE
+    if _keyring_loaded:
+        return keyring is not None
+    _keyring_loaded = True
+    try:
+        import keyring as _keyring_module
+        from keyring.errors import KeyringError, KeyringLocked
+
+        keyring = _keyring_module
+        _KEYRING_ERRORS = (KeyringError, KeyringLocked)
+        KEYRING_AVAILABLE = True
+        return True
+    except Exception:
+        keyring = None
+        KEYRING_AVAILABLE = False
+        return False
 
 
 class SecretStore:
@@ -54,7 +74,8 @@ class SecretStore:
         Returns:
             True if stored successfully, False otherwise
         """
-        if not KEYRING_AVAILABLE:
+        if not KEYRING_AVAILABLE or not _load_keyring():
+            self._is_secure = False
             logger.warning("Cannot securely store credential - keyring not available")
             return False
 
@@ -62,7 +83,7 @@ class SecretStore:
             username = self._get_username(provider)
             keyring.set_password(self.SERVICE_NAME, username, key)
             return True
-        except (KeyringError, KeyringLocked) as e:
+        except _KEYRING_ERRORS as e:
             logger.error(f"Failed to store credential for {provider}: {e}")
             return False
         except Exception as e:
@@ -78,14 +99,15 @@ class SecretStore:
         Returns:
             The credential if found, None otherwise
         """
-        if not KEYRING_AVAILABLE:
+        if not KEYRING_AVAILABLE or not _load_keyring():
+            self._is_secure = False
             return None
 
         try:
             username = self._get_username(provider)
             password = keyring.get_password(self.SERVICE_NAME, username)
             return password
-        except (KeyringError, KeyringLocked) as e:
+        except _KEYRING_ERRORS as e:
             logger.error(f"Failed to retrieve credential for {provider}: {e}")
             return None
         except Exception as e:
@@ -101,14 +123,15 @@ class SecretStore:
         Returns:
             True if deleted successfully, False otherwise
         """
-        if not KEYRING_AVAILABLE:
+        if not KEYRING_AVAILABLE or not _load_keyring():
+            self._is_secure = False
             return False
 
         try:
             username = self._get_username(provider)
             keyring.delete_password(self.SERVICE_NAME, username)
             return True
-        except (KeyringError, KeyringLocked) as e:
+        except _KEYRING_ERRORS as e:
             logger.error(f"Failed to delete credential for {provider}: {e}")
             return False
         except Exception as e:
@@ -126,7 +149,8 @@ class SecretStore:
         Returns:
             List of provider names
         """
-        if not KEYRING_AVAILABLE:
+        if not KEYRING_AVAILABLE or not _load_keyring():
+            self._is_secure = False
             return []
 
         try:

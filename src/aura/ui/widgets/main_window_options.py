@@ -83,50 +83,7 @@ class MainWindowOptionsMixin:
         self.statusBar().showMessage(state, 3000)
 
     def _refresh_extensions(self) -> None:
-        self.extensions_view.refresh_from_manager(self._workspace_mcp_manager())
-
-    def _workspace_mcp_manager(self):
-        from aura.integrations.mcp_client import mcp_manager_for_workspace
-
-        return mcp_manager_for_workspace(
-            self.state.workspace.root, getattr(self.state, "mcp_manager", None)
-        )
-
-    def _on_extension_install(self, extension_id: str) -> None:
-        """Install a curated marketplace MCP server into the manager config."""
-        from aura.core.extension_catalog import build_server_config, catalog_entry
-
-        entry = catalog_entry(extension_id)
-        if entry is None:
-            return
-        manager = self._workspace_mcp_manager()
-        if manager is None:
-            self.statusBar().showMessage("MCP manager is unavailable", 3000)
-            return
-        root = str(self.state.workspace.root) if self.state.workspace.root else ""
-        if entry.needs_workspace and not root:
-            self.statusBar().showMessage(f"{entry.name} needs an open folder", 3500)
-            return
-        try:
-            manager.add_server(build_server_config(entry, root))
-        except Exception as exc:
-            self.statusBar().showMessage(f"Could not install {entry.name}: {exc}", 4000)
-            return
-        self._refresh_extensions()
-        self.notify("Extension installed", f"{entry.name} MCP server added", "success", 3000)
-
-    def _on_extension_toggled(self, name: str, enabled: bool) -> None:
-        manager = self._workspace_mcp_manager()
-        if manager is None:
-            return
-        try:
-            manager.set_enabled(name, enabled)
-        except Exception as exc:
-            self.statusBar().showMessage(f"Could not update extension: {exc}", 4000)
-            return
-        self._refresh_extensions()
-        state = "enabled" if enabled else "disabled"
-        self.notify("Extension updated", f"{name} {state}", "success", 2500)
+        self.extensions_view.refresh_from_manager()
 
     def _set_auto_save(self, enabled: bool) -> None:
         enabled = bool(enabled)

@@ -39,6 +39,8 @@ from aura.ui.qt import (
     QWidget,
     Signal,
 )
+from aura.ui.theme.paint_utils import aurora as _aurora
+from aura.ui.theme.paint_utils import is_light as _is_light
 from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
 from aura.ui.widgets.ambient_backdrop import paint_ambient
 from aura.ui.widgets.file_icons import file_icon, ui_icon
@@ -56,20 +58,7 @@ _SHARDS: tuple[tuple[float, float, float, float, float, int], ...] = (
     (0.91, 0.16, 22.0, 24.0, 1.3, 1),
     (0.12, 0.82, 18.0, 38.0, 2.4, 2),
     (0.88, 0.78, 34.0, -30.0, 3.1, 1),
-    (0.78, 0.08, 14.0, 12.0, 4.2, 2),
-    (0.22, 0.06, 12.0, -20.0, 5.0, 0),
 )
-
-
-def _is_light(tokens: dict) -> bool:
-    return QColor(str(tokens.get("bg") or "#121316")).lightness() > 128
-
-
-def _aurora(tokens: dict) -> tuple[str, str, str]:
-    colors = tokens.get("aurora")
-    if isinstance(colors, (list, tuple)) and len(colors) >= 3:
-        return (str(colors[0]), str(colors[1]), str(colors[2]))
-    return ("#4d6bff", "#8b5cf6", "#22d3ee")
 
 
 def _specular_scale(tokens: dict | None) -> float:
@@ -88,7 +77,6 @@ class AuroraOrb(QWidget):
     def __init__(self, tokens: dict | None = None, diameter: int = 132, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._tokens = dict(tokens or DEFAULT_TOKENS)
-        self._diameter = diameter
         self._phase = 0.0
         self._animated = True
         self._parallax = (0.0, 0.0)

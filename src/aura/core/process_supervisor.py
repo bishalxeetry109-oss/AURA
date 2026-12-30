@@ -105,20 +105,6 @@ class ProcessSupervisor:
         except (ValueError, OSError):
             return False
 
-    def write_eof(self, session_id: str) -> bool:
-        """Close a running process's stdin (send EOF).
-
-        Returns False if the session doesn't exist or is finished.
-        """
-        session = self.get(session_id)
-        if session is None or session.finished_at is not None:
-            return False
-        try:
-            session._stdin_queue.put_nowait(None)
-            return True
-        except (ValueError, OSError):
-            return False
-
     def _run(
         self,
         session: ProcessSession,

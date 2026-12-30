@@ -92,13 +92,13 @@ class PythonDebugSession(QObject):
         env.insert("AURA_DEBUG_ROOTS", json.dumps(root_paths))
         env.insert("AURA_DEBUG_PAUSE_EXCEPTIONS", "1" if self._pause_on_exceptions else "0")
         env.insert("PYTHONUNBUFFERED", "1")
-        src_root = str(Path(__file__).resolve().parents[2])
+        src_root = str(Path(__file__).absolute().parents[2])
         existing = env.value("PYTHONPATH", "")
         env.insert("PYTHONPATH", src_root + (os.pathsep + existing if existing else ""))
         self._process.setProcessEnvironment(env)
         self._process.setWorkingDirectory(str(Path(script_path).parent))
         if runtime == "node":
-            bridge = Path(__file__).resolve().parents[1] / "core" / "node_debug_bridge.js"
+            bridge = Path(__file__).absolute().parents[1] / "core" / "node_debug_bridge.js"
             self._process.setProgram(shutil.which("node") or "node")
             self._process.setArguments([str(bridge), script_path])
         else:

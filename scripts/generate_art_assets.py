@@ -7,6 +7,7 @@ splash emblem without shipping third-party images or needing an image service:
 * ``aurora-room-light.jpg`` — pearl frosted room with pastel caustic ribbons
 * ``crystal-orb.png``       — transparent glass sphere with an aurora plasma core
 * ``crystal-prism.png``     — transparent faceted crystal emblem
+* ``kali-icon.png/.ico``    — the KALI prism-K mark, with an optical 16 px layer
 
 Run ``python scripts/generate_art_assets.py`` to rebuild every asset in
 ``src/aura/ui/assets/images``. Output is deterministic (fixed seeds).
@@ -23,7 +24,8 @@ from PIL import Image, ImageDraw, ImageFilter
 ROOT = Path(__file__).resolve().parent.parent
 OUT_DIR = ROOT / "src" / "aura" / "ui" / "assets" / "images"
 
-DARK_BASE = np.array([7.0, 9.0, 20.0])
+_QT_APP = None
+
 VIOLET = np.array([139.0, 92.0, 246.0])
 BLUE = np.array([77.0, 107.0, 255.0])
 CYAN = np.array([34.0, 211.0, 238.0])
@@ -416,31 +418,43 @@ def render_crystal_prism(size: int = 512) -> Image.Image:
 
 
 def render_app_icon(size: int = 256) -> Image.Image:
-    """Rounded-square app icon: aurora ground with the crystal prism."""
-    ss = size * 2
-    ys, xs = np.mgrid[0:ss, 0:ss].astype(np.float32)
-    nx = xs / max(1, ss - 1)
-    ny = ys / max(1, ss - 1)
-    t = np.clip(nx * 0.45 + ny * 0.55, 0.0, 1.0)
-    top = np.array([11.0, 16.0, 36.0], dtype=np.float32)
-    bottom = np.array([54.0, 40.0, 134.0], dtype=np.float32)
-    bg = top[None, None, :] * (1.0 - t[..., None]) + bottom[None, None, :] * t[..., None]
-    _additive_blob(bg, 0.24, 0.20, 0.42, VIOLET.astype(np.float32), 0.85)
-    _additive_blob(bg, 0.82, 0.78, 0.46, CYAN.astype(np.float32), 0.55)
-    _additive_blob(bg, 0.62, 0.10, 0.30, MAGENTA.astype(np.float32), 0.45)
-    bg += np.random.default_rng(31).normal(0.0, 1.4, bg.shape).astype(np.float32)
-    img = Image.fromarray(np.clip(bg, 0.0, 255.0).astype(np.uint8), "RGB").convert("RGBA")
-    mask = Image.new("L", (ss, ss), 0)
-    ImageDraw.Draw(mask).rounded_rectangle([0, 0, ss - 1, ss - 1], radius=int(ss * 0.225), fill=255)
-    img.putalpha(mask)
-    prism = render_crystal_prism(int(ss * 0.80))
-    img.alpha_composite(prism, ((ss - prism.width) // 2, (ss - prism.height) // 2))
-    ring = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
-    ImageDraw.Draw(ring).rounded_rectangle(
-        [1, 1, ss - 2, ss - 2], radius=int(ss * 0.225), outline=(255, 255, 255, 110), width=max(2, ss // 128)
-    )
-    img = Image.alpha_composite(img, ring)
-    return img.resize((size, size), Image.LANCZOS)
+    """App icon rendered from the KALI prism-K mark at an exact pixel size.
+
+    Sizes below the mark's compact limit (16 and 20 px) use the optical
+    variant without the orbit ring, so the taskbar slot stays legible.
+    """
+    import os
+    import sys
+    import tempfile
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    src = str(ROOT / "src")
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    from aura.ui.qt import QApplication, QImage, QPainter, QRectF, Qt
+    from aura.ui.widgets.kali_mark import paint_kali_mark
+
+    global _QT_APP
+    if QApplication.instance() is None:
+        _QT_APP = QApplication([])
+    image = QImage(int(size), int(size), QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    paint_kali_mark(painter, QRectF(0, 0, size, size))
+    painter.end()
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as handle:
+        temp_path = handle.name
+    try:
+        image.save(temp_path)
+        with Image.open(temp_path) as opened:
+            return opened.convert("RGBA").copy()
+    finally:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
 
 
 def main() -> None:
@@ -454,8 +468,9 @@ def main() -> None:
     render_crystal_prism(512).save(OUT_DIR / "crystal-prism.png", optimize=True)
     icon = render_app_icon(256)
     icon.save(OUT_DIR / "kali-icon.png", optimize=True)
-    ico_sizes = [(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
-    icon.save(OUT_DIR / "kali-icon.ico", sizes=ico_sizes)
+    ico_sizes = (16, 24, 32, 48, 64, 128, 256)
+    layers = [render_app_icon(mark_size) for mark_size in ico_sizes]
+    icon.save(OUT_DIR / "kali-icon.ico", format="ICO", append_images=layers[:-1])
     names += ["crystal-orb.png", "crystal-prism.png", "kali-icon.png", "kali-icon.ico"]
     for name in names:
         path = OUT_DIR / name

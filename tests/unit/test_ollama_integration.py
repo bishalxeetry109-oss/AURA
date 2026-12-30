@@ -10,23 +10,6 @@ from aura.integrations.kilo_config import KiloConfigManager
 from aura.integrations.ollama_runtime import OllamaRuntimeManager
 
 
-class FakeResp:
-    def __init__(self, payload):
-        self._payload = json.dumps(payload).encode("utf-8")
-
-    def read(self):
-        return self._payload
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        return False
-
-    def __iter__(self):
-        return iter([])
-
-
 def test_ollama_status_detects_api_and_models(monkeypatch, tmp_path: Path) -> None:
     mgr = OllamaRuntimeManager(base_url="http://127.0.0.1:11434", state_path=tmp_path / "ollama.json")
     monkeypatch.setattr(mgr, "detect_executable", lambda: "C:/ollama.exe")

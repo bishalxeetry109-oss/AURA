@@ -17,90 +17,6 @@ class MainWindowEditorContextMixin:
             return None
         return getattr(panel, "_kilo_acp_client", None)
 
-    def _ide_context_state_for_mcp(self) -> dict:
-        """Read-only IDE state for the context server's editor/diagnostics tools (G-08)."""
-        root = self.state.workspace.root
-        if root is None:
-            return {}
-        try:
-            root_path = Path(root).resolve()
-        except OSError:
-            return {}
-        open_editors: list[dict] = []
-        diagnostics: list[dict] = []
-        for group in self._editor_groups():
-            try:
-                paths = group.open_paths()
-            except Exception:
-                continue
-            try:
-                current = group.current_editor()
-            except Exception:
-                current = None
-            for path in paths:
-                editor = group.editor_for_path(path)
-                if editor is None:
-                    continue
-                try:
-                    rel = Path(path).resolve().relative_to(root_path).as_posix()
-                except (OSError, ValueError):
-                    continue
-                cursor = {}
-                get_cursor = getattr(editor, "get_cursor_position", None)
-                if callable(get_cursor):
-                    try:
-                        cursor = get_cursor() or {}
-                    except Exception:
-                        cursor = {}
-                is_dirty = getattr(editor, "is_dirty", None)
-                try:
-                    dirty = bool(is_dirty()) if callable(is_dirty) else False
-                except Exception:
-                    dirty = False
-                open_editors.append(
-                    {
-                        "path": rel,
-                        "active": editor is current,
-                        "dirty": dirty,
-                        "line": int(cursor.get("line", 1) or 1),
-                        "column": int(cursor.get("column", 1) or 1),
-                    }
-                )
-            diag_fn = getattr(group, "workspace_diagnostics", None)
-            if callable(diag_fn):
-                try:
-                    rows = diag_fn(limit=80) or []
-                except Exception:
-                    rows = []
-                for row in rows:
-                    if not isinstance(row, dict):
-                        continue
-                    try:
-                        rel = (
-                            Path(str(row.get("path") or ""))
-                            .resolve()
-                            .relative_to(root_path)
-                            .as_posix()
-                        )
-                    except (OSError, ValueError):
-                        continue
-                    diagnostics.append(
-                        {
-                            "path": rel,
-                            "line": row.get("line", 1),
-                            "column": row.get("column", 1),
-                            "severity": row.get("severity", 3),
-                            "message": str(row.get("message") or "")[:300],
-                            "source": str(row.get("source") or ""),
-                        }
-                    )
-        test_results = getattr(self.chat_panel, "_last_verify_result", None)
-        return {
-            "open_editors": open_editors[:50],
-            "diagnostics": diagnostics[:80],
-            "test_results": test_results if isinstance(test_results, dict) else None,
-        }
-
     def _attachment_fresh_text(self, source: str) -> str | None:
         """Latest text for an attached file source: live buffer first, else disk."""
         if not source:
@@ -124,37 +40,6 @@ class MainWindowEditorContextMixin:
             return path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             return None
-
-    def _dirty_editor_buffers(self) -> dict[str, str]:
-        """Unsaved editor buffers as {workspace-relative path: text} (G-06)."""
-        root = self.state.workspace.root
-        if root is None:
-            return {}
-        try:
-            root_path = Path(root).resolve()
-        except OSError:
-            return {}
-        from aura.core.unsaved_overlay import MAX_OVERLAY_FILE_CHARS
-
-        buffers: dict[str, str] = {}
-        for group in self._editor_groups():
-            try:
-                paths = group.open_paths()
-            except Exception:
-                continue
-            for path in paths:
-                editor = group.editor_for_path(path)
-                is_dirty = getattr(editor, "is_dirty", None)
-                if editor is None or not callable(is_dirty) or not is_dirty():
-                    continue
-                try:
-                    rel = Path(path).resolve().relative_to(root_path).as_posix()
-                except (OSError, ValueError):
-                    continue
-                text = editor.text() if hasattr(editor, "text") else ""
-                if isinstance(text, str) and text:
-                    buffers[rel] = text[:MAX_OVERLAY_FILE_CHARS]
-        return buffers
 
     def _chat_editor_context_block(self) -> str:
         """Compact live-editor block attached to chat prompts (G-05)."""

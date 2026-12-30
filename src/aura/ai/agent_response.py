@@ -229,28 +229,3 @@ def validate_tool_call_arguments(call: Any, schema: Any) -> tuple[bool, str]:
     if missing:
         return False, "missing required argument(s): " + ", ".join(missing)
     return True, ""
-
-
-def validate_tool_call_payload(payload: Any) -> tuple[bool, str]:
-    """Validate an ACP tool-call payload before anything acts on it."""
-    if not isinstance(payload, dict):
-        return False, "tool call payload is not an object"
-    name = payload.get("name", payload.get("title", ""))
-    if not isinstance(name, str) or not name.strip():
-        return False, "tool call name is missing"
-    arguments = payload.get("arguments", payload.get("raw_input"))
-    if arguments is not None and not isinstance(arguments, (dict, str)):
-        return False, "tool call arguments must be an object or JSON string"
-    if isinstance(arguments, str):
-        try:
-            parsed = json.loads(arguments)
-        except json.JSONDecodeError:
-            return False, "tool call arguments are not valid JSON"
-        if not isinstance(parsed, dict):
-            return False, "tool call arguments must be a JSON object"
-    return True, ""
-
-
-def response_ok(text: str) -> bool:
-    """True when the assistant text can be shown as a real answer."""
-    return not any(issue.kind != ISSUE_TRUNCATED_TOOL_CALL for issue in inspect_assistant_response(text))

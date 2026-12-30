@@ -2,6 +2,7 @@
 """Base Qt stylesheet builder shared by every KALI theme."""
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
 
 from aura.ui.theme.chat_qss import chat_qss
@@ -26,10 +27,17 @@ from aura.ui.theme.qss.sidebar3d import sidebar_qss
 from aura.ui.theme.qss.sidebar_suite import sidebar_suite_qss
 from aura.ui.theme.qss.status import _status_button_qss
 from aura.ui.theme.qss.typography import apply_type_scale
+from aura.ui.theme.qss.workbench import workbench_qss
 
 
 def build_qss(theme: str = "dark", *, glass: bool = True, accent: str = "", density: str = "comfortable") -> str:
     """Build the application stylesheet for a concrete theme name."""
+    return _build_qss_cached(theme, bool(glass), str(accent or ""), str(density or "comfortable"))
+
+
+@lru_cache(maxsize=64)
+def _build_qss_cached(theme: str, glass: bool, accent: str, density: str) -> str:
+    """Memoised builder: the stylesheet is ~300 kB, so keep recent themes warm."""
     t = with_accent(PALETTES.get(theme, DARK), accent)
     is_cyber = theme == "cyber"
     is_light = theme in LIGHT_THEMES
@@ -53,7 +61,7 @@ def build_qss(theme: str = "dark", *, glass: bool = True, accent: str = "", dens
     warning_border = t.get("warning_border", t["warning"])
     error_border = t.get("error_border", t["error"])
     chat_tool_border = t.get("chat_tool_border", border_subtle)
-    icons_dir = (Path(__file__).resolve().parents[2] / "assets" / "icons").as_posix()
+    icons_dir = (Path(__file__).absolute().parents[2] / "assets" / "icons").as_posix()
 
     # Pre-compute _rgba values for use in f-string
     error_45 = _rgba(t["error"], 0.45)
@@ -4102,5 +4110,5 @@ QLabel#keybindingsCaptureLabel {{
     font-size: 8.5pt;
 }}
 {cyber_extra}
-""" + _clean_lightweight_qss(theme, t) + chat_qss(theme, t) + _status_button_qss(t) + page_shell_qss(t) + (glass_qss(theme, t) if glass else "") + component_qss(t) + (sidebar_qss(theme, t) if glass else "") + (depth_qss(theme, t) if glass else "") + main_section_qss(theme, t) + (compact_qss(t) if density == "compact" else "") + sidebar_suite_qss(theme, t) + review_surface_qss(theme, t) + panel_views_qss(theme, t) + notifications_qss(theme, t) + auxiliary_surfaces_qss(theme, t) + settings_pages_qss(theme, t) + agent_cards_qss(theme, t) + chat_v2_qss(theme, t)
+""" + _clean_lightweight_qss(theme, t) + chat_qss(theme, t) + _status_button_qss(t) + page_shell_qss(t) + (glass_qss(theme, t) if glass else "") + component_qss(t) + (sidebar_qss(theme, t) if glass else "") + (depth_qss(theme, t) if glass else "") + main_section_qss(theme, t) + (compact_qss(t) if density == "compact" else "") + sidebar_suite_qss(theme, t) + review_surface_qss(theme, t) + panel_views_qss(theme, t) + notifications_qss(theme, t) + auxiliary_surfaces_qss(theme, t) + settings_pages_qss(theme, t) + agent_cards_qss(theme, t) + chat_v2_qss(theme, t) + workbench_qss(theme, t, density)
     return apply_type_scale(qss)

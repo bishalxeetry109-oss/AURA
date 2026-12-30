@@ -106,9 +106,12 @@ class GitAdapter:
             return False
 
     def status(self) -> GitStatus:
-        if not self.is_repo():
+        try:
+            proc = self._run(["status", "--porcelain=v1", "--branch"], check=False)
+        except GitError:
             return GitStatus(branch="(not a git repository)")
-        proc = self._run(["status", "--porcelain=v1", "--branch"])
+        if proc.returncode != 0:
+            return GitStatus(branch="(not a git repository)")
         out = GitStatus()
         for line in proc.stdout.splitlines():
             if line.startswith("## "):
@@ -209,12 +212,6 @@ class GitAdapter:
             if name not in remote:
                 remote.append(name)
         return {"current": current, "local": local, "remote": remote}
-
-    def diff_unstaged_for(self, path: str) -> str:
-        return self.diff(path, staged=False)
-
-    def diff_staged_for(self, path: str) -> str:
-        return self.diff(path, staged=True)
 
     def log(self, n: int = 25) -> list[dict[str, Any]]:
         fmt = "%H%x1f%an%x1f%ad%x1f%s%x1f%d"
@@ -350,10 +347,6 @@ class GitAdapter:
         proc = self._run(["remote"])
         return [r for r in proc.stdout.split() if r]
 
-    def remote_url(self, name: str) -> str:
-        proc = self._run(["remote", "get-url", name])
-        return proc.stdout.strip()
-
     def fetch(self, remote: str | None = None) -> None:
         self._ensure_repo()
         args = ["fetch"] if not remote else ["fetch", remote]
@@ -461,6 +454,3 @@ class GitAdapter:
             except GitError:
                 pass  # worktree is gone; an unmerged branch may remain by design
 
-    def prune_worktrees(self) -> None:
-        self._ensure_repo()
-        self._run(["worktree", "prune"])

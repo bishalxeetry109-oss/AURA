@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import time
 
+from aura.ui.motion import decorative_update
 from aura.ui.qt import (
     QColor,
     QPainter,
@@ -116,7 +117,8 @@ class DepthPreview(QWidget):
 
     def _tick(self) -> None:
         self._phase = time.monotonic() - self._started
-        self.update()
+        if decorative_update(self):
+            self.update()
 
     def sizeHint(self) -> QSize:  # noqa: N802 (Qt API)
         return QSize(260, 86)

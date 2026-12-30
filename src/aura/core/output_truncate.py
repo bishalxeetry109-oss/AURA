@@ -1,8 +1,7 @@
-"""Bounded tool-output truncation for model prompts.
+"""Bounded output truncation for model prompts.
 
 Keeps the head and tail of long logs (failures live at the tail) plus any
-line that looks like an error, so a 5-step agent loop never re-reads a
-multi-thousand-line pytest dump on every turn.
+line that looks like an error.
 """
 from __future__ import annotations
 

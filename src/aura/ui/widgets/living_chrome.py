@@ -39,6 +39,8 @@ from aura.ui.qt import (
     QWidget,
 )
 from aura.ui.theme.materials import DEFAULT_MATERIAL, motion_material_for
+from aura.ui.theme.paint_utils import aurora as _aurora
+from aura.ui.theme.paint_utils import is_light as _is_light
 from aura.ui.widgets.foreground_atmosphere import shaft_sprite
 
 _DEFAULT_AURORA = ("#4d6bff", "#8b5cf6", "#22d3ee")
@@ -47,19 +49,6 @@ SWEEP_PERIOD = 11.0  # seconds for one full pass of the top light
 SWEEP_SHARE = 0.36  # fraction of the period the specular band is on screen
 HAIRLINE_PERIOD = 7.5  # seconds for the travelling accent highlight
 BEACON_STATES = ("idle", "working", "error")
-
-
-def _aurora(tokens: dict | None) -> tuple[str, str, str]:
-    colors = (tokens or {}).get("aurora")
-    if isinstance(colors, (list, tuple)) and len(colors) >= 3:
-        return (str(colors[0]), str(colors[1]), str(colors[2]))
-    return _DEFAULT_AURORA
-
-
-def _is_light(tokens: dict | None) -> bool:
-    bg = str((tokens or {}).get("bg") or "#121316")
-    color = QColor(bg)
-    return color.isValid() and color.lightness() > 128
 
 
 def paint_chrome_sweep(

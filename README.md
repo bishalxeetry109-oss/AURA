@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/kali-wordmark-light.png">
+    <img alt="KALI IDE — Your AI. Your Code. Your Control." src="docs/assets/kali-wordmark-dark.png" width="520">
+  </picture>
+</p>
+
 # KALI IDE
 
 KALI is a local-first desktop IDE with an integrated coding agent. It combines a PySide6 workbench with a Kilo ACP agent runtime, read-only workspace tools, model-editable proposals, user-reviewed change sets, transactional apply/rollback, and project verification.
@@ -61,6 +68,7 @@ python -m pytest -m live
 - [Local setup and recovery](docs/local-setup-and-recovery.md)
 - [Coding-agent audit and completion plan](docs/coding-agent-full-audit-and-completion-plan-2026-12-27.md)
 - [Agent integration audit](docs/coding-agent-integration-audit-2026-12-27.md)
+- [Model routing, provider sync and benchmark](docs/model-routing-and-benchmark-2026-12-28.md)
 - [Design system quick reference](docs/design-system.md)
 
 ## Design system

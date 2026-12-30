@@ -24,10 +24,13 @@ from aura.ui.qt import (
     QListWidget,
     QListWidgetItem,
     QMenu,
+    QObject,
     QPlainTextEdit,
     QPushButton,
+    QRunnable,
     QSplitter,
     Qt,
+    QThreadPool,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -38,6 +41,29 @@ from aura.ui.widgets.depth_empty import DepthEmptyState
 from aura.ui.widgets.sidebar_3d import CompactRowDelegate
 
 _TaskRowDelegate = CompactRowDelegate
+
+
+class _TestDiscoverySignals(QObject):
+    done = Signal(str, object)
+
+
+class _TestDiscoveryWorker(QRunnable):
+    """Parses test files off the GUI thread so opening the tab stays responsive."""
+
+    def __init__(self, root: str) -> None:
+        super().__init__()
+        self.root = root
+        self.signals = _TestDiscoverySignals()
+
+    def run(self) -> None:  # noqa: D102 (QRunnable API)
+        try:
+            tests = discover_tests(self.root)
+        except Exception:
+            tests = []
+        try:
+            self.signals.done.emit(self.root, tests)
+        except RuntimeError:
+            pass
 
 
 class TasksPanel(QWidget):
@@ -54,6 +80,9 @@ class TasksPanel(QWidget):
         self._root = ""
         self._tasks: dict[str, ProjectTask] = {}
         self._tests: list[TestItem] = []
+        self._tests_dirty = False
+        self._tests_generation = 0
+        self._test_worker: _TestDiscoveryWorker | None = None
         self._current_run: TaskRun | None = None
         self._last_failed_targets: list[str] = []
         self._build_ui()
@@ -187,6 +216,8 @@ class TasksPanel(QWidget):
         self.tests_tree.clear()
         self._tasks.clear()
         self._tests = []
+        self._tests_dirty = bool(self._root)
+        self._tests_generation += 1
         if not self._root:
             self.status_label.setText("Open a workspace to discover tasks")
             self._sync_empty_states()
@@ -198,8 +229,42 @@ class TasksPanel(QWidget):
             item.setData(Qt.ItemDataRole.UserRole, task.id)
             item.setToolTip(f"{' '.join(task.argv())}\n{task.source}")
             self.tasks_list.addItem(item)
-        tests = discover_tests(self._root)
+        self._update_status(len(tasks))
+        self._sync_empty_states()
+        if self.isVisible():
+            self._ensure_tests_discovered(background=True)
+
+    def _ensure_tests_discovered(self, *, background: bool = False) -> None:
+        if not self._tests_dirty:
+            return
+        if not self._root:
+            self._tests_dirty = False
+            self._apply_tests([])
+            return
+        if background and self._test_worker is None:
+            generation = self._tests_generation
+            worker = _TestDiscoveryWorker(self._root)
+            worker.signals.done.connect(
+                lambda root, tests, gen=generation: self._on_tests_discovered(root, tests, gen)
+            )
+            self._test_worker = worker
+            QThreadPool.globalInstance().start(worker)
+            return
+        self._tests_dirty = False
+        self._apply_tests(discover_tests(self._root))
+
+    def _on_tests_discovered(self, root: str, tests, generation: int) -> None:
+        self._test_worker = None
+        if root != self._root or generation != self._tests_generation or not self._tests_dirty:
+            if self._tests_dirty and self.isVisible():
+                self._ensure_tests_discovered(background=True)
+            return
+        self._tests_dirty = False
+        self._apply_tests(list(tests or []))
+
+    def _apply_tests(self, tests: list[TestItem]) -> None:
         self._tests = tests
+        self.tests_tree.clear()
         by_file: dict[str, QTreeWidgetItem] = {}
         for test in tests:
             parent = by_file.get(test.path)
@@ -211,15 +276,26 @@ class TasksPanel(QWidget):
             child.setData(0, Qt.ItemDataRole.UserRole, test.node_id)
             child.setData(1, Qt.ItemDataRole.UserRole, test.line)
         self.tests_tree.expandAll()
-        self.status_label.setText(
-            f"{len(tasks)} task{'s' if len(tasks) != 1 else ''} · {len(tests)} test{'s' if len(tests) != 1 else ''}"
-        )
+        self._update_status()
         self._sync_empty_states()
+
+    def _update_status(self, task_count: int | None = None) -> None:
+        count = len(self._tasks) if task_count is None else task_count
+        label = f"{count} task{'s' if count != 1 else ''}"
+        if not self._tests_dirty:
+            tests = len(self._tests)
+            label += f" · {tests} test{'s' if tests != 1 else ''}"
+        self.status_label.setText(label)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._ensure_tests_discovered(background=True)
 
     def tasks(self) -> list[ProjectTask]:
         return list(self._tasks.values())
 
     def tests(self) -> list[TestItem]:
+        self._ensure_tests_discovered()
         return list(self._tests)
 
     # -- execution ------------------------------------------------------

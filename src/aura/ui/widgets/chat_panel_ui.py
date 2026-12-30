@@ -48,10 +48,8 @@ from aura.ui.widgets.chat_cards import (
     _MessageBubble,
     _plan_step_icon,
     _PlanCard,
-    _SubagentFanOutCard,
     _ToolActivityGroup,
     _ToolCard,
-    _VerificationGateCard,
     set_active_tokens,
 )
 from aura.ui.widgets.chat_composer import _TaskInput
@@ -72,11 +70,10 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/context", "Open workspace context inspector"),
     ("/new", "Start a fresh chat session"),
     ("/fork", "Fork the current chat session"),
-    ("/memory", "Show stored project facts (scan + learned)"),
-    ("/forget", "Forget learned facts: /forget [keyword]"),
-    ("/mcp", "Show MCP server/tool status, /mcp reload reconnects"),
-    ("/diagnostics", "Show and copy the agent diagnostics report"),
-    ("/enhance", "Rewrite the request for the prompt-enhancement model"),
+    ("/steer", "Interrupt and redirect the running agent: /steer <correction>"),
+    ("/undo", "Restore the newest checkpoint for this workspace"),
+    ("/stop", "Stop the running agent"),
+    ("/export", "Save the chat transcript: /export [path]"),
     ("/clear", "Clear messages in the current chat session"),
     ("/help", "Show slash command reference"),
 ]
@@ -183,10 +180,8 @@ class ChatPanelUIMixin:
         sidebar_layout.setSpacing(0)
 
         self._sidebar_view = "chats"
-        self._pre_plan_view = "chats"
         # The shell owns the Explorer panel in its left dock, so the agent
         # rail never reparents or duplicates it. Files/Search/Git live there.
-        self._explorer_page = None
         if self._explorer_panel is not None:
             # The shell's explorer dock carries the sidebar views; keep its
             # segmented view switcher visible so every sidebar view shares
@@ -347,33 +342,6 @@ class ChatPanelUIMixin:
             "Wrap prompts with an orient/implement/verify loop and force the "
             "auto-verify gate on. Pair with Auto-approve for fully hands-free runs."
         )
-        self._action_worktree_session = self._agent_menu.addAction(
-            "New worktree agent session…"
-        )
-        self._action_worktree_session.setToolTip(
-            "Create an isolated git worktree under .worktrees/ and open it as "
-            "the workspace, so a second agent run gets its own checkout."
-        )
-        self._action_worktree_session.triggered.connect(self._new_worktree_agent_session)
-        self._action_bg_worktree = self._agent_menu.addAction(
-            "Run prompt in isolated background worktree"
-        )
-        self._action_bg_worktree.setToolTip(
-            "Run the composer text as a parallel background agent inside a "
-            "new isolated git worktree branch — no file conflicts with the "
-            "main checkout or other agents."
-        )
-        self._action_bg_worktree.triggered.connect(
-            lambda _checked=False: self._run_prompt_in_background(isolated=True)
-        )
-        self._action_bg_stop_all = self._agent_menu.addAction(
-            "Stop all background agents"
-        )
-        self._action_bg_stop_all.setToolTip(
-            "Cancel every running background agent and its verify step."
-        )
-        self._action_bg_stop_all.triggered.connect(self._stop_all_bg_agents)
-
         # Kilo session section
         self._agent_menu.addSeparator()
         self._kilo_session_header = self._agent_menu.addAction("── Kilo Sessions ──")
@@ -438,28 +406,7 @@ class ChatPanelUIMixin:
         self.runtime_model_combo.currentIndexChanged.connect(self._on_runtime_model_changed)
         tbl.addWidget(self.runtime_model_combo)
 
-        # Per-role model routing: select which configured role model Kilo uses.
-        self.role_combo = QComboBox()
-        self.role_combo.setObjectName("kali-pill-combo")
-        self.role_combo.setToolTip("Model role for this conversation")
-        self.role_combo.setMinimumWidth(110)
-        self.role_combo.setMaximumWidth(170)
-        self.role_combo.currentIndexChanged.connect(self._on_role_changed)
-        tbl.addWidget(self.role_combo)
-        self._role_models: dict[str, str] = {}  # role label -> model id
-        self._active_role: str = ""
-
-        # Compatibility chip — reflects stored verification records only.
-        self.model_compat_chip = QLabel("")
-        self.model_compat_chip.setObjectName("kali-chip-3d")
-        self.model_compat_chip.setVisible(False)
-        tbl.addWidget(self.model_compat_chip)
-        self.runtime_model_combo.currentIndexChanged.connect(
-            lambda _i: self._refresh_model_compat_chip()
-        )
-        self.kilo_model.currentIndexChanged.connect(
-            lambda _i: self._refresh_model_compat_chip()
-        )
+        self.kilo_model.currentIndexChanged.connect(self._warm_selected_local_model)
 
         # Route badge — active backend and locality. Hidden: the agent pill
         # (first in the row) carries the route dot and label.
@@ -525,7 +472,9 @@ class ChatPanelUIMixin:
         footer_lay.addWidget(self.git_pill)
 
         self._git_refresh_timer = QTimer(self)
-        self._git_refresh_timer.setInterval(10000)
+        # Git strip polling spawns a `git status` process; 20 s keeps the
+        # strip fresh without a subprocess spawn every 10 s.
+        self._git_refresh_timer.setInterval(20000)
         self._git_refresh_timer.timeout.connect(self._refresh_git_strip)
         self._git_refresh_timer.start()
         self._refresh_git_strip()
@@ -635,19 +584,6 @@ class ChatPanelUIMixin:
         self.keep_alive_combo.setCurrentIndex(1)
         p_lay.addWidget(self.keep_alive_combo)
 
-        self.tools_enabled_chk = QCheckBox("Tools")
-        self.tools_enabled_chk.setChecked(True)
-        self.tools_enabled_chk.setToolTip("Enable workspace & Git tool calling for KALI Runtime")
-        p_lay.addWidget(self.tools_enabled_chk)
-
-        self.lean_tools_chk = QCheckBox("Lean tools")
-        self.lean_tools_chk.setChecked(
-            bool(getattr(self.state.config_service.config.ai, "lean_local_tools", False))
-        )
-        self.lean_tools_chk.setToolTip(
-            "Expose only five core read-only IDE tools to reduce local-model prefill latency"
-        )
-        p_lay.addWidget(self.lean_tools_chk)
         p_lay.addStretch(1)
 
         # Runtime parameters persist to config.ai and are written into the
@@ -668,10 +604,6 @@ class ChatPanelUIMixin:
                 "ollama_keep_alive", str(self.keep_alive_combo.itemData(i) or "30m")
             )
         )
-        self.lean_tools_chk.toggled.connect(
-            lambda checked: self._persist_ai_setting("lean_local_tools", bool(checked))
-        )
-
         # Hidden combo widgets kept for API/test compatibility & popup menu sync
         self.kilo_session_combo = QComboBox()
         self.kilo_session_combo.setVisible(False)
@@ -771,8 +703,6 @@ class ChatPanelUIMixin:
         self.transcript.setVisible(False)
         self._active_assistant: _MessageBubble | None = None
         self._active_trace: _ExecutionTrace | None = None
-        self._active_fanout: _SubagentFanOutCard | None = None
-        self._verification_gate: _VerificationGateCard | None = None
         self._checkpoint_bar: _CheckpointChipBar | None = None
         self._streaming_label: QLabel | None = None
 
@@ -782,18 +712,6 @@ class ChatPanelUIMixin:
         self.approval_card = self._build_approval_card()
         self.approval_card.setVisible(False)
         layout.addWidget(self.approval_card)
-
-        # ── Subagent Fan-Out Card ──────────────────────────────────────
-        self._active_fanout = _SubagentFanOutCard(parent=self.chat_body)
-        self._active_fanout.setVisible(False)
-        self._active_fanout.subagent_selected.connect(self._on_fanout_subagent_selected)
-        layout.addWidget(self._active_fanout)
-
-        # ── Verification Gate Card ─────────────────────────────────────
-        self._verification_gate = _VerificationGateCard(parent=self.chat_body)
-        self._verification_gate.setVisible(False)
-        self._verification_gate.re_run_requested.connect(self._on_verification_rerun)
-        layout.addWidget(self._verification_gate)
 
         # ── Checkpoint Chip Bar ────────────────────────────────────────
         self._checkpoint_bar = _CheckpointChipBar(parent=self.chat_body)
@@ -881,7 +799,6 @@ class ChatPanelUIMixin:
         self.input.history_navigate_requested.connect(self._navigate_prompt_history)
         self.input.attach_slash_commands(SLASH_COMMANDS, self._handle_slash_command)
         self.input.set_file_provider(self._mention_file_candidates)
-        self.input.set_agent_provider(self._mention_agent_candidates)
         self.input.quick_context_requested.connect(self.context_requested.emit)
         self.input.mention_file_requested.connect(self._attach_mentioned_file)
         self.input.files_dropped.connect(self._attach_dropped_files)
@@ -996,15 +913,6 @@ class ChatPanelUIMixin:
         self.clear_btn.setObjectName("kali-btn-secondary-3d")
         self.clear_btn.clicked.connect(self.clear_chat)
 
-        self.background_btn = QPushButton("Background")
-        self.background_btn.setProperty("secondary", True)
-        self.background_btn.setObjectName("kali-btn-secondary-3d")
-        self.background_btn.setCheckable(True)
-        self.background_btn.setToolTip(
-            "Send the next message as a parallel background agent in an isolated "
-            "git worktree instead of the main conversation"
-        )
-
         details_actions = QVBoxLayout()
         details_actions.setSpacing(6)
         conv_title = QLabel("Conversation")
@@ -1013,7 +921,6 @@ class ChatPanelUIMixin:
         conv_row = QHBoxLayout()
         conv_row.setSpacing(6)
         conv_row.addWidget(self.clear_btn)
-        conv_row.addWidget(self.background_btn)
         conv_row.addStretch(1)
         details_actions.addLayout(conv_row)
         details_layout.addLayout(details_actions)
@@ -1136,6 +1043,9 @@ class ChatPanelUIMixin:
         if bar is None:
             return
         bar.setVisible(True)
+        from aura.ui.motion import fade_in
+
+        fade_in(bar, 140)
         self._chat_find_input.setFocus()
         self._chat_find_input.selectAll()
         self._on_chat_find_changed(self._chat_find_input.text())
@@ -1722,10 +1632,7 @@ class ChatPanelUIMixin:
         provider = str(getattr(ai, "provider", "") or "")
         model = str(getattr(ai, "model_name", "") or getattr(ai, "model_path", "") or "")
         local_only = bool(getattr(ai, "local_only", False))
-        role = str(getattr(ai, "role_coding_agent", "") or "").strip()
         parts = [f"Provider: {provider or 'unknown'}", f"Model: {model or 'none'}"]
-        if role:
-            parts.append(f"Coding role: {role}")
         if local_only:
             parts.append("Local-only")
         return " | ".join(parts)
@@ -1841,7 +1748,6 @@ class ChatPanelUIMixin:
         self._persisted_tool_keys = set()
         self._tool_terminal = set()
         self._tool_cards = {}
-        self._session_digest_turns = []
         self._streaming_label = None
         self._recovery_cards = {}
         self._recovery_group = None
@@ -1854,15 +1760,9 @@ class ChatPanelUIMixin:
         self.approval_card.setVisible(False)
         if hasattr(self, "_kilo_approval_bar"):
             self._kilo_approval_bar.setVisible(False)
-        if getattr(self, "_active_fanout", None) is not None:
-            self._active_fanout.clear()
-            self._active_fanout.setVisible(False)
-        if getattr(self, "_verification_gate", None) is not None:
-            self._verification_gate.setVisible(False)
         if getattr(self, "_checkpoint_bar", None) is not None:
             self._checkpoint_bar.clear()
             self._checkpoint_bar.setVisible(False)
-        self._kilo_running_tools = {}
         self._edit_source_bubble = None
         self._last_plan_digest = ""
         self.followup_bar.setVisible(False)
@@ -1887,14 +1787,12 @@ class ChatPanelUIMixin:
             pass
         self._kilo_pending_prompt = ""
         self._pending_kilo_permission = None
+        self._pending_native_change_set = ""
         self._kilo_connect_pending = None
         self._kilo_task_id = ""
         self._kilo_task_cwd = ""
         self._kilo_registration_id = ""
         self._kilo_files_inspected = []
-        self._verify_retries = 0
-        self._verify_last_signature = ""
-        self._verify_turns_without_change = 0
         self._set_status("Ready")
         self.session_updated.emit("")
     def _clear_chat_layout(self) -> None:
@@ -1962,8 +1860,6 @@ class ChatPanelUIMixin:
             self.sidebar_pages.setCurrentWidget(self.sessions_sidebar)
             self._sidebar_view = "chats"
         elif view == "plan" and hasattr(self, "plan_sidebar"):
-            if self._sidebar_view != "plan":
-                self._pre_plan_view = self._sidebar_view
             self.sidebar_pages.setCurrentWidget(self.plan_sidebar)
             self._sidebar_view = "plan"
         else:
@@ -2257,24 +2153,6 @@ class ChatPanelUIMixin:
             return
         self.chat_layout.removeWidget(widget)
         self._active_trace.add_event(widget)
-    def _ensure_fanout(self) -> _SubagentFanOutCard:
-        """Ensure the subagent fan-out card exists and is visible."""
-        if self._active_fanout is not None:
-            self._active_fanout.setVisible(True)
-            return self._active_fanout
-        self._dismiss_empty_state()
-        fanout = _SubagentFanOutCard(parent=self.chat_body)
-        fanout.subagent_selected.connect(self._on_fanout_subagent_selected)
-        # Insert after the active assistant bubble
-        idx = self.chat_layout.count() - 1
-        if self._active_assistant is not None:
-            bubble_idx = self.chat_layout.indexOf(self._active_assistant)
-            if bubble_idx >= 0:
-                idx = bubble_idx + 1
-        self.chat_layout.insertWidget(idx, fanout)
-        self._active_fanout = fanout
-        single_shot(self, 0, self._scroll_chat_to_bottom)
-        return fanout
     def _checkpoint_manager(self):
         root = getattr(getattr(self.state, "workspace", None), "root", None)
         if root is None:
@@ -2312,6 +2190,55 @@ class ChatPanelUIMixin:
             if shown
             else "No differences between checkpoint and current files"
         )
+
+    def _export_transcript(self, destination: str = "") -> str:
+        """Write the visible chat transcript as Markdown text to disk."""
+        from datetime import datetime
+
+        text = self.transcript.toPlainText().strip()
+        if not text:
+            self._set_status("Nothing to export yet")
+            return ""
+        if destination:
+            target = Path(destination).expanduser()
+            if not target.is_absolute():
+                root = getattr(getattr(self.state, "workspace", None), "root", None)
+                if root:
+                    target = Path(root) / target
+        else:
+            from aura.core.config import data_dir
+
+            folder = Path(data_dir()) / "exports"
+            target = folder / f"chat-{datetime.now():%Y%m%d-%H%M%S}.md"
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text + "\n", encoding="utf-8")
+        except OSError as exc:
+            self._set_status(f"Export failed: {exc}")
+            return ""
+        self._set_status(f"Chat exported to {target}")
+        return str(target)
+
+    def _undo_last_checkpoint(self) -> None:
+        """Restore the newest checkpoint for the workspace (used by /undo)."""
+        manager, root = self._checkpoint_manager()
+        if manager is None:
+            self._set_status("Open a workspace to undo checkpoints")
+            return
+        try:
+            checkpoints = manager.list(root)
+        except Exception:
+            checkpoints = []
+        if not checkpoints:
+            self._set_status("No checkpoint available to undo")
+            return
+        latest = checkpoints[0]
+        if manager.restore_all(latest.id):
+            self._set_status(f"Restored last checkpoint: {latest.label}")
+            self.activity.emit("done", "Checkpoint restored", latest.label)
+            self.run_finished.emit()
+        else:
+            self._set_status(f"Restore failed for checkpoint {latest.label}")
 
     def _on_checkpoint_restore(self, checkpoint_id: str) -> None:
         """Restore every file captured by a checkpoint, after confirmation."""

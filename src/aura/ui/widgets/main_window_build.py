@@ -14,7 +14,6 @@ from aura.ui.qt import (
     QWidget,
 )
 from aura.ui.widgets.activity_panel import ActivityPanel
-from aura.ui.widgets.automation_panel import AutomationPanel
 from aura.ui.widgets.changes_panel import ChangesPanel
 from aura.ui.widgets.chat_panel import ChatPanel
 from aura.ui.widgets.checks_panel import ChecksPanel
@@ -87,7 +86,7 @@ class MainWindowBuildMixin:
         self._blame_timer.timeout.connect(self._refresh_blame_status)
         self._auto_save_timer = QTimer(self)
         self._auto_save_timer.setSingleShot(True)
-        self._auto_save_timer.setInterval(1000)
+        self._auto_save_timer.setInterval(1500)
         self._auto_save_timer.timeout.connect(self._auto_save_now)
         self._auto_saving = False
         self._panel_maximized = False
@@ -132,19 +131,10 @@ class MainWindowBuildMixin:
         tabs_list_btn.setMenu(self._tabs_menu)
         corner_lay.addWidget(tabs_list_btn)
         self.editor_tabs.setCornerWidget(editor_corner, Qt.Corner.TopRightCorner)
-        self._editor_tabs_list_button = tabs_list_btn
-        self.settings_workspace = SettingsWorkspace(
-            self.state.config_service.config,
-            self,
-            mcp_manager=getattr(self.state, "mcp_manager", None),
-            workspace_root=(
-                str(self.state.workspace.root) if self.state.workspace.root else None
-            ),
-        )
         self.workspace_stack = WorkspaceStage(self)
         # VS Code parity: split-editor support. Group B stays hidden until
         # the user splits (Ctrl+\ or the View command).
-        self.editor_tabs_b = EditorTabs(self)
+        self.editor_tabs_b = EditorTabs(self, defer_welcome=True)
         self.editor_tabs_b.setObjectName("editorTabsB")
         close_split_btn = QToolButton(self.editor_tabs_b)
         close_split_btn.setObjectName("splitCloseButton")
@@ -161,7 +151,7 @@ class MainWindowBuildMixin:
         self.editor_splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self.editor_splitter.setObjectName("editorSplitter")
         self.editor_splitter.setChildrenCollapsible(False)
-        self.editor_tabs_c = EditorTabs(self)
+        self.editor_tabs_c = EditorTabs(self, defer_welcome=True)
         self.editor_tabs_c.setObjectName("editorTabsC")
         close_split_c_btn = QToolButton(self.editor_tabs_c)
         close_split_c_btn.setObjectName("splitCloseButton")
@@ -175,7 +165,7 @@ class MainWindowBuildMixin:
         close_split_c_btn.clicked.connect(self._toggle_third_editor_group)
         self.editor_tabs_c.setCornerWidget(close_split_c_btn, Qt.Corner.TopRightCorner)
         self._split_close_btn_c = close_split_c_btn
-        self.editor_tabs_d = EditorTabs(self)
+        self.editor_tabs_d = EditorTabs(self, defer_welcome=True)
         self.editor_tabs_d.setObjectName("editorTabsD")
         close_split_d_btn = QToolButton(self.editor_tabs_d)
         close_split_d_btn.setObjectName("splitCloseButton")
@@ -193,7 +183,7 @@ class MainWindowBuildMixin:
         self.editor_splitter.addWidget(self.editor_tabs_b)
         self.editor_splitter.addWidget(self.editor_tabs_c)
         self.editor_splitter.addWidget(self.editor_tabs_d)
-        self.editor_tabs_e = EditorTabs(self)
+        self.editor_tabs_e = EditorTabs(self, defer_welcome=True)
         self.editor_tabs_e.setObjectName("editorTabsE")
         close_split_e_btn = QToolButton(self.editor_tabs_e)
         close_split_e_btn.setObjectName("splitCloseButton")
@@ -296,9 +286,6 @@ class MainWindowBuildMixin:
         shell_layout.setSpacing(0)
         shell_layout.addWidget(self.workspace_stack, 1)
         self.setCentralWidget(self._shell_container)
-        self.settings_workspace.settings_saved.connect(self._save_settings)
-        self.settings_workspace.cancel_requested.connect(self._cancel_settings)
-        self.settings_workspace.model_requested.connect(self.open_model_dialog)
 
         self.explorer = ProjectExplorer(self)
         self.terminal = TerminalPanel(self.state.process_supervisor, self)
@@ -331,31 +318,77 @@ class MainWindowBuildMixin:
         self.explorer_panel.attach_timeline(self.timeline_view)
         self.chat_panel = ChatPanel(self.state, self, explorer_panel=self.explorer_panel)
         self.chat_panel.hide_dock_requested.connect(self._toggle_chat_dock)
-        self.chat_panel.set_lsp_diagnostics_provider(self._lsp_diagnostics_text)
-        self.chat_panel.set_editor_context_provider(self._chat_editor_context_block)
-        self.chat_panel.set_git_context_provider(self._git_context_text)
-        self.chat_panel.set_unsaved_buffers_provider(self._dirty_editor_buffers)
-        self.chat_panel.set_ide_state_provider(self._ide_context_state_for_mcp)
         self.chat_panel.set_attachment_freshness_provider(self._attachment_fresh_text)
         self.chat_panel.plan_updated.connect(self.plan_panel.set_steps)
         self.plan_panel.execute_requested.connect(self._execute_plan_from_sidebar)
         self.plan_panel.steps_edited.connect(self.chat_panel._apply_plan_steps)
         self.activity_panel = ActivityPanel(self)
-        self.automation_panel = AutomationPanel(self.state, self)
         self.preview_panel = PreviewPanel(self)
         self.spatial_widget = SpatialArchitectureWidget(self)
         self.context_sidebar = ContextSidebar(self)
-        self.local_models_panel = LocalModelsPanel(self)
-        cfg = self.state.config_service.config
-        if cfg.ai.base_url:
-            self.local_models_panel.set_base_url(cfg.ai.base_url)
         root = str(self.state.workspace.root) if self.state.workspace.root else ""
-        if root:
-            self.local_models_panel.set_workspace_root(root)
         self.changes_panel = ChangesPanel(
             self.state.storage,
             root,
             self,
+            native_records_provider=self._native_change_records,
         )
         self._build_workspace_pages()
         self._build_status_bar()
+
+    def _native_change_records(self):
+        ledger = getattr(getattr(self, "chat_panel", None), "_native_change_ledger", None)
+        return list(ledger.records) if ledger is not None else []
+
+    def _build_settings_workspace(self):
+        root = getattr(self, "_settings_pending_root", None) or (
+            str(self.state.workspace.root) if self.state.workspace.root else None
+        )
+        workspace = SettingsWorkspace(
+            self.state.config_service.config,
+            self,
+            workspace_root=root,
+        )
+        workspace.settings_saved.connect(self._save_settings)
+        workspace.cancel_requested.connect(self._cancel_settings)
+        workspace.model_requested.connect(self.open_model_dialog)
+        layout = getattr(self, "_settings_page_layout", None)
+        if layout is not None:
+            workspace.setParent(self.settings_page)
+            workspace.setVisible(True)
+            layout.addWidget(workspace, 1)
+        tokens = getattr(self, "_tokens", None)
+        apply_tokens = getattr(workspace, "apply_tokens", None)
+        if tokens and callable(apply_tokens):
+            try:
+                apply_tokens(tokens, getattr(self, "_motion_ok", True))
+            except Exception:
+                pass
+        return workspace
+
+    def _build_local_models_panel(self):
+        panel = LocalModelsPanel(self)
+        panel.setObjectName("modelsPagePanel")
+        cfg = self.state.config_service.config
+        if cfg.ai.base_url:
+            panel.set_base_url(cfg.ai.base_url)
+        root = getattr(self, "_local_models_pending_root", None) or (
+            str(self.state.workspace.root) if self.state.workspace.root else ""
+        )
+        if root:
+            panel.set_workspace_root(root)
+        panel.status_changed.connect(self._on_local_models_status)
+        panel.model_selected.connect(self._on_local_model_selected)
+        panel.base_url_changed.connect(self._on_local_base_url_changed)
+        panel.models_discovered.connect(self.chat_panel.set_runtime_models)
+        layout = getattr(self, "_models_page_layout", None)
+        if layout is not None:
+            layout.addWidget(panel)
+        tokens = getattr(self, "_tokens", None)
+        apply_tokens = getattr(panel, "apply_tokens", None)
+        if tokens and callable(apply_tokens):
+            try:
+                apply_tokens(tokens, getattr(self, "_motion_ok", True))
+            except Exception:
+                pass
+        return panel

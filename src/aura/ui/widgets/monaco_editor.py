@@ -17,7 +17,7 @@ from typing import Any
 from aura.ui.qt import QColor, QObject, QRunnable, QThreadPool, QTimer, QVBoxLayout, QWidget, Signal
 from aura.ui.widgets.monaco_bridge import MonacoBridge
 
-ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets" / "monaco"
+ASSETS_DIR = Path(__file__).absolute().parent.parent / "assets" / "monaco"
 INDEX_HTML = ASSETS_DIR / "index.html"
 
 try:  # pragma: no cover - depends on the installed Qt wheel
@@ -54,6 +54,56 @@ def monaco_status() -> str:
     if not monaco_assets_available():
         return "Bundled Monaco assets missing"
     return f"Monaco {MONACO_VERSION}"
+
+
+def _line_col_offset(text: str, line: int, column: int) -> int:
+    """Convert a Monaco 1-based line/UTF-16 column into a Python string index."""
+    if line < 1:
+        return 0
+    start = 0
+    current = 1
+    while current < line:
+        newline = text.find("\n", start)
+        if newline == -1:
+            return len(text)
+        start = newline + 1
+        current += 1
+    newline = text.find("\n", start)
+    line_text = text[start:] if newline == -1 else text[start:newline]
+    units = max(0, int(column) - 1)
+    if units <= 0 or not line_text:
+        return start
+    encoded = line_text.encode("utf-16-le")
+    prefix = encoded[: units * 2]
+    if len(prefix) < len(encoded) and len(prefix) % 2:
+        prefix = prefix[:-1]
+    try:
+        chars = len(prefix.decode("utf-16-le"))
+    except UnicodeDecodeError:
+        chars = len(prefix[:-2].decode("utf-16-le", "ignore"))
+    return start + min(chars, len(line_text))
+
+
+def apply_monaco_changes(text: str, changes: list[Any]) -> str:
+    """Apply Monaco's incremental content changes to a cached document string."""
+    for change in changes:
+        if not isinstance(change, dict):
+            continue
+        try:
+            start_line = int(change.get("startLine", 1))
+            start_column = int(change.get("startColumn", 1))
+            end_line = int(change.get("endLine", start_line))
+            end_column = int(change.get("endColumn", start_column))
+        except (TypeError, ValueError):
+            continue
+        start = _line_col_offset(text, start_line, start_column)
+        end = _line_col_offset(text, end_line, end_column)
+        if end < start:
+            start, end = end, start
+        inserted = change.get("text")
+        inserted = inserted if isinstance(inserted, str) else ""
+        text = text[:start] + inserted + text[end:]
+    return text
 
 
 class _LspSignals(QObject):
@@ -162,7 +212,6 @@ class MonacoEditorWidget(QWidget):
         self._pending_options: dict[str, Any] = {}
         self._ready = False
         self._failed = False
-        self._cursor = {"line": 1, "column": 1}
         self._selection = {
             "startLine": 1,
             "startColumn": 1,
@@ -284,6 +333,10 @@ class MonacoEditorWidget(QWidget):
         text = data.get("text")
         if isinstance(text, str):
             self._text = text
+        else:
+            changes = data.get("changes")
+            if isinstance(changes, list) and changes:
+                self._text = apply_monaco_changes(self._text, changes)
         if path:
             self._path = path
         self.text_changed.emit(self._text)
@@ -296,7 +349,6 @@ class MonacoEditorWidget(QWidget):
             column = int(data.get("column", 1))
         except (TypeError, ValueError):
             line, column = 1, 1
-        self._cursor = {"line": line, "column": column}
         selection = data.get("selection")
         if isinstance(selection, dict):
             self._selection = selection
@@ -394,9 +446,6 @@ class MonacoEditorWidget(QWidget):
     def dirty(self) -> bool:
         return False
 
-    def cursor_position(self) -> tuple[int, int]:
-        return int(self._cursor.get("line", 1)), int(self._cursor.get("column", 1))
-
     def selection(self) -> dict[str, Any]:
         return dict(self._selection)
 
@@ -416,7 +465,6 @@ class MonacoEditorWidget(QWidget):
 
     def goto_line(self, line: int, column: int = 1) -> None:
         self._js_call("gotoLine", {"line": line, "column": column})
-        self._cursor = {"line": line, "column": column}
 
     def set_diagnostics(self, path: str, diagnostics: list[dict]) -> None:
         self._diagnostics[path or self._path] = list(diagnostics or [])

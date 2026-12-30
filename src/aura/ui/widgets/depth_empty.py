@@ -30,21 +30,12 @@ from aura.ui.qt import (
     QVBoxLayout,
     QWidget,
 )
+from aura.ui.theme.paint_utils import aurora as _aurora
+from aura.ui.theme.paint_utils import is_light as _is_light
 from aura.ui.theme.tokens import active_tokens
 from aura.ui.widgets.file_icons import ui_icon
 
 _DEFAULT_AURORA = ("#4d6bff", "#8b5cf6", "#22d3ee")
-
-
-def _aurora(tokens: dict[str, Any]) -> tuple[str, str, str]:
-    colors = tokens.get("aurora")
-    if isinstance(colors, (list, tuple)) and len(colors) >= 3:
-        return (str(colors[0]), str(colors[1]), str(colors[2]))
-    return _DEFAULT_AURORA
-
-
-def _is_light(tokens: dict[str, Any]) -> bool:
-    return QColor(str(tokens.get("bg") or "#121316")).lightness() > 128
 
 
 class DepthEmblem(QWidget):

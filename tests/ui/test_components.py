@@ -28,6 +28,24 @@ def qapp():
     return QApplication.instance() or QApplication([])
 
 
+def test_history_and_model_dialogs_mount_pointer_light(qapp, tmp_path):
+    from aura.storage.db import Storage
+    from aura.ui.dialogs.history_dialog import HistoryDialog
+    from aura.ui.widgets.living_chrome import ChromePointerLight
+
+    hist = HistoryDialog(Storage(tmp_path / "state.db"), str(tmp_path))
+    hist.show()
+    qapp.processEvents()
+    assert hist.findChild(ChromePointerLight) is not None
+    hist.close()
+
+    dialog = ModelDialog(AppConfig())
+    dialog.show()
+    qapp.processEvents()
+    assert dialog.findChild(ChromePointerLight) is not None
+    dialog.close()
+
+
 def test_output_panel(qapp):
     panel = OutputPanel()
     panel.log("hello")

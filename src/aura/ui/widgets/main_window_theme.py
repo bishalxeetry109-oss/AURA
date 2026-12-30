@@ -246,7 +246,7 @@ class MainWindowThemeMixin:
             getattr(self.state.config_service.config, "ambient_background", True)
         )
         self._motion_ok = motion_allowed(self.state.config_service)
-        set_global_motion(self._motion_ok)
+        set_global_motion(not self._motion_ok)
         if not hasattr(self, "_aurora_timer"):
             self._aurora_timer = QTimer(self)
             # ~4 fps: the ambient drift is slow enough that a low frame rate

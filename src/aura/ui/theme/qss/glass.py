@@ -135,9 +135,17 @@ QMenuBar::item {{
 }}
 QMenuBar::item:selected {{
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-        stop:0 {g["glass_a"]}, stop:1 {g["glass_b"]});
-    border: 1px solid {g["stroke_soft"]};
+        stop:0 {g["glass_hover"]}, stop:1 {g["glass_a"]});
+    border: 1px solid {accent_45};
     border-top-color: {g["specular"]};
+    color: {text};
+}}
+QMenuBar::item:pressed {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 {g["recess_hi"]}, stop:1 {g["glass_a"]});
+    border: 1px solid {accent_55};
+    border-top-color: {g["recess_hi"]};
+    padding-top: 5px;
     color: {text};
 }}
 QFrame#kali-titlebar {{
@@ -828,9 +836,17 @@ QStatusBar QLabel#agentIndicator:hover {{
 }}
 QStatusBar QToolButton:hover {{
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-        stop:0 {g["glass_a"]}, stop:1 {g["glass_b"]});
-    border: 1px solid {g["stroke_soft"]};
+        stop:0 {g["glass_hover"]}, stop:1 {g["glass_a"]});
+    border: 1px solid {accent_45};
     border-top-color: {g["specular"]};
+    color: {text};
+}}
+QStatusBar QToolButton:pressed {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 {g["recess_hi"]}, stop:1 {g["glass_a"]});
+    border: 1px solid {accent_55};
+    border-top-color: {g["recess_hi"]};
+    padding-top: 2px;
     color: {text};
 }}
 QStatusBar QToolButton:focus {{
@@ -845,8 +861,8 @@ QStatusBar QToolButton#notificationButton {{
 }}
 QStatusBar QToolButton#notificationButton:hover {{
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-        stop:0 {g["glass_a"]}, stop:1 {g["glass_b"]});
-    border: 1px solid {g["stroke_soft"]};
+        stop:0 {g["glass_hover"]}, stop:1 {g["glass_a"]});
+    border: 1px solid {accent_45};
     border-top-color: {g["specular"]};
     color: {text};
 }}

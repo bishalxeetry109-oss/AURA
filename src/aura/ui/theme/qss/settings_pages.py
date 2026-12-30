@@ -22,7 +22,7 @@ def settings_pages_qss(theme: str, t: dict[str, Any]) -> str:
     surface = str(t.get("surface") or "#191a1f")
     surface_alt = str(t.get("surface_alt") or surface)
     border_strong = str(t.get("border_strong") or t.get("border") or "#34353d")
-    icons_dir = (Path(__file__).resolve().parents[2] / "assets" / "icons").as_posix()
+    icons_dir = (Path(__file__).absolute().parents[2] / "assets" / "icons").as_posix()
 
     stroke = _rgba("#0f172a", 0.30) if light else _rgba("#ffffff", 0.32)
     fill = "rgba(255, 255, 255, 0.94)" if light else "rgba(255, 255, 255, 0.09)"
@@ -198,6 +198,11 @@ QDialog#keybindingsDialog QComboBox QAbstractItemView {{
 QWidget#settingsBudgetRow QDoubleSpinBox {{
     min-width: 92px;
     max-width: 112px;
+}}
+QLabel#settingsSearchEmpty {{
+    color: {muted};
+    font-size: 8.5pt;
+    padding: 8px 4px;
 }}
 QLabel#settingsUnit {{
     color: {muted};

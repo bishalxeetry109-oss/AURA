@@ -157,9 +157,6 @@ class TaskManager:
                 if task.running and (kind is None or task.kind == kind)
             ]
 
-    def has_active(self, kind: str | None = None) -> bool:
-        return bool(self.active_tasks(kind))
-
     def history(self) -> list[TaskHandle]:
         with self._lock:
             return sorted(self._tasks.values(), key=lambda t: t.created_at, reverse=True)

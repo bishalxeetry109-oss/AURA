@@ -10,12 +10,9 @@ try:
 except Exception:
     pytest.skip("No Qt binding available", allow_module_level=True)
 
-from aura.core.inline_completion import CompletionRequest
 from aura.integrations.kilo_acp import ACPCapabilities, ACPPromptResult
-from aura.services.agent_coordinator import AgentCoordinator
 from aura.ui.widgets.chat_panel import ChatPanel
 from aura.ui.widgets.chat_workers import KiloWorker
-from aura.ui.widgets.code_editor import _CompletionWorker
 
 
 class _FakeACPClient:
@@ -123,31 +120,6 @@ def test_worker_recovers_session_and_reports_replacement(qapp) -> None:
     assert done and done[0][1] == "s2"
 
 
-def test_completion_worker_releases_helper_lease(qapp) -> None:
-    coordinator = AgentCoordinator()
-    lease = coordinator.acquire_helper(
-        "ghost_text", model="ollama/qwen2.5-coder:1.5b", allow_during_agent=False
-    )
-    assert lease is not None
-    assert coordinator.helper_for_role("ghost_text")
-
-    class _Controller:
-        def fetch(self, request):
-            return "completion"
-
-    results: list[tuple[int, str]] = []
-    worker = _CompletionWorker(
-        _Controller(),  # type: ignore[arg-type]
-        CompletionRequest(1, "prompt", "model"),
-        coordinator=coordinator,
-        lease=lease,
-    )
-    worker.finished_with_result.connect(lambda rid, raw: results.append((rid, raw)))
-    worker.run()
-    assert results == [(1, "completion")]
-    assert not coordinator.helper_for_role("ghost_text")
-
-
 def test_shutdown_joins_connect_worker_and_closes_client(qapp, app_state) -> None:
     panel = ChatPanel(app_state)
 
@@ -200,31 +172,11 @@ def test_send_during_connect_handshake_does_not_start_second_task(qapp, app_stat
     before = panel.transcript.toPlainText()
     panel._start_kilo_task("fix the bug", status)
     assert panel.transcript.toPlainText() == before
-    assert "fix the bug" in panel.input.toPlainText()
     assert panel._kilo_worker is None
+    assert panel._kilo_connect_pending is not None
+    assert panel._kilo_connect_pending[0] == "fix the bug"
     panel._kilo_connect_worker = None
     panel._kilo_acp_client = None
     panel.deleteLater()
 
 
-def test_prompt_budget_trims_context_but_keeps_user_request(qapp, app_state, monkeypatch) -> None:
-    panel = ChatPanel(app_state)
-    from aura.integrations.ollama_runtime import OllamaRuntimeManager
-
-    monkeypatch.setattr(
-        OllamaRuntimeManager,
-        "effective_context",
-        lambda self, model, **kwargs: {
-            "runtime_context": 1024,
-            "source": "runtime-loaded",
-            "model_max_context": 32768,
-        },
-    )
-    raw = "Fix the failing parser test"
-    prompt = ("[repo-map]\n" + ("context line\n" * 800)) + "\n\n" + raw
-    trimmed, info = panel._fit_prompt_to_budget(prompt, raw, "ollama/qwen2.5-coder:3b")
-    assert trimmed.endswith(raw)
-    assert "context trimmed" in trimmed
-    assert info["trimmed"] is True
-    assert info["effective_context"] == 1024
-    assert info["warnings"]

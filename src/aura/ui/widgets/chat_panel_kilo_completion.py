@@ -12,11 +12,38 @@ from aura.ui.widgets.chat_workers import KiloDiscoveryWorker
 
 
 class ChatPanelKiloCompletionMixin:
+    def _finish_task(self, state: str, detail: str = "") -> None:
+        self._release_coordinator_task(state={"Completed": "completed", "Stopped": "cancelled"}.get(state, "failed"))
+        self._timer.stop()
+        self._hide_streaming_indicator()
+        self._cancel_requested = False
+        if self._task_started is not None:
+            self.task_meta.setText(f"{int(time.monotonic() - self._task_started)}s")
+        self.task_state.setText(state)
+        chip_state = {"Completed": "done", "Stopped": "warn"}.get(state, "fail")
+        self.task_state.setProperty("state", chip_state)
+        self.task_state.style().unpolish(self.task_state)
+        self.task_state.style().polish(self.task_state)
+        activity_state = {"Completed": "done", "Stopped": "wait", "Failed": "fail"}.get(state, "info")
+        self.activity.emit(activity_state, state, detail)
+        self.followup_bar.setVisible(state == "Completed")
+
     def _cleanup_kilo_worker(self) -> None:
         if self._kilo_worker is not None:
             self._kilo_worker = None
             self._sync_kilo_session_actions()
         self._release_coordinator_task()
+        steer = str(getattr(self, "_kilo_steer_prompt", "") or "").strip()
+        if steer:
+            self._kilo_steer_prompt = ""
+            self._cancel_requested = False
+            self._set_status("Applying steer instruction...")
+            try:
+                full_prompt = self._compose_prompt_with_attachments(steer)
+            except Exception:
+                full_prompt = steer
+            self._route_prompt(steer, full_prompt)
+            return
         self._dequeue_next()
 
     def _release_coordinator_task(self, state: str = "completed") -> None:
@@ -60,6 +87,12 @@ class ChatPanelKiloCompletionMixin:
     def _finalize_kilo_changes(
         self, task_state: str = "completed", failure_reason: str = ""
     ) -> None:
+        verify = getattr(self, "_verify_pending_native_changes", None)
+        if callable(verify):
+            try:
+                verify()
+            except Exception:
+                pass
         task_root = str(getattr(self, "_kilo_task_cwd", "") or "") or (
             str(self.state.workspace.root) if self.state.workspace.root is not None else ""
         )
@@ -68,10 +101,13 @@ class ChatPanelKiloCompletionMixin:
         try:
             records = self._change_tracker.finalize_task(
                 self._kilo_task_id,
-                task_root,
+                Path(task_root),
                 kilo_session_id=self._kilo_session_id,
                 project_id=self._kilo_project_id,
             )
+            # The reconciliation already knows exactly which files this turn
+            # touched; reuse it so the checkpoint step avoids a git subprocess.
+            self._turn_changed_files = [record.file_path for record in records]
             storage = self.state.storage
             if storage is not None:
                 task = storage.load_task(self._kilo_task_id)
@@ -108,26 +144,32 @@ class ChatPanelKiloCompletionMixin:
                 f"<pre>[change tracking error] {_esc(str(exc))}</pre>"
             )
     def _create_turn_checkpoint(self, task_state: str) -> None:
-        """Create a git-based checkpoint for the current turn's changes."""
+        """Create a checkpoint for the files changed in the current turn."""
         if self.state.workspace.root is None:
             return
         try:
             root = Path(self.state.workspace.root)
-            # Use git status so untracked/new files are snapshotted too.
-            import subprocess
-            result = subprocess.run(
-                ["git", "status", "--porcelain"],
-                cwd=root, capture_output=True, text=True, timeout=5
-            )
-            if result.returncode != 0:
-                return
-            changed_files = []
-            for line in result.stdout.splitlines():
-                path = line[3:].strip()
-                if " -> " in path:
-                    path = path.split(" -> ", 1)[1]
-                if path:
-                    changed_files.append(path)
+            recorded = getattr(self, "_turn_changed_files", None)
+            self._turn_changed_files = None
+            if recorded is not None:
+                changed_files = [str(path) for path in recorded if str(path)]
+            else:
+                # Direct callers (e.g. legacy callbacks) keep the git fallback.
+                import subprocess
+
+                result = subprocess.run(
+                    ["git", "status", "--porcelain"],
+                    cwd=root, capture_output=True, text=True, timeout=5
+                )
+                if result.returncode != 0:
+                    return
+                changed_files = []
+                for line in result.stdout.splitlines():
+                    path = line[3:].strip()
+                    if " -> " in path:
+                        path = path.split(" -> ", 1)[1]
+                    if path:
+                        changed_files.append(path)
             if not changed_files:
                 return
 
@@ -216,10 +258,6 @@ class ChatPanelKiloCompletionMixin:
             client.shutdown()
         coordinator = getattr(self.state, "agent_coordinator", None)
         if coordinator is not None:
-            try:
-                coordinator.cancel_helpers_by_role("ghost_text")
-            except Exception:
-                pass
             try:
                 self._release_coordinator_task("cancelled")
             except Exception:

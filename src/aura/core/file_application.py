@@ -49,9 +49,6 @@ class FileApplicationError(ProposalError):
     """Base error for the Stage 06.2 file application subsystem."""
 
 
-class ApplicationDenied(FileApplicationError):
-    pass
-
 
 class BackupError(FileApplicationError):
     pass
@@ -61,20 +58,11 @@ class AtomicWriteError(FileApplicationError):
     pass
 
 
-class VerificationError(FileApplicationError):
-    pass
-
 
 class RollbackError(FileApplicationError):
     pass
 
 
-class RollbackConflict(RollbackError):
-    pass
-
-
-class ApplicationRecoveryError(FileApplicationError):
-    pass
 
 
 @dataclass
@@ -752,11 +740,6 @@ class FileApplicationService:
 
     def close(self) -> None:
         self._closed = True
-
-    def set_progress_callback(
-        self, callback: Callable[[str, str, dict[str, Any]], Any] | None
-    ) -> None:
-        self._progress_callback = callback
 
     def cancel_application(self, proposal_id: str) -> None:
         self._cancelled.add(str(proposal_id))
@@ -1952,11 +1935,6 @@ class ChangeSetTransactionEngine:
     def close(self) -> None:
         self._closed = True
 
-    def set_progress_callback(
-        self, callback: Callable[[str, str, dict[str, Any]], Any] | None
-    ) -> None:
-        self._progress_callback = callback
-
     def _audit(
         self,
         event: str,
@@ -2001,10 +1979,6 @@ class ChangeSetTransactionEngine:
     @staticmethod
     def _included_files(change_set: Any) -> list[Any]:
         return [file for file in change_set.files if getattr(file, "included", True)]
-
-    @staticmethod
-    def _file_key(file_path: str) -> str:
-        return str(file_path).replace("\\", "/").casefold()
 
     def _can_execute(
         self, capability: AgentCapability, *, actor: str, state: str

@@ -30,6 +30,7 @@ from aura.ui.qt import (
     QWidget,
 )
 from aura.ui.theme.materials import foreground_for
+from aura.ui.theme.paint_utils import aurora as _aurora
 from aura.ui.widgets.art_assets import theme_is_light
 
 _DEFAULT_AURORA = ("#4d6bff", "#8b5cf6", "#22d3ee")
@@ -75,13 +76,6 @@ def _is_light_tokens(tokens: dict[str, Any] | None) -> bool:
     bg = str((tokens or {}).get("bg") or "#121316")
     color = QColor(bg)
     return color.isValid() and color.lightness() > 128
-
-
-def _aurora(tokens: dict[str, Any] | None) -> tuple[str, str, str]:
-    colors = (tokens or {}).get("aurora")
-    if isinstance(colors, (list, tuple)) and len(colors) >= 3:
-        return (str(colors[0]), str(colors[1]), str(colors[2]))
-    return _DEFAULT_AURORA
 
 
 def _bokeh_sprite(hex_color: str, size: int = 128) -> QPixmap:
@@ -405,6 +399,7 @@ class ForegroundAtmosphere(QWidget):
         if not self._enabled or self.width() <= 0 or self.height() <= 0:
             return
         painter = QPainter(self)
+        painter.setClipRegion(event.region())
         zen_scale = _ZEN_DIM if self._zen else 1.0
         if self._prev_tokens is not None and self._blend < 0.999:
             paint_foreground_atmosphere(

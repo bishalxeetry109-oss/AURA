@@ -1,4 +1,4 @@
-"""Agent dock cards — plans, change sets, coordination and recovery notices.
+"""Agent dock cards — plans, change sets and recovery notices.
 
 The chat panel splits its structured cards across several mixins; this layer
 gives all of them the same quiet glass card the session-recovery group already
@@ -17,7 +17,6 @@ _CARDS = (
     "planRetryFailureCard",
     "changeSetCard",
     "changeSetProposalFailureCard",
-    "workspaceCoordinationCard",
 )
 
 
@@ -53,7 +52,7 @@ def agent_cards_qss(theme: str, t: dict[str, Any]) -> str:
 
     return f"""
 /* ======================================================
-   Agent dock cards — plan, change set, coordination notices
+   Agent dock cards — plan and change set notices
    ====================================================== */
 
 {card_selectors} {{
@@ -75,8 +74,7 @@ def agent_cards_qss(theme: str, t: dict[str, Any]) -> str:
 }}
 
 QLabel#changeSetScopeLabel,
-QLabel#changeSetChatStatus,
-QLabel#workspaceCoordinationDetails {{
+QLabel#changeSetChatStatus {{
     font-family: {mono};
     font-size: 8.25pt;
 }}
@@ -108,7 +106,6 @@ QLabel#workspaceCoordinationDetails {{
 
 QFrame#implementationPlanCard QPushButton#acceptImplementationPlanButton,
 QFrame#changeSetCard QPushButton#openChangeSetReviewButton,
-QFrame#workspaceCoordinationCard QPushButton#retryCoordinationArbitrationButton,
 QFrame#implementationPlanCard QPushButton#generateImplementationPlanProposalButton {{
     background: {accent_soft};
     color: {accent_fg};
@@ -118,7 +115,6 @@ QFrame#implementationPlanCard QPushButton#generateImplementationPlanProposalButt
 
 QFrame#implementationPlanCard QPushButton#acceptImplementationPlanButton:hover,
 QFrame#changeSetCard QPushButton#openChangeSetReviewButton:hover,
-QFrame#workspaceCoordinationCard QPushButton#retryCoordinationArbitrationButton:hover,
 QFrame#implementationPlanCard QPushButton#generateImplementationPlanProposalButton:hover {{
     background: {accent};
     border-color: {accent};

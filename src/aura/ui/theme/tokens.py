@@ -50,7 +50,7 @@ def load_fonts() -> int:
     Mirrors the web client's typography (``index.css`` font stacks). Safe to
     call more than once and harmless when the asset files are missing.
     """
-    fonts_dir = Path(__file__).resolve().parent.parent / "assets" / "fonts"
+    fonts_dir = Path(__file__).absolute().parent.parent / "assets" / "fonts"
     if not fonts_dir.is_dir():
         return 0
     try:

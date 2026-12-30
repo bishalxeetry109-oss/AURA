@@ -48,7 +48,6 @@ from aura.ui.widgets.theme_picker import AccentPicker, ThemePicker
 class _SettingsNavDelegate(QStyledItemDelegate):
     """Paints Settings categories as icon-tiled glass navigation cards."""
 
-    ICON_PAD = 14
     ROW_HEIGHT = 50
     TILE = 28
 
@@ -58,7 +57,6 @@ class _SettingsNavDelegate(QStyledItemDelegate):
         "Terminal": ("terminal", "Shell & profiles"),
         "AI & Usage": ("models", "Providers & budget"),
         "Agent Safety": ("shield", "Approval policy"),
-        "MCP Servers": ("extensions", "Tool servers"),
     }
 
     def sizeHint(self, option: QStyleOptionViewItem, index) -> QSize:  # noqa: N802
@@ -157,44 +155,17 @@ class SettingsWorkspace(QWidget):
         self,
         config: AppConfig,
         parent: QWidget | None = None,
-        mcp_manager=None,
         workspace_root: str | None = None,
     ) -> None:
         super().__init__(parent)
         self._config = config.model_copy(deep=True)
-        self._fallback_mcp_manager = mcp_manager
         self._workspace_root = str(workspace_root) if workspace_root else ""
-        self._mcp_manager = self._resolve_mcp_manager()
         self._motion_enabled = True
         self._build_ui()
         self.load_config(config)
-        if self._mcp_manager is not None:
-            self.refresh_mcp_servers()
-
-    def _resolve_mcp_manager(self):
-        if self._workspace_root:
-            from aura.integrations.mcp_client import mcp_manager_for_workspace
-
-            return mcp_manager_for_workspace(
-                self._workspace_root, self._fallback_mcp_manager
-            )
-        return self._fallback_mcp_manager
 
     def set_workspace_root(self, root: str | None) -> None:
-        """Switch the MCP page to the active project's isolated settings."""
-        value = str(root) if root else ""
-        if value == self._workspace_root:
-            return
-        self._workspace_root = value
-        self._mcp_manager = self._resolve_mcp_manager()
-        if hasattr(self, "mcp_server_list"):
-            self.mcp_server_list.clear()
-            self.mcp_status.setText("")
-            if self._mcp_manager is not None:
-                self.refresh_mcp_servers()
-                self.mcp_status.setText(
-                    f"MCP settings are scoped to {self._workspace_root or 'the global configuration'}."
-                )
+        self._workspace_root = str(root) if root else ""
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -246,7 +217,17 @@ class SettingsWorkspace(QWidget):
         self.navigation.addItems(["General", "Editor", "Terminal", "AI & Usage", "Agent Safety"])
         self.navigation.setFixedWidth(200)
         self.navigation.currentRowChanged.connect(self._on_nav_changed)
-        layout.addWidget(self.navigation)
+        nav_column = QVBoxLayout()
+        nav_column.setContentsMargins(0, 0, 0, 0)
+        nav_column.setSpacing(6)
+        nav_column.addWidget(self.navigation)
+        self.search_empty = QLabel("No settings match that search.")
+        self.search_empty.setObjectName("settingsSearchEmpty")
+        self.search_empty.setWordWrap(True)
+        self.search_empty.setVisible(False)
+        nav_column.addWidget(self.search_empty)
+        nav_column.addStretch(1)
+        layout.addLayout(nav_column)
 
         content = QVBoxLayout()
         content.setSpacing(14)
@@ -263,9 +244,6 @@ class SettingsWorkspace(QWidget):
         self._build_terminal_page()
         self._build_ai_page()
         self._build_agent_page()
-        if self._mcp_manager is not None:
-            self._build_mcp_page()
-            self.navigation.addItem("MCP Servers")
 
         actions = QHBoxLayout()
         actions.setSpacing(8)
@@ -349,7 +327,6 @@ class SettingsWorkspace(QWidget):
             "Terminal": "terminal",
             "AI & Usage": "models",
             "Agent Safety": "shield",
-            "MCP Servers": "extensions",
         }.get(title, "settings")
         hero = QHBoxLayout()
         hero.setContentsMargins(0, 0, 0, 0)
@@ -462,10 +439,15 @@ class SettingsWorkspace(QWidget):
         for heading, form in self._groups:
             labels = [label for _page, row_form, label, _kw in self._rows if row_form is form]
             heading.setVisible(any(shown.get(id(label)) for label in labels))
+        any_visible = False
         for index in range(self.navigation.count()):
             item = self.navigation.item(index)
             title_match = bool(query) and query in item.text().lower()
             item.setHidden(bool(query) and not (index in matched_pages or title_match))
+            any_visible = any_visible or not item.isHidden()
+        hint = getattr(self, "search_empty", None)
+        if hint is not None:
+            hint.setVisible(bool(query) and not any_visible)
         if query:
             for index in range(self.navigation.count()):
                 if not self.navigation.item(index).isHidden():
@@ -831,58 +813,16 @@ class SettingsWorkspace(QWidget):
             "ai local only block remote providers endpoints",
         )
 
-        self.lean_local_tools = QCheckBox(
-            "Lean tool profile for local models (fewer tool schemas, faster cold starts)"
-        )
-        self.lean_local_tools.setToolTip(
-            "Limits the compact local agent to read, list, search, and git diff tools "
-            "so the first prompt prefills faster on slow machines."
+        self.kilo_prewarm = QCheckBox("Warm the Kilo agent connection on startup")
+        self.kilo_prewarm.setToolTip(
+            "Starts the Kilo ACP handshake when discovery finds Kilo, so the first "
+            "prompt does not pay the connection startup."
         )
         self._toggle_row(
             local,
-            "Lean tool profile",
-            self.lean_local_tools,
-            "local models tool schemas cold starts lean",
-        )
-
-        self.allow_model_checks = QCheckBox(
-            "Allow the agent to run detected project checks (pytest / npm test)"
-        )
-        self.allow_model_checks.setToolTip(
-            "When off, ide_run_checks is removed from the agent's tool allowlist."
-        )
-        self._toggle_row(
-            local,
-            "Agent check runner",
-            self.allow_model_checks,
-            "agent run checks tests pytest npm model tool",
-        )
-
-        self.warn_unverified_local_model = QCheckBox(
-            "Warn when the selected local model is not verified for tool calling"
-        )
-        self.warn_unverified_local_model.setToolTip(
-            "Shows the model capability warning before starting local agent tasks."
-        )
-        self._toggle_row(
-            local,
-            "Warn on unverified model",
-            self.warn_unverified_local_model,
-            "warn unverified local model tool calling capability",
-        )
-
-        self.allow_unverified_tool_models = QCheckBox(
-            "Allow unverified local models for tool-dependent tasks"
-        )
-        self.allow_unverified_tool_models.setToolTip(
-            "Skip the per-task acknowledgement prompt. Models marked unsupported or unreliable "
-            "may still fail to execute tools."
-        )
-        self._toggle_row(
-            local,
-            "Allow unverified tool models",
-            self.allow_unverified_tool_models,
-            "allow unverified local models tool dependent tasks",
+            "Warm Kilo connection",
+            self.kilo_prewarm,
+            "kilo prewarm warm startup handshake acp connection",
         )
 
         sampling = self._group(layout, "Sampling")
@@ -915,23 +855,6 @@ class SettingsWorkspace(QWidget):
             "ai budget cost warn session spend usd limit",
         )
 
-        roles = self._group(layout, "Role overrides")
-        self.role_coding = QLineEdit()
-        self.role_coding.setPlaceholderText("Optional model for coding agent")
-        self.role_fast = QLineEdit()
-        self.role_fast.setPlaceholderText("Optional fast assistant model")
-        self.role_review = QLineEdit()
-        self.role_review.setPlaceholderText("Optional code review model")
-        self.role_prompt = QLineEdit()
-        self.role_prompt.setPlaceholderText("Optional prompt enhancement model")
-        self.role_docs = QLineEdit()
-        self.role_docs.setPlaceholderText("Optional documentation model")
-        self._form_row(roles, "Coding agent model", self.role_coding, "ai role model coding")
-        self._form_row(roles, "Fast assistant model", self.role_fast, "ai role model fast assistant")
-        self._form_row(roles, "Code review model", self.role_review, "ai role model review")
-        self._form_row(roles, "Prompt enhancement model", self.role_prompt, "ai role model prompt enhancement")
-        self._form_row(roles, "Documentation model", self.role_docs, "ai role model documentation docs")
-
     def _build_agent_page(self) -> None:
         _, layout = self._add_page(
             "Agent Safety",
@@ -947,201 +870,6 @@ class SettingsWorkspace(QWidget):
         self.permission_mode.currentIndexChanged.connect(self._update_permission_description)
         self._form_row(approval, "Execution mode", self.permission_mode, "agent safety approval permission mode")
         approval.addRow("", self.permission_description)
-
-    def _build_mcp_page(self) -> None:
-        _, layout = self._add_page(
-            "MCP Servers",
-            "Connect external Model Context Protocol tool servers. Kilo ACP exposes tools "
-            "as <server>_<tool>; list only explicitly allowed read-only tool names below. "
-            "Wildcards are rejected and write/edit permissions are never added.",
-        )
-        servers = self._group(layout, "Servers")
-        from aura.ui.widgets.sidebar_3d import CompactRowDelegate
-
-        self.mcp_server_list = QListWidget()
-        self.mcp_server_list.setObjectName("mcpServerList")
-        self.mcp_server_list.setMouseTracking(True)
-        self.mcp_server_list.setItemDelegate(
-            CompactRowDelegate(self.mcp_server_list, radius=10.0)
-        )
-        self.mcp_server_list.setMinimumHeight(132)
-        self.mcp_server_list.setMaximumHeight(208)
-        self.mcp_server_list.currentRowChanged.connect(self._load_mcp_form)
-        servers.addRow(self.mcp_server_list)
-
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(8)
-        self.mcp_add_btn = QPushButton("Add / update")
-        self.mcp_add_btn.setProperty("primary", True)
-        self.mcp_add_btn.setToolTip("Add a new server, or overwrite the selected one with the form values")
-        self.mcp_add_btn.clicked.connect(self._mcp_add_or_update)
-        btn_row.addWidget(self.mcp_add_btn)
-        self.mcp_remove_btn = QPushButton("Remove")
-        self.mcp_remove_btn.setProperty("secondary", True)
-        self.mcp_remove_btn.clicked.connect(self._mcp_remove)
-        btn_row.addWidget(self.mcp_remove_btn)
-        self.mcp_test_btn = QPushButton("Test connection")
-        self.mcp_test_btn.setProperty("secondary", True)
-        self.mcp_test_btn.clicked.connect(self._mcp_test)
-        btn_row.addWidget(self.mcp_test_btn)
-        self.mcp_refresh_btn = QPushButton("Reload list")
-        self.mcp_refresh_btn.setProperty("secondary", True)
-        self.mcp_refresh_btn.clicked.connect(self.refresh_mcp_servers)
-        btn_row.addWidget(self.mcp_refresh_btn)
-        btn_row.addStretch()
-        servers.addRow(btn_row)
-
-        details = self._group(layout, "Server details")
-        self.mcp_name = QLineEdit()
-        self.mcp_name.setPlaceholderText("my-server (used in tool names)")
-        self.mcp_command = QLineEdit()
-        self.mcp_command.setPlaceholderText("npx / python / path to executable")
-        self.mcp_args = QLineEdit()
-        self.mcp_args.setPlaceholderText("Arguments separated by spaces")
-        self.mcp_env = QLineEdit()
-        self.mcp_env.setPlaceholderText("KEY=VALUE, KEY2=VALUE2 (optional)")
-        self.mcp_read_only_tools = QLineEdit()
-        self.mcp_read_only_tools.setPlaceholderText(
-            "Explicit read-only tool names for Kilo, e.g. read_file_a, read_file_b"
-        )
-        self.mcp_enabled = QCheckBox("Enabled")
-        self.mcp_enabled.setChecked(True)
-        self.mcp_trusted = QCheckBox("Trusted (run its tools without per-call approval)")
-        self._form_row(details, "Name", self.mcp_name, "mcp server name tool prefix")
-        self._form_row(details, "Command", self.mcp_command, "mcp server command executable")
-        self._form_row(details, "Arguments", self.mcp_args, "mcp server arguments args")
-        self._form_row(details, "Environment", self.mcp_env, "mcp server environment env variables")
-        self._form_row(
-            details,
-            "Read-only tools",
-            self.mcp_read_only_tools,
-            "mcp server read only tools allowlist",
-        )
-        self._toggle_row(details, "Enabled", self.mcp_enabled, "mcp server enabled active")
-        self._toggle_row(
-            details,
-            "Trusted",
-            self.mcp_trusted,
-            "mcp server trusted approval per call",
-        )
-
-        self.mcp_status = QLabel()
-        self.mcp_status.setObjectName("mutedLabel")
-        self.mcp_status.setWordWrap(True)
-        layout.addWidget(self.mcp_status)
-
-    # -- MCP page actions ----------------------------------------------------
-    def refresh_mcp_servers(self) -> None:
-        if self._mcp_manager is None:
-            return
-        current = self._selected_mcp_name()
-        self.mcp_server_list.clear()
-        status = self._mcp_manager.status()
-        for cfg in self._mcp_manager.servers():
-            flags = []
-            if not cfg.enabled:
-                flags.append("disabled")
-            if cfg.trusted:
-                flags.append("trusted")
-            state = status.get(cfg.name, "disconnected")
-            flag_text = f" ({', '.join(flags)})" if flags else ""
-            self.mcp_server_list.addItem(f"{cfg.name} — {cfg.command} [{state}]{flag_text}")
-        if current:
-            for row in range(self.mcp_server_list.count()):
-                if self.mcp_server_list.item(row).text().split(" — ")[0] == current:
-                    self.mcp_server_list.setCurrentRow(row)
-                    break
-
-    def _selected_mcp_name(self) -> str:
-        item = self.mcp_server_list.currentItem()
-        if item is None:
-            return ""
-        return item.text().split(" — ")[0].strip()
-
-    def _form_config(self):
-        from aura.integrations.mcp_client import MCPServerConfig
-
-        env: dict[str, str] = {}
-        for pair in self.mcp_env.text().replace(",", " ").split():
-            if "=" in pair:
-                key, value = pair.split("=", 1)
-                env[key.strip()] = value.strip()
-        return MCPServerConfig(
-            name=self.mcp_name.text().strip(),
-            command=self.mcp_command.text().strip(),
-            args=self.mcp_args.text().split(),
-            env=env,
-            enabled=self.mcp_enabled.isChecked(),
-            trusted=self.mcp_trusted.isChecked(),
-            read_only_tools=[
-                item.strip()
-                for item in self.mcp_read_only_tools.text().replace(",", " ").split()
-                if item.strip()
-            ],
-        )
-
-    def _load_mcp_form(self, row: int) -> None:
-        if self._mcp_manager is None or row < 0:
-            return
-        cfgs = self._mcp_manager.servers()
-        if row >= len(cfgs):
-            return
-        cfg = cfgs[row]
-        self.mcp_name.setText(cfg.name)
-        self.mcp_command.setText(cfg.command)
-        self.mcp_args.setText(" ".join(cfg.args))
-        self.mcp_env.setText(", ".join(f"{k}={v}" for k, v in cfg.env.items()))
-        self.mcp_read_only_tools.setText(", ".join(cfg.read_only_tools))
-        self.mcp_enabled.setChecked(cfg.enabled)
-        self.mcp_trusted.setChecked(cfg.trusted)
-
-    def _mcp_add_or_update(self) -> None:
-        if self._mcp_manager is None:
-            return
-        cfg = self._form_config()
-        if not cfg.name or not cfg.command:
-            self.mcp_status.setText("Name and command are required.")
-            return
-        try:
-            self._mcp_manager.add_server(cfg)
-        except ValueError as exc:
-            self.mcp_status.setText(f"Not saved: {exc}")
-            return
-        self.refresh_mcp_servers()
-        self.mcp_status.setText(
-            f"Saved '{cfg.name}' settings (not verified yet). "
-            "Use Test connection to check the server; /mcp reload reconnects in chat."
-        )
-
-    def _mcp_remove(self) -> None:
-        if self._mcp_manager is None:
-            return
-        name = self._selected_mcp_name()
-        if name and self._mcp_manager.remove_server(name):
-            self.refresh_mcp_servers()
-            self.mcp_status.setText(f"Removed '{name}'.")
-        else:
-            self.mcp_status.setText("Select a server in the list to remove it.")
-
-    def _mcp_test(self) -> None:
-        if self._mcp_manager is None:
-            return
-        name = self._selected_mcp_name()
-        if not name:
-            self.mcp_status.setText("Select a server in the list to test it.")
-            return
-        cfg = self._form_config()
-        if cfg.name == name and cfg.command:
-            # Test the form values, not just the saved config.
-            try:
-                self._mcp_manager.add_server(cfg)
-            except ValueError as exc:
-                self.mcp_status.setText(f"Not saved: {exc}")
-                return
-        self.mcp_status.setText(f"Connecting to '{name}' ...")
-        result = self._mcp_manager.connect(name)
-        self.refresh_mcp_servers()
-        self.mcp_status.setText(result)
 
     def _reset_appearance_defaults(self) -> None:
         """Reset non-secret preferences to defaults (saved only on Save settings)."""
@@ -1223,27 +951,13 @@ class SettingsWorkspace(QWidget):
             f"{config.ai.provider}: {config.ai.model_name or config.ai.model_path or 'no model selected'}"
         )
         self.local_only.setChecked(bool(getattr(config.ai, "local_only", False)))
-        self.lean_local_tools.setChecked(
-            bool(getattr(config.ai, "lean_local_tools", False))
-        )
-        self.allow_model_checks.setChecked(
-            bool(getattr(config.ai, "allow_model_checks", True))
-        )
-        self.warn_unverified_local_model.setChecked(
-            bool(getattr(config.ai, "warn_unverified_local_model", True))
-        )
-        self.allow_unverified_tool_models.setChecked(
-            bool(getattr(config.ai, "allow_unverified_tool_models", False))
+        self.kilo_prewarm.setChecked(
+            bool(getattr(getattr(config, "kilo", None), "prewarm", True))
         )
         self.temperature.setValue(config.ai.temperature)
         self.budget_enabled.setChecked(config.ai.session_budget_usd is not None)
         self.session_budget.setEnabled(config.ai.session_budget_usd is not None)
         self.session_budget.setValue(config.ai.session_budget_usd or 2.0)
-        self.role_coding.setText(getattr(config.ai, "role_coding_agent", ""))
-        self.role_fast.setText(getattr(config.ai, "role_fast_assistant", ""))
-        self.role_review.setText(getattr(config.ai, "role_code_review", ""))
-        self.role_prompt.setText(getattr(config.ai, "role_prompt_enhancement", ""))
-        self.role_docs.setText(getattr(config.ai, "role_documentation", ""))
         self._select_data(self.permission_mode, config.approval.mode)
         self._update_permission_description()
 
@@ -1281,17 +995,9 @@ class SettingsWorkspace(QWidget):
         config.terminal.font_family = self.terminal_font.currentText()
         config.terminal.font_size = self.terminal_font_size.value()
         config.ai.local_only = self.local_only.isChecked()
-        config.ai.lean_local_tools = self.lean_local_tools.isChecked()
-        config.ai.allow_model_checks = self.allow_model_checks.isChecked()
-        config.ai.warn_unverified_local_model = self.warn_unverified_local_model.isChecked()
-        config.ai.allow_unverified_tool_models = self.allow_unverified_tool_models.isChecked()
+        config.kilo.prewarm = self.kilo_prewarm.isChecked()
         config.ai.temperature = self.temperature.value()
         config.ai.session_budget_usd = self.session_budget.value() if self.budget_enabled.isChecked() else None
-        config.ai.role_coding_agent = self.role_coding.text().strip()
-        config.ai.role_fast_assistant = self.role_fast.text().strip()
-        config.ai.role_code_review = self.role_review.text().strip()
-        config.ai.role_prompt_enhancement = self.role_prompt.text().strip()
-        config.ai.role_documentation = self.role_docs.text().strip()
         config.approval.mode = str(self.permission_mode.currentData())
         return config
 

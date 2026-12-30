@@ -14,8 +14,8 @@ from aura.ui.theme.tokens import apply_app_font, build_qss, load_fonts, resolve_
 
 
 def app_icon() -> QIcon:
-    """Load the generated crystal app icon, falling back to the SVG mark."""
-    base = Path(__file__).resolve().parent / "ui" / "assets"
+    """Load the generated KALI app icon, falling back to the SVG mark."""
+    base = Path(__file__).absolute().parent / "ui" / "assets"
     for candidate in (base / "images" / "kali-icon.ico", base / "images" / "kali-icon.png", base / "kali.svg"):
         if candidate.is_file():
             icon = QIcon(str(candidate))
@@ -106,14 +106,6 @@ def main() -> int:
 
     state = AppState()
     state.initialize()
-    try:
-        from aura.integrations.ollama_tool_bridge import ensure_tool_bridge, stop_tool_bridge
-
-        ai_cfg = getattr(getattr(state.config_service.config, "ai", None), "base_url", "")
-        ensure_tool_bridge(str(ai_cfg or "http://127.0.0.1:11434"))
-        app.aboutToQuit.connect(stop_tool_bridge)
-    except Exception:
-        pass
     load_fonts()
     apply_app_font(app)
     theme = resolve_theme(state.config_service.config.theme)

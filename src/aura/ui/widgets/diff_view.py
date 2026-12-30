@@ -615,9 +615,6 @@ class DiffView(QTextEdit):
     def _prefix(self, kind: str) -> str:
         return {"add": "+", "del": "-", "hunk": "", "same": " ", "note": ""}.get(kind, " ")
 
-    def text_lines(self) -> list[str]:
-        return self.toPlainText().splitlines()
-
 
 class SideBySideDiffView(QWidget):
     """Two-column diff reconstructed from unified diff text.

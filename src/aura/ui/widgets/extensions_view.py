@@ -6,7 +6,6 @@ terminal, debugger).
 """
 from __future__ import annotations
 
-from aura.core.extension_catalog import catalog_items
 from aura.ui.qt import (
     QEasingCurve,
     QFrame,
@@ -76,8 +75,6 @@ _BUILTINS = [
 
 
 class ExtensionCard(QFrame):
-    toggle_requested = Signal(str, bool)
-    install_requested = Signal(str)
 
     def __init__(self, item: dict, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -120,25 +117,6 @@ class ExtensionCard(QFrame):
         lay.addLayout(text_col, 1)
 
         self.action_button: QToolButton | None = None
-        kind = item.get("kind")
-        if kind == "mcp":
-            self.action_button = QToolButton(self)
-            self.action_button.setObjectName("extensionAction")
-            enabled = bool(item.get("enabled", True))
-            self.action_button.setText("Disable" if enabled else "Enable")
-            self.action_button.setToolTip(
-                f"{'Disable' if enabled else 'Enable'} MCP server {item.get('id', '')}"
-            )
-            self.action_button.clicked.connect(self._emit_toggle)
-            lay.addWidget(self.action_button, 0, Qt.AlignmentFlag.AlignTop)
-        elif kind == "catalog":
-            self.action_button = QToolButton(self)
-            self.action_button.setObjectName("extensionAction")
-            self.action_button.setProperty("primary", True)
-            self.action_button.setText("Install")
-            self.action_button.setToolTip(f"Install the {item.get('name', '')} MCP server")
-            self.action_button.clicked.connect(self._emit_install)
-            lay.addWidget(self.action_button, 0, Qt.AlignmentFlag.AlignTop)
 
     def _title_row(self, item: dict) -> QVBoxLayout:
         """Name over a compact badge so narrow sidebars never clip the badge."""
@@ -150,13 +128,9 @@ class ExtensionCard(QFrame):
         name.setWordWrap(True)
         col.addWidget(name)
         badge_text = str(item.get("badge") or "")
-        if item.get("kind") == "mcp" and not item.get("enabled", True):
-            badge_text = "Disabled"
         if badge_text:
             badge = QLabel(badge_text, self)
             badge.setObjectName("extensionBadge")
-            is_disabled = item.get("kind") == "mcp" and not item.get("enabled", True)
-            badge.setProperty("disabled", is_disabled)
             badge.setWordWrap(False)
             badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
             col.addWidget(badge, 0, Qt.AlignmentFlag.AlignLeft)
@@ -203,17 +177,8 @@ class ExtensionCard(QFrame):
             glow=0.22 * self._hover,
         )
 
-    def _emit_toggle(self) -> None:
-        enabled = bool(self.item.get("enabled", True))
-        self.toggle_requested.emit(str(self.item.get("id") or ""), not enabled)
-
-    def _emit_install(self) -> None:
-        self.install_requested.emit(str(self.item.get("id") or ""))
-
 
 class ExtensionsView(QWidget):
-    extension_toggled = Signal(str, bool)
-    install_requested = Signal(str)
     refresh_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -282,28 +247,8 @@ class ExtensionsView(QWidget):
         self._items = list(items)
         self._rebuild()
 
-    def refresh_from_manager(self, manager) -> None:
-        items: list[dict] = []
-        if manager is not None:
-            servers = list(manager.servers())
-            servers.sort(key=lambda cfg: (not cfg.enabled, cfg.name.lower()))
-            for cfg in servers:
-                command = " ".join([cfg.command, *cfg.args]).strip()
-                items.append(
-                    {
-                        "id": cfg.name,
-                        "name": cfg.name,
-                        "description": f"MCP tool server \u00b7 {command}",
-                        "badge": "MCP",
-                        "kind": "mcp",
-                        "enabled": bool(cfg.enabled),
-                        "icon": "models",
-                    }
-                )
-        installed_names = {str(cfg.name) for cfg in manager.servers()} if manager is not None else set()
-        items.extend(catalog_items(installed_names))
-        items.extend(dict(entry, kind="builtin", enabled=True) for entry in _BUILTINS)
-        self.set_items(items)
+    def refresh_from_manager(self, manager=None) -> None:
+        self.set_items([dict(entry, kind="builtin", enabled=True) for entry in _BUILTINS])
 
     def items(self) -> list[dict]:
         return list(self._items)
@@ -322,8 +267,6 @@ class ExtensionsView(QWidget):
             if query and query not in haystack:
                 continue
             card = ExtensionCard(item, self.container)
-            card.toggle_requested.connect(self.extension_toggled.emit)
-            card.install_requested.connect(self.install_requested.emit)
             self.list_layout.addWidget(card)
             self._cards.append(card)
             shown += 1

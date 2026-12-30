@@ -10,7 +10,6 @@ try:
     from PySide6.QtGui import *  # noqa: F403
     from PySide6.QtWidgets import *  # noqa: F403
 
-    QT_BINDING = "PySide6"
     Signal = QtCore.Signal
     Slot = QtCore.Slot
     Property = QtCore.Property
@@ -20,7 +19,6 @@ except Exception:
     from PyQt6.QtGui import *  # noqa: F403
     from PyQt6.QtWidgets import *  # noqa: F403
 
-    QT_BINDING = "PyQt6"
     Signal = QtCore.pyqtSignal
     Slot = QtCore.pyqtSlot
     Property = QtCore.pyqtProperty

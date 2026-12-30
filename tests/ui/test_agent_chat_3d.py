@@ -14,15 +14,12 @@ from aura.ui.theme.chat_qss import chat_qss
 from aura.ui.theme.palettes import DARK, LIGHT
 from aura.ui.widgets.chat_3d import ChatSlab, paint_chat_slab
 from aura.ui.widgets.chat_cards import (
-    _BackgroundAgentCard,
     _CodeBlock,
     _FilesInspectedCard,
     _MessageBubble,
     _PlanCard,
-    _SubagentFanOutCard,
     _ThoughtCard,
     _ToolCard,
-    _VerificationGateCard,
 )
 from aura.ui.widgets.chat_panel import ChatPanel
 
@@ -112,18 +109,12 @@ def test_tool_card_repoints_its_slab_state(qapp) -> None:
 def test_remaining_agent_cards_share_the_painted_slab(qapp) -> None:
     cards = [
         _PlanCard(),
-        _SubagentFanOutCard(),
-        _VerificationGateCard(),
         _FilesInspectedCard(["a.py", "b.py"]),
-        _BackgroundAgentCard("run", "wt"),
     ]
     try:
         assert all(isinstance(card, ChatSlab) for card in cards)
         assert cards[0].kind() == "card"
         assert cards[1].kind() == "card"
-        assert cards[2].kind() == "tool"
-        assert cards[3].kind() == "card"
-        assert cards[4].state() == "run"
     finally:
         for card in cards:
             card.close()
@@ -140,21 +131,6 @@ def test_code_block_and_thought_card_are_painted_slabs(qapp) -> None:
     finally:
         block.close()
         thought.close()
-
-
-def test_agent_card_states_follow_their_outcome(qapp) -> None:
-    agent = _BackgroundAgentCard("run")
-    gate = _VerificationGateCard()
-    try:
-        agent.finish(ok=False)
-        assert agent.state() == "fail"
-        gate.set_result(True, 0, "", "pytest")
-        assert gate.state() == "done"
-        gate.set_result(False, 1, "boom", "pytest")
-        assert gate.state() == "fail"
-    finally:
-        agent.close()
-        gate.close()
 
 
 def test_composer_is_a_chat_slab_and_focus_lights_it(qapp, app_state) -> None:

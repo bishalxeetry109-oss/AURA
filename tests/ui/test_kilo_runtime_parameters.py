@@ -20,7 +20,6 @@ def test_kilo_mode_exposes_and_persists_runtime_parameters(qapp, app_state) -> N
     panel._enter_kilo_mode()
 
     assert panel.params_btn.isHidden() is False
-    assert panel.tools_enabled_chk.isHidden() is True
     panel.params_btn.setChecked(True)
     assert panel._params_bar.isHidden() is False
 
@@ -47,23 +46,6 @@ def test_kilo_mode_exposes_and_persists_runtime_parameters(qapp, app_state) -> N
     assert saved["ai"]["ollama_keep_alive"] == "30m"
     assert panel.budget_chip.toolTip().count("16,384") == 0
 
-    assert panel.lean_tools_chk.isHidden() is False
-    panel.lean_tools_chk.setChecked(True)
-    assert ai.lean_local_tools is True
-    saved = json.loads(app_state.config_service.path.read_text(encoding="utf-8"))
-    assert saved["ai"]["lean_local_tools"] is True
-    assert set(panel._kilo_mcp_read_only_tools()) == {
-        "kali-ide-context_ide_read_file",
-        "kali-ide-context_ide_list_files",
-        "kali-ide-context_ide_search_code",
-        "kali-ide-context_ide_git_diff",
-        "kali-ide-context_ide_git_status",
-        "kali-ide-proposals_ide_propose_edit",
-        "kali-ide-proposals_ide_propose_file",
-        "kali-ide-proposals_ide_propose_delete",
-        "kali-ide-proposals_ide_propose_rename",
-        "kali-ide-proposals_ide_list_proposals",
-    }
 
 
 def test_kilo_config_writes_top_p(tmp_path) -> None:

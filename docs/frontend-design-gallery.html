@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>KALI IDE — Aurora Glass frontend gallery</title>
+<style>
+  :root {
+    --bg: #0b0d14;
+    --panel: rgba(255, 255, 255, 0.035);
+    --panel-hi: rgba(255, 255, 255, 0.06);
+    --line: rgba(255, 255, 255, 0.09);
+    --text: #e9ecf4;
+    --muted: #98a0b4;
+    --accent: #7c9bff;
+    --accent-2: #22d3ee;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 48px 40px 80px;
+    background:
+      radial-gradient(1200px 600px at 82% -8%, rgba(124, 155, 255, 0.18), transparent 60%),
+      radial-gradient(900px 520px at 6% 102%, rgba(34, 211, 238, 0.12), transparent 60%),
+      var(--bg);
+    color: var(--text);
+    font-family: "Inter", "Segoe UI", system-ui, sans-serif;
+    line-height: 1.5;
+  }
+  header { max-width: 1180px; margin: 0 auto 40px; }
+  .eyebrow {
+    font-size: 12px; letter-spacing: 0.16em; text-transform: uppercase;
+    color: var(--accent-2); margin: 0 0 10px;
+  }
+  h1 { font-size: 34px; line-height: 1.15; margin: 0 0 12px; letter-spacing: -0.01em; }
+  .lede { color: var(--muted); max-width: 760px; margin: 0; font-size: 15px; }
+  .stats { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 22px; }
+  .stat {
+    border: 1px solid var(--line); background: var(--panel);
+    border-radius: 12px; padding: 10px 14px; min-width: 132px;
+  }
+  .stat b { display: block; font-size: 20px; }
+  .stat span { color: var(--muted); font-size: 12px; }
+  main { max-width: 1180px; margin: 0 auto; display: grid; gap: 26px; }
+  section {
+    border: 1px solid var(--line); background: var(--panel);
+    border-radius: 18px; padding: 22px 22px 18px;
+  }
+  section h2 { margin: 0 0 6px; font-size: 19px; }
+  section p { margin: 0 0 14px; color: var(--muted); font-size: 14px; }
+  .shots { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
+  figure { margin: 0; }
+  figure img {
+    width: 100%; display: block; border-radius: 12px;
+    border: 1px solid var(--line); background: #11141c;
+  }
+  figcaption { margin-top: 7px; font-size: 12px; color: var(--muted); }
+  .meta { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+  .tag {
+    font-size: 11px; letter-spacing: 0.02em; color: var(--accent);
+    border: 1px solid rgba(124, 155, 255, 0.32); background: rgba(124, 155, 255, 0.08);
+    border-radius: 999px; padding: 3px 10px;
+  }
+  footer { max-width: 1180px; margin: 44px auto 0; color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<header>
+  <p class="eyebrow">KALI IDE · Aurora Glass / Luminous Depth</p>
+  <h1>Frontend upgrade gallery</h1>
+  <p class="lede">
+    Every surface of the desktop workbench lifted onto one design language: a single
+    token model, one glass material, one depth and motion pack, one type scale, and one
+    stylesheet layer per surface appended in a fixed order.
+  </p>
+  <div class="stats">
+    <div class="stat"><b>11</b><span>themes (3 light)</span></div>
+    <div class="stat"><b>9</b><span>surface layers</span></div>
+    <div class="stat"><b>13</b><span>upgrade test files</span></div>
+    <div class="stat"><b>AA</b><span>contrast, all palettes</span></div>
+  </div>
+</header>
+
+<main>
+  <section>
+    <h2>Main section</h2>
+    <p>Workspace context bar, active-tab glow, editor-group rim, breadcrumbs and the minimap hairline.</p>
+    <div class="shots">
+      <figure><img src="screenshots/main-section-dark.png" alt="Main section dark" /><figcaption>Dark</figcaption></figure>
+      <figure><img src="screenshots/main-section-light.png" alt="Main section light" /><figcaption>Light</figcaption></figure>
+      <figure><img src="screenshots/main-section-split.png" alt="Split editor groups" /><figcaption>Split groups</figcaption></figure>
+    </div>
+    <div class="meta"><span class="tag">qss/main_section.py</span><span class="tag">test_main_section_upgrade.py</span></div>
+  </section>
+
+  <section>
+    <h2>Review surface</h2>
+    <p>Side-by-side diff column bar and the diff / change-set review dialogs rebuilt as header card, mode bar, hunk cards and action bar.</p>
+    <div class="shots">
+      <figure><img src="screenshots/review-surface-dialog-dark.png" alt="Review dialog dark" /><figcaption>Review dialog — dark</figcaption></figure>
+      <figure><img src="screenshots/review-surface-dialog-light.png" alt="Review dialog light" /><figcaption>Review dialog — light</figcaption></figure>
+      <figure><img src="screenshots/review-surface-diff.png" alt="Side by side diff" /><figcaption>Side-by-side diff</figcaption></figure>
+    </div>
+    <div class="meta"><span class="tag">qss/review_surface.py</span><span class="tag">test_review_surface_upgrade.py</span></div>
+  </section>
+
+  <section>
+    <h2>Panel views</h2>
+    <p>Ports, Git details, Tasks &amp; Tests and the Debug Console share the bottom dock frame and a recessed mono output well.</p>
+    <div class="shots">
+      <figure><img src="screenshots/panel-views-git.png" alt="Git details" /><figcaption>Git details</figcaption></figure>
+      <figure><img src="screenshots/panel-views-tasks.png" alt="Tasks and tests" /><figcaption>Tasks &amp; tests</figcaption></figure>
+      <figure><img src="screenshots/panel-views-ports.png" alt="Ports" /><figcaption>Ports</figcaption></figure>
+      <figure><img src="screenshots/panel-views-debug-console.png" alt="Debug console" /><figcaption>Debug console</figcaption></figure>
+    </div>
+    <div class="meta"><span class="tag">qss/panel_views.py</span><span class="tag">test_panel_views_upgrade.py</span></div>
+  </section>
+
+  <section>
+    <h2>Notifications</h2>
+    <p>Notification center header and footer framing, toast stack, and unread badge on the status-bar button.</p>
+    <div class="shots">
+      <figure><img src="screenshots/notification-surface-dark.png" alt="Notifications dark" /><figcaption>Dark</figcaption></figure>
+      <figure><img src="screenshots/notification-surface-light.png" alt="Notifications light" /><figcaption>Light</figcaption></figure>
+    </div>
+    <div class="meta"><span class="tag">qss/notifications.py</span><span class="tag">test_notification_surface_upgrade.py</span></div>
+  </section>
+
+  <section>
+    <h2>Auxiliary surfaces</h2>
+    <p>Timeline version diff dialog, terminal find bar, markdown preview and the keybinding capture row.</p>
+    <div class="shots">
+      <figure><img src="screenshots/auxiliary-timeline-diff-dark.png" alt="Timeline diff dark" /><figcaption>Timeline diff — dark</figcaption></figure>
+      <figure><img src="screenshots/auxiliary-timeline-diff-light.png" alt="Timeline diff light" /><figcaption>Timeline diff — light</figcaption></figure>
+    </div>
+    <div class="meta"><span class="tag">qss/auxiliary_surfaces.py</span><span class="tag">test_auxiliary_surfaces_upgrade.py</span></div>
+  </section>
+
+  <section>
+    <h2>Agent dock cards</h2>
+    <p>Implementation plans, change-set proposals, coordination and recovery notices share one glass card with a single accent call to action.</p>
+    <div class="shots">
+      <figure><img src="screenshots/agent-cards-dark.png" alt="Agent cards dark" /><figcaption>Dark</figcaption></figure>
+      <figure><img src="screenshots/agent-cards-light.png" alt="Agent cards light" /><figcaption>Light</figcaption></figure>
+    </div>
+    <div class="meta"><span class="tag">qss/agent_cards.py</span><span class="tag">test_agent_cards_surface.py</span></div>
+  </section>
+
+  <section>
+    <h2>Settings pages</h2>
+    <p>Titled groups inside each page card, bare toggles driven by the row label, and search that hides empty groups.</p>
+    <div class="shots">
+      <figure><img src="screenshots/settings-pages-general-dark.png" alt="Settings general dark" /><figcaption>General — dark</figcaption></figure>
+      <figure><img src="screenshots/settings-pages-general-light.png" alt="Settings general light" /><figcaption>General — light</figcaption></figure>
+      <figure><img src="screenshots/settings-pages-editor-dark.png" alt="Settings editor dark" /><figcaption>Editor — dark</figcaption></figure>
+      <figure><img src="screenshots/settings-pages-ai-dark.png" alt="Settings AI dark" /><figcaption>AI &amp; Usage — dark</figcaption></figure>
+      <figure><img src="screenshots/settings-pages-mcp-dark.png" alt="Settings MCP dark" /><figcaption>MCP Servers — dark</figcaption></figure>
+    </div>
+    <div class="meta"><span class="tag">qss/settings_pages.py</span><span class="tag">test_settings_pages_upgrade.py</span></div>
+  </section>
+
+  <section>
+    <h2>Title strip &amp; status bar</h2>
+    <p>The brand mark clears the first menu by 6 px; empty status chips collapse instead of drawing blank pills.</p>
+    <div class="shots">
+      <figure><img src="screenshots/title-strip-dark.png" alt="Title strip dark" /><figcaption>Title strip — dark</figcaption></figure>
+      <figure><img src="screenshots/title-strip-light.png" alt="Title strip light" /><figcaption>Title strip — light</figcaption></figure>
+      <figure><img src="screenshots/status-bar-dark.png" alt="Status bar dark" /><figcaption>Status bar — dark</figcaption></figure>
+      <figure><img src="screenshots/status-bar-light.png" alt="Status bar light" /><figcaption>Status bar — light</figcaption></figure>
+    </div>
+    <div class="meta"><span class="tag">test_title_strip_polish.py</span><span class="tag">test_status_bar_chips.py</span></div>
+  </section>
+
+  <section>
+    <h2>Editor minimap</h2>
+    <p>Density strokes read as structure, the viewport thumb is rounded and lifts to the accent colour on hover or drag.</p>
+    <div class="shots">
+      <figure><img src="screenshots/editor-minimap-dark.png" alt="Minimap dark" /><figcaption>Dark</figcaption></figure>
+      <figure><img src="screenshots/editor-minimap-light.png" alt="Minimap light" /><figcaption>Light</figcaption></figure>
+    </div>
+    <div class="meta"><span class="tag">test_minimap_polish.py</span></div>
+  </section>
+
+  <section>
+    <h2>Nord — arctic slate</h2>
+    <p>Polar-night surfaces, snow-storm text, frost accent and a violet aurora highlight.</p>
+    <div class="shots">
+      <figure><img src="screenshots/nord-theme-workspace.png" alt="Nord workspace" /><figcaption>Workspace</figcaption></figure>
+      <figure><img src="screenshots/nord-theme-empty.png" alt="Nord start page" /><figcaption>Start page</figcaption></figure>
+    </div>
+    <div class="meta"><span class="tag">test_nord_theme.py</span></div>
+  </section>
+
+  <section>
+    <h2>Solar — warm daylight</h2>
+    <p>Parchment canvas, espresso ink, amber accent and a sunset aurora ribbon — the second light palette.</p>
+    <div class="shots">
+      <figure><img src="screenshots/solar-theme-workspace.png" alt="Solar workspace" /><figcaption>Workspace</figcaption></figure>
+      <figure><img src="screenshots/solar-theme-settings.png" alt="Solar settings" /><figcaption>Settings</figcaption></figure>
+    </div>
+    <div class="meta"><span class="tag">test_solar_theme.py</span><span class="tag">test_theme_contrast.py</span></div>
+  </section>
+
+  <section>
+    <h2>Dialogs, menus &amp; palettes</h2>
+    <p>The overlays share the same header card, glass surface and mono metadata: command palette, File menu, Keyboard Shortcuts, the hunk staging dialog and the Model Settings dialog.</p>
+    <div class="shots">
+      <figure><img src="screenshots/command-palette-dark.png" alt="Command palette" /><figcaption>Command palette</figcaption></figure>
+      <figure><img src="screenshots/file-menu-dark.png" alt="File menu" /><figcaption>File menu</figcaption></figure>
+      <figure><img src="screenshots/keybindings-dialog-dark.png" alt="Keyboard Shortcuts dialog" /><figcaption>Keyboard Shortcuts</figcaption></figure>
+      <figure><img src="screenshots/hunk-dialog-dark.png" alt="Stage hunks dialog" /><figcaption>Stage hunks</figcaption></figure>
+      <figure><img src="screenshots/model-dialog-dark.png" alt="Model Settings dialog" /><figcaption>Model Settings</figcaption></figure>
+    </div>
+  </section>
+
+  <section>
+    <h2>Theme parity — all ten palettes</h2>
+    <p>The same Settings page rendered from the same stylesheet stack in every palette: aurora, cursor, cyber, dark, kali, light, nord, obsidian, sakura, solar.</p>
+    <div class="shots">
+      <figure><img src="screenshots/theme-settings-contact-sheet.png" alt="Settings page in every palette" /><figcaption>Ten-palette contact sheet</figcaption></figure>
+    </div>
+  </section>
+
+  <section>
+    <h2>Shell sizes</h2>
+    <p>Verified at 1280 × 760, 1920 × 1080 and 150 % device pixel ratio — chrome compacts, text and icons scale, nothing clips.</p>
+    <div class="shots">
+      <figure><img src="screenshots/qa-shell-narrow.png" alt="Narrow shell" /><figcaption>1280 × 760</figcaption></figure>
+      <figure><img src="screenshots/qa-shell-wide.png" alt="Wide shell" /><figcaption>1920 × 1080</figcaption></figure>
+      <figure><img src="screenshots/qa-shell-dpi-150.png" alt="Shell at 150% scaling" /><figcaption>150 % device pixel ratio</figcaption></figure>
+    </div>
+  </section>
+</main>
+
+<footer>
+  Layer order in <code>build_qss</code>: base → clean → chat → status buttons → page shell →
+  glass → components → sidebar → depth → main section → compact → sidebar suite →
+  review surface → panel views → notifications → auxiliary surfaces → settings pages →
+  agent cards.
+</footer>
+</body>
+</html>

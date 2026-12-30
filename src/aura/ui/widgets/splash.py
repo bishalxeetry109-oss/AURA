@@ -13,6 +13,7 @@ import time
 
 from aura.ui.qt import (
     QApplication,
+    QBrush,
     QColor,
     QEasingCurve,
     QLabel,
@@ -36,6 +37,7 @@ from aura.ui.widgets.premium_pages import GradientTextLabel
 SPLASH_WIDTH = 560
 SPLASH_HEIGHT = 360
 CORNER_RADIUS = 22.0
+HANDOFF_MS = 360
 
 
 class SplashScreen(QWidget):
@@ -65,6 +67,7 @@ class SplashScreen(QWidget):
         self._phase = 0.0
         self._started = time.monotonic()
         self._dismissing = False
+        self._handoff = 0.0
         self._fade: QVariantAnimation | None = None
         self._timer = QTimer(self)
         self._timer.setInterval(33)
@@ -88,10 +91,6 @@ class SplashScreen(QWidget):
         self._subtitle = QLabel("Local-first autonomous AI coding environment", self)
         self._subtitle.setObjectName("splashSubtitle")
         self._subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        muted = str(self._tokens.get("text_muted") or "#989aa3")
-        self._subtitle.setStyleSheet(
-            f"color: {muted}; font-size: 9.5pt; background: transparent; border: none;"
-        )
         layout.addWidget(self._subtitle)
         layout.addStretch(1)
         for child in (self._mark, self._title, self._subtitle):
@@ -115,8 +114,12 @@ class SplashScreen(QWidget):
         super().hideEvent(event)
         self._timer.stop()
 
+    def handoff_progress(self) -> float:
+        """Progress of the orbit-ring handoff that dissolves the splash."""
+        return float(self._handoff)
+
     def dismiss(self) -> None:
-        """Fade the splash out and close it (instant under reduced motion)."""
+        """Expand the orbit ring and fade the splash out (instant under reduced motion)."""
         if self._dismissing:
             return
         self._dismissing = True
@@ -124,15 +127,20 @@ class SplashScreen(QWidget):
         if not self._animated:
             self.close()
             return
-        fade = QVariantAnimation(self)
-        fade.setDuration(220)
-        fade.setStartValue(1.0)
-        fade.setEndValue(0.0)
-        fade.setEasingCurve(QEasingCurve.Type.OutCubic)
-        fade.valueChanged.connect(lambda value: self.setWindowOpacity(float(value)))
-        fade.finished.connect(self.close)
-        self._fade = fade
-        fade.start()
+        handoff = QVariantAnimation(self)
+        handoff.setDuration(HANDOFF_MS)
+        handoff.setStartValue(0.0)
+        handoff.setEndValue(1.0)
+        handoff.setEasingCurve(QEasingCurve.Type.OutCubic)
+        handoff.valueChanged.connect(self._on_handoff_value)
+        handoff.finished.connect(self.close)
+        self._fade = handoff
+        handoff.start()
+
+    def _on_handoff_value(self, value) -> None:
+        self._handoff = max(0.0, min(1.0, float(value)))
+        self.setWindowOpacity(max(0.0, 1.0 - self._handoff * 1.15))
+        self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
         painter = QPainter(self)
@@ -169,7 +177,49 @@ class SplashScreen(QWidget):
         )
 
         self._paint_beam(painter, accent)
+        self._paint_handoff(painter)
         painter.end()
+
+    def _paint_handoff(self, painter: QPainter) -> None:
+        """Bloom the logo's orbit ring outward as the splash hands off."""
+        t = self._handoff
+        if t <= 0.0:
+            return
+        mark = self._mark
+        center = QPointF(mark.mapTo(self, mark.rect().center()))
+        aurora = self._tokens.get("aurora")
+        if isinstance(aurora, (list, tuple)) and len(aurora) >= 3:
+            colors = (str(aurora[0]), str(aurora[1]), str(aurora[2]))
+        else:
+            colors = ("#4d6bff", "#8b5cf6", "#22d3ee")
+        reach = math.hypot(self.width(), self.height()) * 1.05
+        start = float(min(mark.width(), mark.height())) * 0.52
+        painter.save()
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for delay, strength in ((0.0, 1.0), (0.18, 0.6)):
+            local = max(0.0, (t - delay) / max(0.01, 1.0 - delay))
+            if local <= 0.0:
+                continue
+            radius = start + (reach - start) * local
+            alpha = int(170 * strength * (1.0 - local) ** 1.4)
+            if alpha <= 2:
+                continue
+            grad = QLinearGradient(
+                center.x() - radius,
+                center.y() - radius,
+                center.x() + radius,
+                center.y() + radius,
+            )
+            grad.setColorAt(0.0, QColor(colors[2]))
+            grad.setColorAt(0.5, QColor(255, 255, 255))
+            grad.setColorAt(1.0, QColor(colors[1]))
+            painter.setPen(QPen(QBrush(grad), max(1.0, 2.6 * (1.0 - 0.6 * local))))
+            painter.save()
+            painter.translate(center)
+            painter.rotate(-22.0)
+            painter.drawEllipse(QPointF(0.0, 0.0), radius * 1.08, radius * 0.42)
+            painter.restore()
+        painter.restore()
 
     def _paint_beam(self, painter: QPainter, accent: QColor) -> None:
         left = self.width() * 0.5 - 96.0

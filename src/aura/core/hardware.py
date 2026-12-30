@@ -21,8 +21,6 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 _ARM_MACHINES = {"arm64", "aarch64", "arm", "armv8", "armv8l"}
-_ARM_CPU_HINTS = ("snapdragon", "qualcomm", "arm", "apple")
-
 
 @dataclass
 class HardwareSnapshot:
@@ -61,11 +59,6 @@ class HardwareSnapshot:
     @property
     def ram_available_gb(self) -> float | None:
         return self.ram_available_bytes / (1024 ** 3) if self.ram_available_bytes else None
-
-    @property
-    def dedicated_vram_gb(self) -> float | None:
-        return self.gpu_vram_bytes / (1024 ** 3) if self.gpu_vram_bytes else None
-
 
 def detect_hardware(path: str | None = None) -> HardwareSnapshot:
     try:
@@ -106,7 +99,6 @@ def detect_hardware(path: str | None = None) -> HardwareSnapshot:
     _fill_acceleration(snap)
     return snap
 
-
 def _architecture(machine: str, system: str) -> str:
     lowered = (machine or "").lower()
     if lowered in _ARM_MACHINES or lowered.startswith(("arm", "aarch")):
@@ -119,7 +111,6 @@ def _architecture(machine: str, system: str) -> str:
         return "x86_64"
     return lowered or "unknown"
 
-
 def _is_arm64(machine: str, system: str = "") -> bool:
     lowered = (machine or "").lower()
     if lowered in {"arm64", "aarch64", "armv8", "armv8l"}:
@@ -131,13 +122,11 @@ def _is_arm64(machine: str, system: str = "") -> bool:
     except Exception:
         return False
 
-
 def _disk_free(path: str) -> int | None:
     try:
         return shutil.disk_usage(path).free
     except Exception:
         return None
-
 
 def _cpu_model(machine: str = "") -> str:
     system = platform.system()
@@ -194,7 +183,6 @@ def _cpu_model(machine: str = "") -> str:
         pass
     return machine or ""
 
-
 def _fill_memory(snap: HardwareSnapshot) -> None:
     try:
         import ctypes
@@ -243,7 +231,6 @@ def _fill_memory(snap: HardwareSnapshot) -> None:
     except Exception:
         snap.notes.append("RAM size unavailable")
 
-
 def _fill_gpu(snap: HardwareSnapshot) -> None:
     nvidia = shutil.which("nvidia-smi")
     if nvidia:
@@ -277,7 +264,6 @@ def _fill_gpu(snap: HardwareSnapshot) -> None:
                 "Qualcomm Adreno GPU detected (ARM64). It is not NVIDIA CUDA; "
                 "local inference runs on CPU/shared memory."
             )
-
 
 def _probe_nvidia(binary: str) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
@@ -316,7 +302,6 @@ def _probe_nvidia(binary: str) -> list[dict[str, Any]]:
         pass
     return out
 
-
 def _probe_windows_gpus() -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     try:
@@ -349,7 +334,6 @@ def _probe_windows_gpus() -> list[dict[str, Any]]:
         pass
     return out
 
-
 def _windows_gpu_record(item: Any) -> dict[str, Any] | None:
     """Normalize one Win32_VideoController record without trusting AdapterRAM=0."""
     if not isinstance(item, dict):
@@ -374,7 +358,6 @@ def _windows_gpu_record(item: Any) -> dict[str, Any] | None:
         "shared_memory": shared if shared else (None if adapter_bytes is None else False),
     }
 
-
 def _probe_macos_gpus() -> list[dict[str, Any]]:
     name = "Apple GPU" if _is_arm64(platform.machine()) else ""
     if not name:
@@ -389,14 +372,12 @@ def _probe_macos_gpus() -> list[dict[str, Any]]:
         }
     ]
 
-
 def _select_primary_gpu(gpus: list[dict[str, Any]]) -> dict[str, Any]:
     for gpu in gpus:
         vram = gpu.get("vram_bytes")
         if isinstance(vram, int) and vram > 0:
             return gpu
     return gpus[0]
-
 
 def _is_shared_gpu(name: str, vendor: str) -> bool:
     lowered = (name or "").lower()
@@ -407,7 +388,6 @@ def _is_shared_gpu(name: str, vendor: str) -> bool:
     if vendor == "AMD" and ("radeon graphics" in lowered or "apu" in lowered):
         return True
     return False
-
 
 def _vendor_from_name(name: str) -> str:
     n = (name or "").lower()
@@ -422,7 +402,6 @@ def _vendor_from_name(name: str) -> str:
     if "qualcomm" in n or "adreno" in n or "snapdragon" in n:
         return "Qualcomm"
     return ""
-
 
 def _fill_acceleration(snap: HardwareSnapshot) -> None:
     vendors = {str(g.get("vendor") or _vendor_from_name(str(g.get("name") or ""))) for g in snap.gpus}
@@ -453,3 +432,15 @@ def _fill_acceleration(snap: HardwareSnapshot) -> None:
         return
     snap.acceleration = "cpu-or-unknown"
     snap.acceleration_capable = False
+
+
+def platform_cpu_only() -> bool:
+    """True on platforms where Ollama has no hardware acceleration path."""
+    import platform
+
+    return platform.system() == "Windows" and platform.machine().lower() in {
+        "arm64",
+        "aarch64",
+        "armv8",
+        "armv8l",
+    }

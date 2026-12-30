@@ -76,6 +76,20 @@ CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(
     name, qualified, signature, path,
     content='symbols', content_rowid='id'
 );
+CREATE TRIGGER IF NOT EXISTS symbols_ai AFTER INSERT ON symbols BEGIN
+    INSERT INTO symbols_fts(rowid, name, qualified, signature, path)
+    VALUES (new.id, new.name, new.qualified, new.signature, new.path);
+END;
+CREATE TRIGGER IF NOT EXISTS symbols_ad AFTER DELETE ON symbols BEGIN
+    INSERT INTO symbols_fts(symbols_fts, rowid, name, qualified, signature, path)
+    VALUES ('delete', old.id, old.name, old.qualified, old.signature, old.path);
+END;
+CREATE TRIGGER IF NOT EXISTS symbols_au AFTER UPDATE OF name, qualified, signature, path ON symbols BEGIN
+    INSERT INTO symbols_fts(symbols_fts, rowid, name, qualified, signature, path)
+    VALUES ('delete', old.id, old.name, old.qualified, old.signature, old.path);
+    INSERT INTO symbols_fts(rowid, name, qualified, signature, path)
+    VALUES (new.id, new.name, new.qualified, new.signature, new.path);
+END;
 """
 
 
@@ -294,12 +308,6 @@ class SymbolIndex:
         except sqlite3.Error:
             pass
 
-    def rebuild_fts(self) -> None:
-        """Rebuild the FTS5 index after a batch of index_file calls."""
-        with self._lock:
-            self._conn.execute("INSERT INTO symbols_fts(symbols_fts) VALUES('rebuild')")
-            self._conn.commit()
-
     def close(self) -> None:
         with self._lock:
             self._conn.close()
@@ -309,7 +317,6 @@ class SymbolIndex:
         root: str | Path,
         path: str | Path,
         *,
-        rebuild_fts: bool = True,
         commit: bool = True,
     ) -> int:
         """Index one file; returns symbol count (0 = unchanged or skipped)."""
@@ -371,8 +378,8 @@ class SymbolIndex:
                     for s in symbols
                 ],
             )
-            if rebuild_fts:
-                self._conn.execute("INSERT INTO symbols_fts(symbols_fts) VALUES('rebuild')")
+            # FTS stays in sync through the symbols_* triggers, so a single
+            # file update never pays a full corpus rebuild.
             if commit:
                 self._conn.commit()
         return len(symbols)
@@ -381,7 +388,6 @@ class SymbolIndex:
         """Walk the project and index new/changed files only. Returns stats."""
         base = Path(root).resolve()
         indexed = 0
-        symbols_total = 0
         scanned = 0
         if not base.is_dir():
             return {"files": 0, "symbols": 0, "changed": 0}
@@ -394,14 +400,12 @@ class SymbolIndex:
                 if path.suffix.lower() not in _LANG_BY_SUFFIX or _is_secret(name):
                     continue
                 scanned += 1
-                count = self.index_file(base, path, rebuild_fts=False, commit=False)
+                count = self.index_file(base, path, commit=False)
                 if count:
                     indexed += 1
-                    symbols_total += count
             if scanned >= max_files:
                 break
         with self._lock:
-            self._conn.execute("INSERT INTO symbols_fts(symbols_fts) VALUES('rebuild')")
             self._conn.commit()
             row = self._conn.execute(
                 "SELECT COUNT(*) AS c FROM symbols WHERE project_root=?", (str(base),)
@@ -455,6 +459,11 @@ class SymbolIndex:
             }
         for dirpath, dirnames, filenames in os.walk(base):
             dirnames[:] = sorted(d for d in dirnames if d not in IGNORE_DIRS)
+            try:
+                rel_dir = Path(dirpath).relative_to(base).as_posix()
+            except ValueError:
+                continue
+            prefix = "" if rel_dir in ("", ".") else f"{rel_dir}/"
             for name in sorted(filenames):
                 if scanned >= max_files:
                     break
@@ -462,7 +471,7 @@ class SymbolIndex:
                 if path.suffix.lower() not in _LANG_BY_SUFFIX or _is_secret(name):
                     continue
                 scanned += 1
-                rel = path.resolve().relative_to(base).as_posix()
+                rel = f"{prefix}{name}"
                 known = indexed.get(rel)
                 if known is not None:
                     try:
@@ -498,12 +507,8 @@ class SymbolIndex:
             if self.remove_file(base, rel):
                 removed += 1
         for rel in diff["changed"]:
-            if self.index_file(base, rel, rebuild_fts=False):
+            if self.index_file(base, rel):
                 relisted += 1
-        with self._lock:
-            if diff["changed"] or diff["deleted"]:
-                self._conn.execute("INSERT INTO symbols_fts(symbols_fts) VALUES('rebuild')")
-                self._conn.commit()
         return {"changed": relisted, "deleted": removed}
 
     def hash_file(self, path: str | Path) -> str:

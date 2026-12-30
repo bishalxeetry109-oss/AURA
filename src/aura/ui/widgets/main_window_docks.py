@@ -21,6 +21,7 @@ from aura.ui.theme.tokens import BREAKPOINTS, PANEL
 from aura.ui.widgets.dock_motion import DockEnterSettle, DockExitGhost
 from aura.ui.widgets.file_icons import ui_icon
 from aura.ui.widgets.living_chrome import ChromePointerLight, DockRevealWash
+from aura.ui.widgets.rail_header import RailHeaderSlab
 from aura.ui.widgets.titlebar_controls import PanelControlButton
 
 
@@ -33,7 +34,7 @@ class MainWindowDocksMixin:
         toggle_cb: Callable[[], None],
         extra_buttons: list[tuple[str, str, Callable[[], None]]] | None = None,
     ) -> None:
-        title_bar = QWidget()
+        title_bar = RailHeaderSlab()
         title_bar.setObjectName("dockTitleBar")
         lay = QHBoxLayout(title_bar)
         lay.setContentsMargins(10, 0, 6, 0)

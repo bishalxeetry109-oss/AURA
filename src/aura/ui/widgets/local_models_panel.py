@@ -6,22 +6,12 @@ controls. No silent installs or model downloads.
 from __future__ import annotations
 
 import queue
-import shlex
 import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from aura.ai.model_capabilities import (
-    CAP_TEXT_VERIFIED,
-    CAP_TOOL_CALL_UNSUPPORTED,
-    CAP_TOOL_CALL_VERIFIED,
-    CAP_TOOL_SELECTION_UNRELIABLE,
-    CAP_VERIFICATION_FAILED,
-    ModelCapabilityStore,
-    resolve_capability_state,
-)
 from aura.ai.model_catalog import default_context_for, installation_plan, recommend_profiles
 from aura.ai.model_manager import ModelManager
 from aura.ai.tool_call_validation import validate_tool_call_sync
@@ -40,7 +30,6 @@ from aura.integrations.kilo_config import (
 from aura.integrations.ollama_runtime import OllamaRuntimeManager
 from aura.ui.qt import (
     QAbstractItemView,
-    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -55,7 +44,6 @@ from aura.ui.qt import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
-    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -64,7 +52,6 @@ from aura.ui.qt import (
     QSpinBox,
     Qt,
     QTimer,
-    QToolButton,
     QVBoxLayout,
     QWidget,
     Signal,
@@ -73,11 +60,6 @@ from aura.ui.qt import (
 from aura.ui.widgets.depth_empty import DepthEmptyState
 from aura.ui.widgets.page_header import PageHeader
 from aura.ui.widgets.premium_pages import GlassListDelegate, GlassSection, ModelRowDelegate, StatPill
-
-
-class _WorkerSignals(QWidget):
-    # Separate QObject-like signal carrier not needed; use panel signals.
-    pass
 
 
 def _now_iso() -> str:
@@ -94,10 +76,9 @@ class LocalModelsPanel(QWidget):
     _refresh_done = Signal(object, str)  # payload, error
     _bg_done = Signal(object)  # zero-arg callable marshalled onto the GUI thread
 
-    def __init__(self, parent: QWidget | None = None, *, capability_store: ModelCapabilityStore | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._mgr = OllamaRuntimeManager()
-        self._caps = capability_store or ModelCapabilityStore()
         self._pull_cancel = threading.Event()
         self._pulling = False
         self._refreshing = False
@@ -109,7 +90,9 @@ class LocalModelsPanel(QWidget):
         self._refresh_thread: threading.Thread | None = None
         self._refresh_results: queue.Queue = queue.Queue()
         self._refresh_timer = QTimer(self)
-        self._refresh_timer.setInterval(50)
+        # Poll the background probe thread at 5 Hz instead of 20 Hz; the
+        # result arrives within ~200 ms and the GUI thread stays quieter.
+        self._refresh_timer.setInterval(200)
         self._refresh_timer.timeout.connect(self._poll_refresh_result)
         self._last_hardware_snapshot = None
         self._refresh_started_once = False
@@ -326,17 +309,6 @@ class LocalModelsPanel(QWidget):
         self.smoke_btn.clicked.connect(self.smoke_test_selected)
         self.validate_btn = QPushButton("Validate tool calls")
         self.validate_btn.clicked.connect(self.validate_tool_calls_selected)
-        self.probe_btn = QPushButton("Capability probe")
-        self.probe_btn.setToolTip(
-            "Run the 5-point live capability matrix (Chat, Stream, JSON, Tool Call, Loop)"
-        )
-        self.probe_btn.clicked.connect(self.capability_probe_selected)
-        self.verify_agent_btn = QPushButton("Verify agent")
-        self.verify_agent_btn.setToolTip(
-            "Verify plain text and a real read-only MCP tool call through Kilo ACP "
-            "in a temporary workspace (can take several minutes)"
-        )
-        self.verify_agent_btn.clicked.connect(self.verify_agent_capability_selected)
         self.load_btn = QPushButton("Load")
         self.load_btn.clicked.connect(self.load_selected)
         self.unload_btn = QPushButton("Unload")
@@ -349,8 +321,6 @@ class LocalModelsPanel(QWidget):
             self.inspect_btn,
             self.smoke_btn,
             self.validate_btn,
-            self.probe_btn,
-            self.verify_agent_btn,
             self.load_btn,
             self.unload_btn,
             self.delete_btn,
@@ -390,24 +360,6 @@ class LocalModelsPanel(QWidget):
             mrow2.addWidget(b)
         mrow2.addStretch()
         models_layout.addLayout(mrow2)
-
-        role_row = QHBoxLayout()
-        role_row.setSpacing(8)
-        self.role_combo = QComboBox()
-        self.role_combo.addItem("Coding agent", "coding_agent")
-        self.role_combo.addItem("Fast assistant", "fast_assistant")
-        self.role_combo.addItem("Code review", "code_review")
-        self.role_combo.addItem("Prompt enhancement", "prompt_enhancement")
-        self.role_combo.addItem("Documentation", "documentation")
-        self.assign_role_btn = QPushButton("Assign selected to role")
-        self.assign_role_btn.setObjectName("compactButton")
-        self.assign_role_btn.setProperty("secondary", True)
-        self.assign_role_btn.clicked.connect(self._assign_role_clicked)
-        role_row.addWidget(QLabel("Role"))
-        role_row.addWidget(self.role_combo)
-        role_row.addWidget(self.assign_role_btn)
-        role_row.addStretch()
-        models_layout.addLayout(role_row)
 
         cfg_row = QHBoxLayout()
         cfg_row.setSpacing(8)
@@ -474,8 +426,8 @@ class LocalModelsPanel(QWidget):
         layout.addWidget(rec_group)
 
         kilo_ext_group = GlassSection(
-            "Kilo Rules & MCP Servers",
-            "Workspace rules, MCP servers and skills visible to the agent.",
+            "Kilo Rules",
+            "Workspace rules and skills visible to the agent.",
             icon="extensions",
         )
         kilo_ext_layout = kilo_ext_group.body_layout
@@ -506,43 +458,6 @@ class LocalModelsPanel(QWidget):
         rules_row.addWidget(self.new_rule_btn)
         rules_row.addStretch()
         kilo_ext_layout.addLayout(rules_row)
-
-        self.mcp_list = QListWidget()
-        self.mcp_list.setItemDelegate(GlassListDelegate(self.mcp_list, row_height=42))
-        self.mcp_list.setMouseTracking(True)
-        self.mcp_list.setSpacing(2)
-        self.mcp_list.setMinimumHeight(90)
-        self.mcp_list.setMaximumHeight(140)
-        kilo_ext_layout.addWidget(self.mcp_list)
-        mcp_row = QHBoxLayout()
-        mcp_row.setSpacing(6)
-        self.add_mcp_btn = QPushButton("Add MCP Server")
-        self.add_mcp_btn.setObjectName("compactButton")
-        self.add_mcp_btn.setProperty("secondary", True)
-        self.add_mcp_btn.clicked.connect(self.add_mcp_server)
-        self.remove_mcp_btn = QPushButton("Remove MCP Server")
-        self.remove_mcp_btn.setObjectName("compactButton")
-        self.remove_mcp_btn.setProperty("danger", True)
-        self.remove_mcp_btn.clicked.connect(self.remove_mcp_server)
-        mcp_row.addWidget(self.add_mcp_btn)
-        mcp_row.addWidget(self.remove_mcp_btn)
-        self.mcp_presets_btn = QToolButton()
-        self.mcp_presets_btn.setText("Presets ▾")
-        self.mcp_presets_btn.setObjectName("compactButton")
-        self.mcp_presets_btn.setProperty("secondary", True)
-        self.mcp_presets_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.mcp_presets_btn.setToolTip("Install a ready-made MCP server preset")
-        self._mcp_preset_menu = QMenu(self.mcp_presets_btn)
-        self._mcp_preset_menu.addAction(
-            "Playwright (browser verification)", lambda: self.install_mcp_preset("playwright")
-        )
-        self._mcp_preset_menu.addAction(
-            "Context7 (library docs)", lambda: self.install_mcp_preset("context7")
-        )
-        self.mcp_presets_btn.setMenu(self._mcp_preset_menu)
-        mcp_row.addWidget(self.mcp_presets_btn)
-        mcp_row.addStretch()
-        kilo_ext_layout.addLayout(mcp_row)
 
         self.skills_list = QListWidget()
         self.skills_list.setItemDelegate(GlassListDelegate(self.skills_list, row_height=42))
@@ -664,13 +579,9 @@ class LocalModelsPanel(QWidget):
             try:
                 global_mgr = KiloConfigManager(default_global_config_path())
                 payload["kilo_global"] = global_mgr.inspect_local_ollama()
-                global_mcp = global_mgr.list_mcp_servers()
-                project_mcp: dict[str, Any] = {}
                 if self._workspace_root:
                     proj_mgr = KiloConfigManager(default_project_config_path(Path(self._workspace_root)))
                     payload["kilo_project"] = proj_mgr.inspect_local_ollama()
-                    project_mcp = proj_mgr.list_mcp_servers()
-                payload["kilo_mcp"] = {"global": global_mcp, "project": project_mcp}
             except Exception as exc:
                 payload["kilo_error"] = str(exc)
             try:
@@ -823,7 +734,6 @@ class LocalModelsPanel(QWidget):
             size = m.get("size")
             details = m.get("details") or {}
             q = details.get("quantization_level") if isinstance(details, dict) else None
-            cap = self._caps.get(name, "ollama")
             label = name
             if isinstance(size, int) and size > 0:
                 label += f"  ({size / (1024**3):.1f} GB)"
@@ -831,48 +741,10 @@ class LocalModelsPanel(QWidget):
                 label += f"  [{q}]"
             if name in running:
                 label += "  [loaded/running]"
-            if cap.smoke_ok is True:
-                label += "  [smoke:ok]"
-            elif cap.smoke_ok is False:
-                label += "  [smoke:fail]"
             capabilities = m.get("capabilities") if isinstance(m, dict) else None
             caps = {str(item).lower() for item in capabilities} if isinstance(capabilities, list) else set()
-            embedding_only = "embedding" in caps and not ({"completion", "tools"} & caps)
-            state = resolve_capability_state(cap)
-            if embedding_only:
+            if "embedding" in caps and not ({"completion", "tools"} & caps):
                 label += "  [embedding only - not a coding agent]"
-            elif state == CAP_TOOL_SELECTION_UNRELIABLE:
-                label += "  [tool-selection:unreliable]"
-            elif state == CAP_TOOL_CALL_UNSUPPORTED:
-                label += "  [tools:fail]  [tool-call:unsupported]"
-            elif state == CAP_VERIFICATION_FAILED:
-                label += "  [verify:failed]"
-            elif cap.acp_readonly_tool_ok is True:
-                label += "  [acp:verified]"
-                if cap.acp_repeated_single_ok is True:
-                    label += "  [acp:repeated]"
-                if cap.acp_multi_tool_ok is True:
-                    label += "  [acp:multi]"
-                if cap.acp_custom_tools_ok is True:
-                    label += "  [acp:custom-tools]"
-                if cap.acp_secret_file_denied_ok is True:
-                    label += "  [acp:secret-denied]"
-                if cap.acp_outside_workspace_denied_ok is True:
-                    label += "  [acp:boundary-denied]"
-                if cap.acp_cancellation_ok is True:
-                    label += "  [acp:cancel]"
-                if cap.acp_repeated_single_ok is True:
-                    label += "  [recommended: ACP]"
-                if cap.write_edit_ok is not True:
-                    label += "  [write:unverified]"
-            elif cap.tool_call_ok is True:
-                label += "  [tools:validated]"
-            elif cap.tool_call_ok is False:
-                label += "  [tools:fail]"
-            else:
-                label += "  [tools:unverified]"
-                if state == CAP_TEXT_VERIFIED:
-                    label += "  [text-only]"
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, m)
             self.models_list.addItem(item)
@@ -999,18 +871,6 @@ class LocalModelsPanel(QWidget):
         self.log_line(f"Quick-selected best local Ollama model: {chosen}")
         self.model_selected.emit(chosen)
         self.status_changed.emit(f"model:{chosen}")
-
-    def apply_role(self, role: str) -> None:
-        name = self._selected_model_name() or self.pull_name.text().strip()
-        if not name:
-            QMessageBox.warning(self, "Model role", "Select or enter a local model name first.")
-            return
-        self.status_changed.emit(f"role:{role}:{name}")
-
-    def _assign_role_clicked(self) -> None:
-        role = str(self.role_combo.currentData() or "")
-        if role:
-            self.apply_role(role)
 
     def _recommendation_clicked(self, item: QListWidgetItem) -> None:
         rec = item.data(Qt.ItemDataRole.UserRole) or {}
@@ -1143,14 +1003,6 @@ class LocalModelsPanel(QWidget):
         try:
             data = self._mgr.show_model(name)
             details = data.get("details") or {}
-            cap = self._caps.get(name, "ollama")
-            state = resolve_capability_state(cap)
-            if cap.tool_call_ok is True:
-                tool_call_status = "pass (single test)"
-            elif cap.tool_call_ok is False:
-                tool_call_status = "fail"
-            else:
-                tool_call_status = "not tested"
             msg = [
                 f"Name: {name}",
                 f"Family: {details.get('family', 'unknown')}",
@@ -1158,39 +1010,7 @@ class LocalModelsPanel(QWidget):
                 f"Quantization: {details.get('quantization_level', 'unknown')}",
                 f"Format: {details.get('format', 'unknown')}",
                 f"Context (reported): {details.get('context_length', 'unknown')}",
-                f"Capability: {state}",
-                f"Model digest: {cap.model_digest or 'unknown'}",
-                "",
-                f"Smoke test: {'pass' if cap.smoke_ok is True else 'fail' if cap.smoke_ok is False else 'not tested'}",
-                f"Tool-call validation: {tool_call_status}",
-                f"Tool selection: {cap.tool_selection_ok if cap.tool_selection_ok is not None else 'not tested'}",
-                f"Tool execution: {cap.tool_execution_ok if cap.tool_execution_ok is not None else 'not tested'}",
-                f"Tool result delivery: {cap.tool_result_ok if cap.tool_result_ok is not None else 'not tested'}",
-                "Final response after tool: "
-                + (
-                    str(cap.final_response_ok)
-                    if cap.final_response_ok is not None
-                    else "not tested"
-                ),
-                f"Repeated tool call: {cap.repeated_tool_ok if cap.repeated_tool_ok is not None else 'not tested'}",
-                f"MCP compatible: {cap.mcp_compatible if cap.mcp_compatible is not None else 'not tested'}",
-                f"Last tested: {cap.last_tested_at or 'never'}",
-                f"Last verified: {cap.last_verified_at or 'never'}",
             ]
-            if cap.failure_reason:
-                msg.append(f"Failure reason: {cap.failure_reason[:300]}")
-            if cap.smoke_detail:
-                msg.append(f"Smoke detail: {cap.smoke_detail[:200]}")
-            if cap.tool_call_detail:
-                msg.append(f"Tool detail: {cap.tool_call_detail[:200]}")
-            history = cap.verification_history[-5:]
-            if history:
-                msg.extend(["", "Verification history (latest 5):"])
-                for entry in history:
-                    msg.append(
-                        f"  {entry.get('at', '?')}  {entry.get('capability_state', '?')}  "
-                        f"failure={str(entry.get('failure_reason', ''))[:120]}"
-                    )
             parameters = str(data.get("parameters") or "").strip()
             template = str(data.get("template") or "").strip()
             modelfile = str(data.get("modelfile") or "").strip()
@@ -1245,20 +1065,17 @@ class LocalModelsPanel(QWidget):
             def done() -> None:
                 self.smoke_btn.setEnabled(True)
                 if err:
-                    self._caps.update(name, "ollama", smoke_ok=False, smoke_detail=err, last_tested_at=_now_iso())
                     self.log_line(f"Smoke test failed: {err}")
                     QMessageBox.warning(self, "Smoke test failed", err)
                     self.refresh()
                     return
                 if res.get("error"):
                     detail = str(res.get("error"))
-                    self._caps.update(name, "ollama", smoke_ok=False, smoke_detail=detail, last_tested_at=_now_iso())
                     self.log_line(f"Smoke test error: {detail}")
                     QMessageBox.warning(self, "Smoke test failed", detail)
                     self.refresh()
                     return
                 text = str(res.get("response") or "").strip()
-                self._caps.update(name, "ollama", smoke_ok=True, smoke_detail=text[:200], last_tested_at=_now_iso())
                 self.log_line(f"Smoke test response: {text[:200]}")
                 QMessageBox.information(
                     self,
@@ -1271,51 +1088,6 @@ class LocalModelsPanel(QWidget):
             self._bg_done.emit(done)
 
         threading.Thread(target=worker, daemon=True, name="ollama-smoke-test").start()
-
-    def capability_probe_selected(self) -> None:
-        """Run the 5-point capability matrix against the selected local model."""
-        name = self._selected_model_name()
-        if not name:
-            return
-        self.log_line(f"Capability probe started: {name}")
-        self.probe_btn.setEnabled(False)
-
-        def worker() -> None:
-            error = ""
-            summary = ""
-            try:
-                result = self._mgr.capability_probe(name)
-                summary = result.summary()
-            except Exception as exc:
-                error = str(exc)
-
-            def done() -> None:
-                self.probe_btn.setEnabled(True)
-                if error:
-                    self.log_line(f"Capability probe failed: {error}")
-                    QMessageBox.warning(self, "Capability probe failed", error)
-                    return
-                self._caps.update(
-                    name,
-                    "ollama",
-                    probe_passed=getattr(result, "passed", None),
-                    probe_detail=summary,
-                    last_tested_at=_now_iso(),
-                )
-                self.log_line(summary)
-                QMessageBox.information(
-                    self,
-                    "Capability probe",
-                    f"{summary}\n\n"
-                    f"Chat: {result.chat_ok} · Stream: {result.streaming_ok} · "
-                    f"JSON: {result.structured_output_ok} · Tool call: {result.tool_call_ok} · "
-                    f"Loop: {result.tool_continuation_ok}",
-                )
-                self.refresh()
-
-            self._bg_done.emit(done)
-
-        threading.Thread(target=worker, daemon=True, name="ollama-capability-probe").start()
 
     def validate_tool_calls_selected(self) -> None:
         name = self._selected_model_name()
@@ -1354,13 +1126,6 @@ class LocalModelsPanel(QWidget):
             def done() -> None:
                 self.validate_btn.setEnabled(True)
                 if err:
-                    self._caps.update(
-                        name,
-                        "ollama",
-                        tool_call_ok=False,
-                        tool_call_detail=err,
-                        last_tested_at=_now_iso(),
-                    )
                     self.log_line(f"Tool-call validation failed: {err}")
                     QMessageBox.warning(self, "Tool-call validation failed", err)
                     self.refresh()
@@ -1369,13 +1134,6 @@ class LocalModelsPanel(QWidget):
                     QMessageBox.warning(self, "Tool-call validation failed", "No result.")
                     return
                 if result.ok:
-                    self._caps.update(
-                        name,
-                        "ollama",
-                        tool_call_ok=True,
-                        tool_call_detail=f"ok:{result.tool_name}",
-                        last_tested_at=_now_iso(),
-                    )
                     self.log_line(f"Tool-call validation passed: {name} ({result.tool_name})")
                     QMessageBox.information(
                         self,
@@ -1384,13 +1142,6 @@ class LocalModelsPanel(QWidget):
                         "This confirms one valid tool call. Run broader agent tasks before marking as agent-validated.",
                     )
                 else:
-                    self._caps.update(
-                        name,
-                        "ollama",
-                        tool_call_ok=False,
-                        tool_call_detail=result.error[:300],
-                        last_tested_at=_now_iso(),
-                    )
                     self.log_line(f"Tool-call validation failed: {name}: {result.error}")
                     QMessageBox.warning(
                         self,
@@ -1403,84 +1154,6 @@ class LocalModelsPanel(QWidget):
             self._bg_done.emit(done)
 
         threading.Thread(target=worker, daemon=True, name="ollama-tool-validate").start()
-
-    def verify_agent_capability_selected(self) -> None:
-        name = self._selected_model_name()
-        if not name:
-            return
-        answer = QMessageBox.question(
-            self,
-            "Verify agent capability",
-            f"Run Kilo ACP verification for '{name}'?\n\n"
-            "This creates a temporary workspace, uses only a read-only IDE tool, "
-            "checks plain text, structured tool calling, execution, result delivery, "
-            "and repeated reliability. It can take several minutes on CPU and does not "
-            "change global Ollama or Kilo configuration.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-        self.verify_agent_btn.setEnabled(False)
-        self.log_line(f"Agent capability verification started: {name}")
-        progress: list[str] = []
-
-        def worker() -> None:
-            err = ""
-            result = None
-            try:
-                from aura.ai.agent_capability import verify_model_with_kilo_acp
-
-                result = verify_model_with_kilo_acp(
-                    name,
-                    repeats=2,
-                    base_url=self._mgr.base_url,
-                    progress=progress.append,
-                )
-            except Exception as exc:
-                err = f"{type(exc).__name__}: {exc}"
-
-            def done() -> None:
-                self.verify_agent_btn.setEnabled(True)
-                for line in progress:
-                    self.log_line(f"[{name}] {line}")
-                if err or result is None:
-                    reason = err or "No verification result was returned."
-                    self._caps.record_verification(
-                        name,
-                        "ollama",
-                        state=CAP_VERIFICATION_FAILED,
-                        failure_reason=reason[:300],
-                    )
-                    self.log_line(f"Agent capability verification failed: {reason}")
-                    QMessageBox.warning(
-                        self,
-                        "Agent capability verification",
-                        f"Could not verify '{name}':\n\n{reason}",
-                    )
-                    self.refresh()
-                    return
-                fields = result.record_fields()
-                self._caps.record_verification(
-                    name, "ollama", state=result.capability_state, **fields
-                )
-                summary = str(result.details.get("summary", "") or result.capability_state)
-                self.log_line(
-                    f"Agent capability verification: {name} -> "
-                    f"{result.capability_state} ({summary})"
-                )
-                QMessageBox.information(
-                    self,
-                    "Agent capability verification",
-                    f"{name}\n\nState: {result.capability_state}\n{summary}\n\n"
-                    f"Failure: {result.failure_reason or 'none'}\n"
-                    f"Duration: {result.duration_seconds:.1f}s",
-                )
-                self.refresh()
-
-            self._bg_done.emit(done)
-
-        threading.Thread(target=worker, daemon=True, name="kilo-agent-verify").start()
 
     def load_selected(self) -> None:
         name = self._selected_model_name()
@@ -1549,38 +1222,6 @@ class LocalModelsPanel(QWidget):
         if not name:
             QMessageBox.warning(self, "Kilo config", "Select or enter a local model name first.")
             return
-        # Capability warning before making Kilo use the model.
-        cap = self._caps.get(name, "ollama")
-        state = resolve_capability_state(cap)
-        if state != CAP_TOOL_CALL_VERIFIED:
-            if state in {
-                CAP_TOOL_CALL_UNSUPPORTED,
-                CAP_TOOL_SELECTION_UNRELIABLE,
-                CAP_VERIFICATION_FAILED,
-            }:
-                reason = cap.failure_reason or cap.tool_call_detail or "unknown"
-                ans = QMessageBox.warning(
-                    self,
-                    "Model tool-calling not validated",
-                    f"'{name}' is not verified for structured tool calling.\n\n"
-                    f"State: {state}\nReason: {reason}\n\n"
-                    "Apply to Kilo config anyway?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.No,
-                )
-                if ans != QMessageBox.StandardButton.Yes:
-                    return
-            else:
-                ans = QMessageBox.information(
-                    self,
-                    "Model not tool-validated",
-                    f"'{name}' has not passed agent tool-calling verification "
-                    f"(state: {state}).\n\nApply to Kilo config anyway?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.Yes,
-                )
-                if ans != QMessageBox.StandardButton.Yes:
-                    return
         target_kind = str(self.kilo_target_combo.currentData() or "global")
         if target_kind == "project":
             if not self._workspace_root:
@@ -1605,13 +1246,7 @@ class LocalModelsPanel(QWidget):
                 return
             sidecar = True
         target = cfg_path.with_suffix('.json') if sidecar else cfg_path
-        base_v1 = "http://127.0.0.1:11434/v1"
-        try:
-            from aura.integrations.ollama_tool_bridge import ensure_tool_bridge
-
-            base_v1 = ensure_tool_bridge(self._mgr.base_url)
-        except Exception:
-            pass
+        base_v1 = str(self._mgr.base_url).rstrip("/") + "/v1"
         answer = QMessageBox.question(
             self,
             "Apply to Kilo config",
@@ -1924,14 +1559,8 @@ class LocalModelsPanel(QWidget):
     def _render_kilo_extensions(self, payload: dict[str, Any]) -> None:
         rules = payload.get("kilo_rules") or []
         skills = payload.get("kilo_skills") or []
-        mcp_data = payload.get("kilo_mcp") or {}
-        mcp_count = sum(
-            len(mcp_data.get(scope) or {})
-            for scope in ("project", "global")
-            if isinstance(mcp_data.get(scope), dict)
-        )
         if hasattr(self, "kilo_rules_label"):
-            summary_prefix = f"{len(rules)} rules · {len(skills)} skills · {mcp_count} MCP"
+            summary_prefix = f"{len(rules)} rules · {len(skills)} skills"
             if rules:
                 names = [f"{r.get('scope')}: {r.get('name')}" for r in rules[:4]]
                 extra = f" (+{len(rules) - 4} more)" if len(rules) > 4 else ""
@@ -1952,29 +1581,6 @@ class LocalModelsPanel(QWidget):
                 self.rules_list.addItem(item)
             if self.rules_list.count() == 0:
                 self.rules_list.addItem("No rule files (.kilorules, AGENTS.md, .kilocode/rules/*.md) found.")
-        if hasattr(self, "mcp_list"):
-            self.mcp_list.clear()
-            count = 0
-            for scope in ("project", "global"):
-                servers = mcp_data.get(scope) or {}
-                if not isinstance(servers, dict):
-                    continue
-                for srv_name, srv_cfg in servers.items():
-                    if not isinstance(srv_cfg, dict):
-                        continue
-                    srv_type = str(srv_cfg.get("type") or ("remote" if srv_cfg.get("url") else "local"))
-                    target = (
-                        str(srv_cfg.get("url") or "")
-                        if srv_type == "remote"
-                        else " ".join(str(x) for x in (srv_cfg.get("command") or []))
-                    )
-                    enabled = "enabled" if srv_cfg.get("enabled", True) else "disabled"
-                    item = QListWidgetItem(f"[{scope}] {srv_name} ({srv_type}, {enabled}) — {target}")
-                    item.setData(Qt.ItemDataRole.UserRole, {"scope": scope, "name": srv_name, "config": srv_cfg})
-                    self.mcp_list.addItem(item)
-                    count += 1
-            if count == 0:
-                self.mcp_list.addItem("No MCP servers configured.")
         if hasattr(self, "skills_list"):
             self.skills_list.clear()
             for s in skills:
@@ -2014,132 +1620,6 @@ class LocalModelsPanel(QWidget):
                 return False, False
             return True, True
         return True, False
-
-    def add_mcp_server(self) -> None:
-        cfg_path = self._resolve_kilo_target_path()
-        if cfg_path is None:
-            return
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Add Kilo MCP Server")
-        dlg.setMinimumWidth(440)
-        form = QFormLayout(dlg)
-        name_input = QLineEdit()
-        name_input.setPlaceholderText("e.g. filesystem or github")
-        type_combo = QComboBox()
-        type_combo.addItem("local (stdio command)", "local")
-        type_combo.addItem("remote (URL)", "remote")
-        cmd_input = QLineEdit()
-        cmd_input.setPlaceholderText("Command (e.g. npx) or https://... URL")
-        args_input = QLineEdit()
-        args_input.setPlaceholderText("Optional command args (e.g. -y @modelcontextprotocol/server-filesystem .)")
-        enabled_chk = QCheckBox("Enabled")
-        enabled_chk.setChecked(True)
-        form.addRow("Server name", name_input)
-        form.addRow("Transport", type_combo)
-        form.addRow("Command / URL", cmd_input)
-        form.addRow("Args", args_input)
-        form.addRow("", enabled_chk)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(dlg.accept)
-        buttons.rejected.connect(dlg.reject)
-        form.addRow(buttons)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        srv_name = name_input.text().strip()
-        cmd_or_url = cmd_input.text().strip()
-        if not srv_name or not cmd_or_url:
-            QMessageBox.warning(self, "Add MCP Server", "Server name and command/URL are required.")
-            return
-        srv_type = str(type_combo.currentData() or "local")
-        if srv_type == "remote":
-            srv_cfg: dict[str, Any] = {"type": "remote", "url": cmd_or_url, "enabled": enabled_chk.isChecked()}
-        else:
-            extra_args = shlex.split(args_input.text().strip()) if args_input.text().strip() else []
-            srv_cfg = {"type": "local", "command": [cmd_or_url, *extra_args], "enabled": enabled_chk.isChecked()}
-        ok, sidecar = self._confirm_jsonc_sidecar(cfg_path)
-        if not ok:
-            return
-        try:
-            change = KiloConfigManager(cfg_path).upsert_mcp_server(
-                srv_name,
-                srv_cfg,
-                allow_sidecar_for_jsonc=sidecar,
-            )
-            self.log_line(f"MCP server '{srv_name}' saved to {change.path}")
-            self.refresh()
-        except Exception as exc:
-            QMessageBox.warning(self, "MCP update failed", str(exc))
-
-    _MCP_PRESETS: dict[str, tuple[str, dict[str, Any]]] = {
-        "playwright": (
-            "Playwright",
-            {
-                "type": "local",
-                "command": ["npx", "-y", "@playwright/mcp@latest"],
-                "enabled": True,
-            },
-        ),
-        "context7": (
-            "Context7",
-            {"type": "remote", "url": "https://mcp.context7.com/mcp", "enabled": True},
-        ),
-    }
-
-    def install_mcp_preset(self, preset_key: str) -> None:
-        entry = self._MCP_PRESETS.get(preset_key)
-        if entry is None:
-            return
-        label, srv_cfg = entry
-        cfg_path = self._resolve_kilo_target_path()
-        if cfg_path is None:
-            return
-        ok, sidecar = self._confirm_jsonc_sidecar(cfg_path)
-        if not ok:
-            return
-        try:
-            change = KiloConfigManager(cfg_path).upsert_mcp_server(
-                preset_key,
-                dict(srv_cfg),
-                allow_sidecar_for_jsonc=sidecar,
-            )
-            self.log_line(f"MCP preset '{label}' installed to {change.path}")
-            self.refresh()
-        except Exception as exc:
-            QMessageBox.warning(self, "MCP preset failed", str(exc))
-
-    def remove_mcp_server(self) -> None:
-        item = self.mcp_list.currentItem()
-        data = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
-        if not isinstance(data, dict):
-            QMessageBox.information(self, "Remove MCP Server", "Select a configured MCP server first.")
-            return
-        srv_name = str(data.get("name") or "")
-        scope = str(data.get("scope") or "global")
-        if scope == "project" and self._workspace_root:
-            cfg_path = default_project_config_path(Path(self._workspace_root))
-        else:
-            cfg_path = default_global_config_path()
-        answer = QMessageBox.question(
-            self,
-            "Remove MCP Server",
-            f"Remove MCP server '{srv_name}' from {scope} Kilo config ({cfg_path})?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-        ok, sidecar = self._confirm_jsonc_sidecar(cfg_path)
-        if not ok:
-            return
-        try:
-            change = KiloConfigManager(cfg_path).remove_mcp_server(
-                srv_name,
-                allow_sidecar_for_jsonc=sidecar,
-            )
-            self.log_line(f"Removed MCP server '{srv_name}' from {change.path}")
-            self.refresh()
-        except Exception as exc:
-            QMessageBox.warning(self, "Remove MCP Server failed", str(exc))
 
     def edit_selected_rule(self) -> None:
         item = self.rules_list.currentItem() if hasattr(self, "rules_list") else None

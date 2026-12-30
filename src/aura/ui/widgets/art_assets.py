@@ -20,8 +20,8 @@ except Exception:  # pragma: no cover - fallback binding
     except Exception:
         QSvgRenderer = None  # type: ignore
 
-_IMAGE_DIR = Path(__file__).resolve().parent.parent / "assets" / "images"
-_LOGO_SVG = Path(__file__).resolve().parent.parent / "assets" / "kali.svg"
+_IMAGE_DIR = Path(__file__).absolute().parent.parent / "assets" / "images"
+_LOGO_SVG = Path(__file__).absolute().parent.parent / "assets" / "kali.svg"
 _CACHE: dict[str, QPixmap] = {}
 _LOGO_CACHE: dict[tuple[int, int], QPixmap] = {}
 
@@ -97,31 +97,6 @@ def room_art_for(theme: str | None) -> QPixmap:
     """The ambient room plate that matches the active palette family."""
     return art_pixmap(room_art_name(theme))
 
-
-def draw_cover(painter, rect: QRectF, pixmap: QPixmap, opacity: float = 1.0) -> bool:
-    """Paint ``pixmap`` cover-fitted (centred, cropped) into ``rect``."""
-    if pixmap.isNull() or rect.width() <= 0 or rect.height() <= 0:
-        return False
-    ratio = QRectF(pixmap.rect()).width() / max(1.0, QRectF(pixmap.rect()).height())
-    target_ratio = rect.width() / rect.height()
-    if ratio > target_ratio:
-        height = rect.height()
-        width = height * ratio
-    else:
-        width = rect.width()
-        height = width / ratio
-    target = QRectF(
-        rect.left() + (rect.width() - width) / 2.0,
-        rect.top() + (rect.height() - height) / 2.0,
-        width,
-        height,
-    )
-    painter.save()
-    painter.setOpacity(max(0.0, min(1.0, float(opacity))))
-    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-    painter.drawPixmap(target, pixmap, QRectF(pixmap.rect()))
-    painter.restore()
-    return True
 
 
 def paint_centered_pixmap(

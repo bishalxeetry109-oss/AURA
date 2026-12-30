@@ -107,13 +107,6 @@ class DepthPageOverlay(QWidget):
         self._progress = _clamp01(float(value))
         self.update()
 
-    def set_frame(self, progress: float, tokens: dict[str, Any] | None = None) -> None:
-        """Set one exact frame for tests and reduced-motion stills."""
-        if tokens is not None:
-            self._tokens = dict(tokens)
-        self._progress = _clamp01(progress)
-        self.update()
-
     # -- painting -------------------------------------------------------
     def _palette(self) -> tuple[QColor, QColor, QColor]:
         tokens = _tokens_or_active(self._tokens)

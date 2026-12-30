@@ -45,7 +45,7 @@ class ChatPanelSessionRegistryMixin:
             registration = registry.get(registration_id)
             if registration is None:
                 return
-            accepted, _reason = registry.record_event(
+            registry.record_event(
                 registration_id,
                 event_type,
                 task_id=str(getattr(self, "_kilo_task_id", "") or ""),
@@ -60,8 +60,6 @@ class ChatPanelSessionRegistryMixin:
                 or registration.execution_generation,
                 acp_session_id=str(getattr(event, "session_id", "") or ""),
             )
-            if accepted:
-                self._kilo_last_registry_event = event_type
         except Exception:
             pass
 
