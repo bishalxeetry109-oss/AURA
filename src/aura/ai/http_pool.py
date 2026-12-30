@@ -60,7 +60,13 @@ def run_async(coro):
         finally:
             await close_loop_clients()
 
-    return asyncio.run(_wrapped())
+    wrapped = _wrapped()
+    try:
+        return asyncio.run(wrapped)
+    except BaseException:
+        wrapped.close()
+        coro.close()
+        raise
 
 
 def get_client(base_url: str, timeout: float) -> httpx.AsyncClient:
