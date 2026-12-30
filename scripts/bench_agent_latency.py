@@ -64,6 +64,43 @@ TIMING_FIELDS = (
 )
 
 
+def _ollama_api_root(base_url: str) -> str:
+    base = str(base_url or "").rstrip("/")
+    return base[:-3] if base.endswith("/v1") else base
+
+
+def _resident_models(base_url: str) -> list[dict[str, Any]]:
+    """Read Ollama's currently loaded models (empty list when unreachable)."""
+    try:
+        import urllib.request
+
+        with urllib.request.urlopen(
+            _ollama_api_root(base_url) + "/api/ps", timeout=3.0
+        ) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+    except Exception:
+        return []
+    models = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(models, list):
+        return []
+    return [entry for entry in models if isinstance(entry, dict)]
+
+
+def detect_contention(base_url: str, model: str) -> dict[str, Any]:
+    """Report other models resident while a single-model benchmark runs."""
+    wanted = str(model or "").removeprefix("ollama/").strip()
+    resident: list[dict[str, Any]] = []
+    others: list[str] = []
+    for entry in _resident_models(base_url):
+        name = str(entry.get("name") or entry.get("model") or "").removeprefix("ollama/")
+        if not name:
+            continue
+        resident.append({"name": name, "context_length": entry.get("context_length")})
+        if name != wanted and name not in others:
+            others.append(name)
+    return {"resident": resident, "other_models": others}
+
+
 def evaluate_acceptance(
     scenarios: list[dict[str, Any]],
     *,
@@ -385,7 +422,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"unknown scenario(s): {', '.join(unknown)}")
 
     proxy: TimingProxy | None = None
-    base_url = args.base_url.rstrip("/")
+    upstream_base = args.base_url.rstrip("/")
+    contention_before = detect_contention(upstream_base, args.model)
+    if contention_before["other_models"]:
+        print(
+            "WARNING host contention: other Ollama models already resident: "
+            + ", ".join(contention_before["other_models"]),
+            flush=True,
+        )
+    base_url = upstream_base
     if not args.no_proxy:
         upstream = base_url[:-3] if base_url.endswith("/v1") else base_url
         proxy = TimingProxy(upstream)
@@ -401,6 +446,7 @@ def main(argv: list[str] | None = None) -> int:
         "threshold_s": args.threshold,
         "min_cached_ratio": args.min_cached_ratio,
         "scenarios": [],
+        "contention_before": contention_before,
     }
     failures: list[str] = []
     client = KiloACPClient(binary="kilo", startup_timeout=60.0, request_timeout=180.0, prompt_timeout=1800.0)
@@ -524,6 +570,24 @@ def main(argv: list[str] | None = None) -> int:
         if proxy is not None:
             report["proxy_requests"] = list(proxy.records)
             proxy.stop()
+
+    contention_after = detect_contention(upstream_base, args.model)
+    report["contention_after"] = contention_after
+    report["contended"] = bool(
+        contention_before["other_models"] or contention_after["other_models"]
+    )
+    if contention_after["other_models"]:
+        print(
+            "WARNING host contention after run: other Ollama models resident: "
+            + ", ".join(contention_after["other_models"]),
+            flush=True,
+        )
+    if report["contended"]:
+        print(
+            "NOTE: another client replaced the benchmark model during this run; "
+            "re-run on an idle host before treating a failure as a regression.",
+            flush=True,
+        )
 
     acceptance_failures = evaluate_acceptance(
         report["scenarios"],

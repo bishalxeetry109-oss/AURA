@@ -146,3 +146,32 @@ def test_evaluate_acceptance_gates_ttft_and_cached_ratio():
         )
         == []
     )
+
+
+def test_detect_contention_flags_other_resident_models(monkeypatch):
+    module = _load_module()
+    monkeypatch.setattr(
+        module,
+        "_resident_models",
+        lambda _url: [
+            {"name": "qwen2.5:3b", "context_length": 8192},
+            {"name": "granite4.1:3b", "context_length": 8192},
+        ],
+    )
+    info = module.detect_contention("http://127.0.0.1:11434/v1", "ollama/granite4.1:3b")
+    assert info["other_models"] == ["qwen2.5:3b"]
+    assert {entry["name"] for entry in info["resident"]} == {
+        "qwen2.5:3b",
+        "granite4.1:3b",
+    }
+
+
+def test_detect_contention_clean_when_only_target_loaded(monkeypatch):
+    module = _load_module()
+    monkeypatch.setattr(
+        module,
+        "_resident_models",
+        lambda _url: [{"name": "granite4.1:3b", "context_length": 8192}],
+    )
+    info = module.detect_contention("http://127.0.0.1:11434/v1", "ollama/granite4.1:3b")
+    assert info["other_models"] == []
