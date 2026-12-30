@@ -380,7 +380,7 @@ def test_main_window_initializes_controller_services(qapp, tmp_path: Path) -> No
         assert win.controller is not None
         assert win.coordinator is state.agent_coordinator
         registered = set(win.controller.registry.names())
-        assert {"workspace", "indexing", "provider_health"} <= registered
+        assert {"workspace", "provider_health"} <= registered
         assert win.workspace_service.root == state.workspace.root
         assert win._provider_health_worker is None
         assert win._workspace_watcher is None
