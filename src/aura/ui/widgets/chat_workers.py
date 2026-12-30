@@ -129,6 +129,7 @@ class KiloWorker(QObject):
         event_sink: Callable[[ACPEvent], None] | None = None,
         coordinator: object | None = None,
         task_id: str = "",
+        prepare_baseline: Callable[[], None] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -136,6 +137,7 @@ class KiloWorker(QObject):
         self.client = client
         self.coordinator = coordinator
         self.task_id = task_id
+        self.prepare_baseline = prepare_baseline
         self._phase = "idle" 
         self.prompt = prompt
         self.model = model
@@ -153,6 +155,8 @@ class KiloWorker(QObject):
         self.event_sink = event_sink
         self._cancelled = False
         self._thread: threading.Thread | None = None
+        self._baseline_thread: threading.Thread | None = None
+        self._baseline_error: BaseException | None = None
 
     def start(self) -> None:
         """Launch the worker on a daemon thread (QThread.start() equivalent).
@@ -299,11 +303,48 @@ class KiloWorker(QObject):
         self.status.emit(message)
         self.permission_decided.emit(request, option.option_id if option is not None else "")
 
+    def _start_baseline_prepare(self) -> None:
+        """Run the baseline + pre-change checkpoint alongside ACP setup.
+
+        The preparation thread starts before connect/initialize so its ~1 s of
+        filesystem work overlaps the handshake; ``_wait_for_baseline`` joins it
+        before any prompt is dispatched, so Kilo still cannot write a file
+        before the pre-change checkpoint exists.
+        """
+        if self.prepare_baseline is None or self._cancelled:
+            return
+
+        def _run() -> None:
+            try:
+                self.prepare_baseline()
+            except BaseException as exc:  # noqa: BLE001 (re-raised on the worker)
+                self._baseline_error = exc
+
+        self._baseline_thread = threading.Thread(
+            target=_run, daemon=True, name="kilo-baseline-prepare"
+        )
+        self._baseline_thread.start()
+
+    def _wait_for_baseline(self) -> None:
+        thread = self._baseline_thread
+        if thread is None:
+            return
+        thread.join()
+        self._baseline_thread = None
+        error = self._baseline_error
+        self._baseline_error = None
+        if error is not None:
+            raise error
+
     def run(self) -> None:
         self._register_with_coordinator()
         task_outcome = "failed"
         try:
+            # Baseline + pre-change checkpoint overlap the ACP handshake below;
+            # they are joined before any prompt is dispatched.
+            self._start_baseline_prepare()
             if self.legacy:
+                self._wait_for_baseline()
                 code = self.cli.run_stream(
                     self.prompt,
                     model=self.model,
@@ -344,6 +385,7 @@ class KiloWorker(QObject):
                 }
             )
             self.client_ready.emit(client)
+            self._wait_for_baseline()
             if self._cancelled:
                 task_outcome = "cancelled"
                 self.finished_ok.emit(1, self.session_id, "cancelled")
@@ -482,6 +524,106 @@ class KiloWorker(QObject):
                 )
         except Exception as exc:
             self.status.emit(f"Local model inspection skipped: {type(exc).__name__}: {exc}")
+class _KiloPrefixWarmWorker(QObject):
+    """Populate Ollama's KV prefix cache with Kilo's system prompt and tools.
+
+    Sends one tiny prompt through a throwaway ACP session on the long-lived
+    Kilo client so the next real user turn reuses the cached prefix instead
+    of paying the full multi-thousand-token prefill again. Tool permissions
+    are denied, transcript events are muted and every failure is swallowed:
+    a warm turn is never a task and never changes files.
+    """
+
+    finished = Signal()
+
+    def __init__(
+        self,
+        client: KiloACPClient | None,
+        cwd: str,
+        model: str,
+        mode: str = "",
+        prompt: str = "Reply with exactly: OK",
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.client = client
+        self.cwd = cwd
+        self.model = model
+        self.mode = mode
+        self.prompt = prompt
+        self.session_id = ""
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(
+            target=self.run, daemon=True, name="kilo-prefix-warm"
+        )
+        self._thread.start()
+
+    def isRunning(self) -> bool:  # noqa: N802 (QThread-style API)
+        return self._thread is not None and self._thread.is_alive()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self._thread is None:
+            return True
+        return self._thread.join(timeout) is None
+
+    def _deny_permission(self, request: PermissionRequest) -> None:
+        if self.client is None:
+            return
+        try:
+            self.client.resolve_permission(request.request_id, None)
+        except Exception:
+            pass
+
+    def run(self) -> None:
+        client = self.client
+        try:
+            if client is None or not client.initialized:
+                return
+            session = client.create_session(self.cwd)
+            if not isinstance(session, dict):
+                return
+            session_id = str(session.get("sessionId") or session.get("id") or "")
+            if not session_id:
+                return
+            self.session_id = session_id
+            previous_event = client.on_event
+            previous_permission = client.on_permission
+            client.on_event = None
+            client.on_permission = self._deny_permission
+            try:
+                if self.model:
+                    client.set_model(session_id, self.model)
+                if self.mode:
+                    try:
+                        client.set_mode(session_id, self.mode)
+                    except Exception:
+                        pass
+                send_prompt_with_policy(
+                    client,
+                    session_id,
+                    self.prompt,
+                    policy=PromptTimeoutPolicy.local_agent(),
+                )
+            finally:
+                client.on_event = previous_event
+                client.on_permission = previous_permission
+                try:
+                    client.close_session(session_id)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        finally:
+            try:
+                self.finished.emit()
+            except RuntimeError:
+                pass
+
+
 class KiloDiscoveryWorker(QThread):
     """Runs Kilo availability/model probes outside the Qt GUI thread."""
 

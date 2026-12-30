@@ -22,20 +22,21 @@ from aura.core.config import data_dir
 
 DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 
-# Server-wide defaults for a Kali-managed `ollama serve`. Kilo (via /v1) and
-# Kali's own providers (via /api) share this server; OLLAMA_KEEP_ALIVE keeps
-# the model resident across idle gaps so neither engine pays a reload, and
-# OLLAMA_NUM_PARALLEL=2 lets the two engines' requests overlap on small local
-# models instead of strictly queueing. FLASH_ATTENTION + quantized KV cache
-# cut long-context memory/prefill cost on CPU-bound machines. User-set env
-# vars always win (setdefault below).
+# Server-wide defaults for a Kali-managed `ollama serve`. The local coding
+# agent is a single-session workload: one slot (OLLAMA_NUM_PARALLEL=1) avoids
+# splitting KV memory across parallel slots, the 8192 context matches the
+# agent's configured prompt budget instead of reserving twice as much, and one
+# resident model keeps the CPU cache warm. OLLAMA_KEEP_ALIVE keeps the model
+# (and its prefix cache) resident across idle gaps; FLASH_ATTENTION + quantized
+# KV cache cut memory/prefill cost on CPU-bound machines. User-set env vars
+# always win (setdefault below).
 MANAGED_OLLAMA_ENV = {
     "OLLAMA_KEEP_ALIVE": "1h",
-    "OLLAMA_CONTEXT_LENGTH": "16384",
-    "OLLAMA_NUM_PARALLEL": "2",
+    "OLLAMA_CONTEXT_LENGTH": "8192",
+    "OLLAMA_NUM_PARALLEL": "1",
     "OLLAMA_FLASH_ATTENTION": "1",
     "OLLAMA_KV_CACHE_TYPE": "q8_0",
-    "OLLAMA_MAX_LOADED_MODELS": "2",
+    "OLLAMA_MAX_LOADED_MODELS": "1",
 }
 
 # /api/show answers (model context length) are static between model pulls, and
@@ -369,14 +370,70 @@ class OllamaRuntimeManager:
         self._clear_state()
         return self.status()
 
-    def restart(self) -> OllamaRuntimeStatus:
+    def restart(self, *, context_length: int | None = None) -> OllamaRuntimeStatus:
         self.stop(force=True)
         time.sleep(0.5)
-        return self.start()
+        return self.start(context_length=context_length)
+
+    def runtime_profile(self, model: str = "") -> dict[str, Any]:
+        """Report the Ollama runtime settings actually in effect for ``model``.
+
+        Tuned server flags only apply when KALI starts ``ollama serve``; an
+        externally started server keeps its own environment. This snapshot is
+        what the settings UI shows so drift is visible instead of assumed.
+        """
+        clean = str(model or "").removeprefix("ollama/").strip()
+        state = self._load_state()
+        managed_pid = state.get("pid")
+        managed_alive = bool(state.get("owned_by_kali")) and bool(
+            managed_pid and _pid_alive(int(managed_pid))
+        )
+        reachable = self.api_version() is not None
+        running = self.list_running_models() if reachable else []
+        entry: dict[str, Any] | None = None
+        for item in running:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or item.get("model") or "").removeprefix("ollama/").strip()
+            if not clean or name.lower() == clean.lower():
+                entry = item
+                if clean:
+                    break
+        observed_context = entry.get("context_length") if isinstance(entry, dict) else None
+        if not (isinstance(observed_context, int) and observed_context > 0):
+            observed_context = None
+        expected_context = int(MANAGED_OLLAMA_ENV["OLLAMA_CONTEXT_LENGTH"])
+        warnings: list[str] = []
+        if not reachable:
+            warnings.append("Ollama API is not reachable.")
+        else:
+            if not managed_alive:
+                warnings.append(
+                    "Ollama is running outside KALI; tuned server flags may not be applied."
+                )
+            if observed_context is not None and observed_context != expected_context:
+                warnings.append(
+                    f"Observed context {observed_context} differs from tuned {expected_context}."
+                )
+        result: dict[str, Any] = {
+            "model": clean,
+            "api_reachable": reachable,
+            "managed_by_kali": managed_alive,
+            "model_loaded": entry is not None,
+            "observed_context": observed_context,
+            "expected_context": expected_context,
+            "expected_env": dict(MANAGED_OLLAMA_ENV),
+            "warnings": warnings,
+        }
+        if isinstance(entry, dict):
+            result["size_bytes"] = entry.get("size")
+            result["size_vram"] = entry.get("size_vram")
+            result["expires_at"] = str(entry.get("expires_at") or "")
+        return result
 
     # -- model operations ----------------------------------------------
-    def show_model(self, name: str) -> dict[str, Any]:
-        data = self._post_json("/api/show", {"model": name})
+    def show_model(self, name: str, *, timeout: float = 120.0) -> dict[str, Any]:
+        data = self._post_json("/api/show", {"model": name}, timeout=timeout)
         return data if isinstance(data, dict) else {}
 
     def model_max_context(self, name: str) -> int:
@@ -602,7 +659,9 @@ class OllamaRuntimeManager:
         except Exception:
             return None
 
-    def _post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def _post_json(
+        self, path: str, payload: dict[str, Any], *, timeout: float = 120.0
+    ) -> dict[str, Any]:
         req = Request(
             f"{self.base_url}{path}",
             data=json.dumps(payload).encode("utf-8"),
@@ -610,7 +669,7 @@ class OllamaRuntimeManager:
             method="POST",
         )
         try:
-            with urlopen(req, timeout=120) as resp:
+            with urlopen(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
         except Exception as exc:
             return {"error": str(exc)}

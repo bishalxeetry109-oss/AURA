@@ -6,11 +6,21 @@ is determined from its ``/api/show`` capabilities, never from its name.
 """
 from __future__ import annotations
 
+import threading
+import time
 from typing import Any
 
 THINK_PARAMETER = "think"
 THINKING_CAPABILITY = "thinking"
 NAMED_THINK_VALUES = ("low", "medium", "high", "max")
+
+# The capability never changes for an installed model, but the cache still
+# expires so a replaced model tag is re-probed. Keeping it avoids a blocking
+# /api/show call on the GUI-thread config-sync path.
+_THINKING_CACHE_TTL_SECONDS = 600.0
+_THINKING_CACHE: dict[tuple[str, str], tuple[float, bool | None]] = {}
+_THINKING_CACHE_LOCK = threading.Lock()
+
 
 class UnsupportedThinkingOption(ValueError):
     """Raised when a model or runtime does not support the requested option."""
@@ -37,17 +47,40 @@ def normalize_thinking_option(value: Any) -> bool | str:
         "or one of low, medium, high, max."
     )
 
-def agent_thinking_option(base_url: str, model_name: str) -> bool | None:
+def cached_thinking_option(base_url: str, model_name: str) -> tuple[bool, bool | None]:
+    """Return ``(known, value)`` from the in-process capability cache."""
+    now = time.monotonic()
+    with _THINKING_CACHE_LOCK:
+        entry = _THINKING_CACHE.get((base_url, model_name))
+    if entry is None or now - entry[0] > _THINKING_CACHE_TTL_SECONDS:
+        return False, None
+    return True, entry[1]
+
+def agent_thinking_option(
+    base_url: str,
+    model_name: str,
+    *,
+    timeout: float = 120.0,
+) -> bool | None:
     """Return ``False`` for thinking models used by the local coding agent.
 
     Extended reasoning burns the prompt budget and stalls tool calls on small
     local models, so the local agent disables it only when the model advertises
-    the capability.
+    the capability. Results are cached so repeated config syncs do not block
+    on ``/api/show``.
     """
+    known, value = cached_thinking_option(base_url, model_name)
+    if known:
+        return value
     try:
         from aura.integrations.ollama_runtime import OllamaRuntimeManager
 
-        show = OllamaRuntimeManager(base_url).show_model(model_name)
+        show = OllamaRuntimeManager(base_url).show_model(model_name, timeout=timeout)
     except Exception:
         return None
-    return False if supports_thinking(show) else None
+    if not isinstance(show, dict) or show.get("error"):
+        return None
+    result = False if supports_thinking(show) else None
+    with _THINKING_CACHE_LOCK:
+        _THINKING_CACHE[(base_url, model_name)] = (time.monotonic(), result)
+    return result

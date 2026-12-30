@@ -11,9 +11,10 @@ from aura.integrations.ollama_runtime import MANAGED_OLLAMA_ENV
 def test_managed_ollama_env_speed_flags():
     assert MANAGED_OLLAMA_ENV["OLLAMA_FLASH_ATTENTION"] == "1"
     assert MANAGED_OLLAMA_ENV["OLLAMA_KV_CACHE_TYPE"] == "q8_0"
-    assert MANAGED_OLLAMA_ENV["OLLAMA_MAX_LOADED_MODELS"] == "2"
+    assert MANAGED_OLLAMA_ENV["OLLAMA_MAX_LOADED_MODELS"] == "1"
     assert MANAGED_OLLAMA_ENV["OLLAMA_KEEP_ALIVE"] == "1h"
-    assert MANAGED_OLLAMA_ENV["OLLAMA_NUM_PARALLEL"] == "2"
+    assert MANAGED_OLLAMA_ENV["OLLAMA_NUM_PARALLEL"] == "1"
+    assert MANAGED_OLLAMA_ENV["OLLAMA_CONTEXT_LENGTH"] == "8192"
 
 
 def test_default_context_for_tiers():

@@ -252,6 +252,39 @@ class KiloConfigManager:
             for key in [k for k in permission if str(k).startswith("kali-ide-")]:
                 permission.pop(key, None)
 
+    def ensure_tool_output_limits(
+        self,
+        *,
+        max_lines: int = 200,
+        max_bytes: int = 12000,
+        allow_sidecar_for_jsonc: bool = False,
+    ) -> KiloConfigChange:
+        """Bound native Kilo tool output so one result can't flood the model.
+
+        Kilo saves oversized tool output to disk and shows a truncated view;
+        these lower caps keep each result inside a small local context while
+        preserving the user's own tighter limits.
+        """
+        data = self.load()
+        current = data.get("tool_output")
+        if not isinstance(current, dict):
+            current = {}
+        changed = False
+        for key, limit in (("max_lines", max_lines), ("max_bytes", max_bytes)):
+            value = current.get(key)
+            if (
+                not isinstance(value, int)
+                or isinstance(value, bool)
+                or value <= 0
+                or value > limit
+            ):
+                current[key] = int(limit)
+                changed = True
+        if not changed:
+            return KiloConfigChange(path=self.path, changed=False)
+        data["tool_output"] = current
+        return self.save(data, allow_sidecar_for_jsonc=allow_sidecar_for_jsonc)
+
     def ensure_native_permissions(self) -> KiloConfigChange:
         """Ask Kilo's native agent to route edits/writes/shell through ACP approval.
 

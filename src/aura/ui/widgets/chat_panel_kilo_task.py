@@ -57,6 +57,18 @@ class ChatPanelKiloTaskMixin:
         if getattr(self, "_kilo_shutting_down", False):
             self._set_status("Shutting down")
             return
+        warm = getattr(self, "_kilo_prefix_warm_worker", None)
+        if warm is not None and warm.isRunning() and not proposal_retry:
+            # The disposable warm turn holds the client's single prompt slot.
+            # Resume this send when it finishes; its prefill is reused.
+            if getattr(self, "_kilo_prefix_warm_pending", None) is None:
+                self._kilo_prefix_warm_pending = (text, status, display_title, deferred)
+                self.input.clear()
+                self.send_btn.setEnabled(False)
+                self._set_status("Warming local model...")
+            else:
+                self.input.setPlainText((display_title or text).strip())
+            return
         self._kilo_last_full_prompt = text
         selected_model = self._routed_kilo_model_id()
         client = self._kilo_acp_client
@@ -212,6 +224,7 @@ class ChatPanelKiloTaskMixin:
                 f"{_esc(str(root))}.</i><br>"
             )
         coordinator = getattr(self.state, "agent_coordinator", None)
+        baseline_prepare = None
         if not proposal_retry:
             self._release_coordinator_task()
             self._kilo_task_id = uuid.uuid4().hex[:12]
@@ -241,12 +254,24 @@ class ChatPanelKiloTaskMixin:
                         updated_at=now,
                     )
                 )
-            self._change_tracker.start_task(
-                root,
-                task_id=self._kilo_task_id,
-                kilo_session_id=self._kilo_session_id,
-                project_id=project_id,
-            )
+            baseline_root = root
+            baseline_task_id = self._kilo_task_id
+            baseline_kilo_session_id = self._kilo_session_id
+            baseline_project_id = project_id
+
+            def baseline_prepare(
+                _root=baseline_root,
+                _task_id=baseline_task_id,
+                _kilo_session_id=baseline_kilo_session_id,
+                _project_id=baseline_project_id,
+            ) -> None:
+                self._change_tracker.start_task(
+                    _root,
+                    task_id=_task_id,
+                    kilo_session_id=_kilo_session_id,
+                    project_id=_project_id,
+                )
+
             self._start_coding_task(
                 root=root,
                 title=shown_title,
@@ -387,6 +412,7 @@ class ChatPanelKiloTaskMixin:
             event_sink=self._dispatch_acp_event,
             coordinator=coordinator,
             task_id=self._kilo_task_id,
+            prepare_baseline=baseline_prepare,
             parent=self,
         )
         worker.line.connect(self._on_kilo_line)

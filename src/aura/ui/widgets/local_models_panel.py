@@ -213,6 +213,9 @@ class LocalModelsPanel(QWidget):
         self.running_label = QLabel("Loaded models: unknown")
         self.running_label.setWordWrap(True)
         status_layout.addWidget(self.running_label)
+        self.profile_label = QLabel("Runtime profile: not checked")
+        self.profile_label.setWordWrap(True)
+        status_layout.addWidget(self.profile_label)
         self.compat_label = QLabel("Compatibility: not checked")
         self.compat_label.setWordWrap(True)
         status_layout.addWidget(self.compat_label)
@@ -573,6 +576,10 @@ class LocalModelsPanel(QWidget):
             payload["models"] = list(st.models or [])
             payload["running"] = list(st.running_models or [])
             try:
+                payload["profile"] = self._mgr.runtime_profile()
+            except Exception:
+                payload["profile"] = None
+            try:
                 payload["compat"] = build_compatibility_report(self._mgr.base_url)
             except Exception as exc:
                 payload["compat_error"] = str(exc)
@@ -665,6 +672,24 @@ class LocalModelsPanel(QWidget):
         self.status_label.setText(" | ".join(parts))
         running = st.running_models or []
         self.running_label.setText(f"Loaded models: {OllamaRuntimeManager.format_running_models(running)}")
+        profile = payload.get("profile")
+        if isinstance(profile, dict):
+            profile_parts = [
+                "KALI-managed" if profile.get("managed_by_kali") else "external server"
+            ]
+            if profile.get("model_loaded"):
+                profile_parts.append(
+                    f"loaded context {profile.get('observed_context') or 'unknown'}"
+                )
+            else:
+                profile_parts.append("no model loaded")
+            profile_parts.append(f"tuned context {profile.get('expected_context')}")
+            warnings = [str(w) for w in (profile.get("warnings") or []) if str(w).strip()]
+            if warnings:
+                profile_parts.append("; ".join(warnings))
+            self.profile_label.setText("Runtime profile: " + " | ".join(profile_parts))
+        else:
+            self.profile_label.setText("Runtime profile: not checked")
         if hasattr(self, "runtime_pill"):
             if st.api_reachable:
                 self.runtime_pill.set_value("reachable")

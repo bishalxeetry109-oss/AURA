@@ -211,6 +211,13 @@ class ChatPanelKiloCompletionMixin:
             pass
     def _shutdown_kilo_client(self) -> None:
         self._kilo_shutting_down = True
+        gateway = getattr(self, "_kilo_ollama_gateway", None)
+        self._kilo_ollama_gateway = None
+        if gateway is not None:
+            try:
+                gateway.stop()
+            except Exception:
+                pass
         try:
             task_id = str(getattr(self, "_kilo_task_id", "") or "")
             registry = self._acp_session_registry()

@@ -261,21 +261,35 @@ class AgentChangeTracker:
         result: dict[str, _Snapshot] = {}
         if not root.is_dir():
             return result
-        for dirpath, dirs, files in os.walk(root):
-            dirs[:] = [name for name in dirs if name not in IGNORED_DIRS]
-            base = Path(dirpath)
-            for name in sorted(files):
-                path = base / name
-                try:
-                    rel = str(path.resolve().relative_to(root)).replace("\\", "/")
-                    stat = path.stat()
-                    result[rel] = _Snapshot(
-                        existed=True,
-                        mtime_ns=int(stat.st_mtime_ns),
-                        size=int(stat.st_size),
-                    )
-                except (OSError, ValueError):
+        root = root.resolve()
+        stack: list[tuple[str, str]] = [(str(root), "")]
+        while stack:
+            dir_path, prefix = stack.pop()
+            try:
+                with os.scandir(dir_path) as entries:
+                    items = sorted(entries, key=lambda entry: entry.name)
+            except OSError:
+                continue
+            subdirs: list[tuple[str, str]] = []
+            for entry in items:
+                if entry.is_dir():
+                    if entry.name in IGNORED_DIRS:
+                        continue
+                    subdirs.append((entry.path, f"{prefix}{entry.name}/"))
                     continue
+                if not entry.is_file():
+                    continue
+                try:
+                    stat = entry.stat()
+                except OSError:
+                    continue
+                rel = f"{prefix}{entry.name}".replace("\\", "/")
+                result[rel] = _Snapshot(
+                    existed=True,
+                    mtime_ns=int(stat.st_mtime_ns),
+                    size=int(stat.st_size),
+                )
+            stack.extend(reversed(subdirs))
         return result
 
     def _read_text(self, path: Path) -> str | None:

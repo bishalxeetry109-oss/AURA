@@ -23,7 +23,7 @@ def test_mcp_pack_context7_and_playwright_disabled():
 
 def test_permission_pack_delegation_and_docs_tools():
     permission = _project_kilo_config()["permission"]
-    assert permission["task"] == "allow"
+    assert permission["task"] == "deny"
     assert permission["context7_*"] == "allow"
     assert permission["playwright_*"] == "ask"
 

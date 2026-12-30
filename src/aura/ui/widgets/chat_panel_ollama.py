@@ -1,6 +1,8 @@
 """ChatPanel Ollama mixin: server URLs, model probing and project Kilo config writes."""
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
 import time
 from pathlib import Path
@@ -9,8 +11,15 @@ from aura.integrations.kilo_config import (
     KiloConfigManager,
     default_project_config_path,
 )
-from aura.ui.qt import Slot
+from aura.ui.qt import QObject, Signal, Slot
 from aura.ui.widgets.chat_panel_ui import _esc
+
+
+class _ModelWarmRelay(QObject):
+    """Queues the prefix warm back onto the GUI thread after a model load."""
+
+    loaded = Signal()
+
 
 _OLLAMA_PROBE_TTL_SECONDS = 300.0
 # A CPU-bound Ollama can stall /api/tags for several seconds while a model
@@ -36,25 +45,46 @@ class ChatPanelOllamaMixin:
         return base or "http://127.0.0.1:11434"
     def _ollama_v1_base_url(self) -> str:
         return self._ollama_base_url().rstrip("/") + "/v1"
+    def _kilo_gateway_v1_url(
+        self,
+        *,
+        context: int | None = None,
+        keep_alive: str | None = None,
+    ) -> str:
+        """Return the loopback gateway URL Kilo talks to for local models.
+
+        The gateway pins the runner context per turn and records timing; if it
+        cannot start, fall back to the direct Ollama URL.
+        """
+        try:
+            from aura.integrations.ollama_gateway import OllamaInferenceGateway
+
+            gateway = getattr(self, "_kilo_ollama_gateway", None)
+            if gateway is None:
+                gateway = OllamaInferenceGateway(
+                    self._ollama_base_url(),
+                    context=int(context or 0),
+                    keep_alive=str(keep_alive or "1h"),
+                )
+                self._kilo_ollama_gateway = gateway
+            else:
+                gateway.configure(context=context, keep_alive=keep_alive)
+            gateway.ensure_started()
+            return gateway.v1_url
+        except Exception:
+            return self._ollama_v1_base_url()
     def _ollama_keep_alive(self, model: str) -> None:
-        """Ask Ollama to keep ``model`` resident at the configured context size."""
+        """Ask Ollama to keep ``model`` resident without forcing a context reload.
+
+        An empty ``/api/generate`` with no ``options`` keeps whichever context
+        size the model is already loaded with. Sending a different ``num_ctx``
+        than the active Kilo request makes Ollama reload the model and discard
+        its KV cache, which turned the throttle back into a multi-second stall.
+        """
         try:
             import httpx
 
             payload: dict = {"model": model, "prompt": "", "keep_alive": "1h"}
-            try:
-                configured = int(
-                    getattr(
-                        getattr(self.state.config_service.config, "ai", None),
-                        "ollama_context_tokens",
-                        0,
-                    )
-                    or 0
-                )
-            except Exception:
-                configured = 0
-            if configured > 0:
-                payload["options"] = {"num_ctx": configured}
             with httpx.Client(base_url=self._ollama_base_url(), timeout=120.0) as client:
                 client.post("/api/generate", json=payload)
         except Exception:
@@ -198,18 +228,24 @@ class ChatPanelOllamaMixin:
 
     @staticmethod
     def _kilo_config_fingerprint(root: Path) -> tuple:
-        """Fingerprint project config files that Kilo reads when writing agents."""
-        paths = [
-            default_project_config_path(root),
-        ]
-        rows: list[tuple[str, int, int]] = []
-        for path in paths:
+        """Digest the Kilo config fields Kilo reloads per ACP process.
+
+        Hashes the parsed semantic content instead of mtime/size so a
+        formatting-only rewrite by Kilo does not recycle a warm ACP process.
+        """
+        path = default_project_config_path(root)
+        try:
+            data = KiloConfigManager(path).load()
+            payload = json.dumps(
+                data, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            )
+        except Exception:
             try:
-                stat = path.stat()
-                rows.append((str(path), int(stat.st_mtime_ns), int(stat.st_size)))
+                payload = path.read_bytes().decode("utf-8", errors="replace")
             except OSError:
-                rows.append((str(path), -1, -1))
-        return tuple(rows)
+                payload = ""
+        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return (str(path), digest)
 
     def _refresh_kilo_client_for_config(self, root: Path) -> None:
         """Cycle the long-lived Kilo ACP process when project MCP settings change.
@@ -303,13 +339,15 @@ class ChatPanelOllamaMixin:
         try:
             from aura.ai.thinking_control import agent_thinking_option
 
-            thinking = agent_thinking_option(self._ollama_base_url(), model_name)
+            thinking = agent_thinking_option(
+                self._ollama_base_url(), model_name, timeout=2.0
+            )
         except Exception:
             thinking = None
         change = manager.ensure_local_ollama(
             model=model_name,
             small_model=model_name,
-            base_url=self._ollama_v1_base_url(),
+            base_url=self._kilo_gateway_v1_url(context=context, keep_alive=keep_alive),
             context=context,
             output=output,
             tool_call=True,
@@ -320,9 +358,12 @@ class ChatPanelOllamaMixin:
             allow_sidecar_for_jsonc=allow_sidecar,
         )
         permission_change = manager.ensure_native_permissions()
+        tool_output_change = manager.ensure_tool_output_limits(
+            allow_sidecar_for_jsonc=allow_sidecar
+        )
         self._kilo_tool_schema_count = 0
         self._kilo_tool_schema_tokens = 0
-        if change.changed or permission_change.changed:
+        if change.changed or permission_change.changed or tool_output_change.changed:
             note = f"Configured Kilo Ollama model in {change.path.name}"
             if change.warnings:
                 note += " (" + "; ".join(change.warnings) + ")"
@@ -344,12 +385,19 @@ class ChatPanelOllamaMixin:
         except Exception:
             state = {}
         expected_model = f"ollama/{model_name}"
-        expected_base = self._ollama_v1_base_url().rstrip("/")
+        expected_bases = {self._ollama_v1_base_url().rstrip("/")}
+        gateway = getattr(self, "_kilo_ollama_gateway", None)
+        try:
+            gateway_url = gateway.v1_url.rstrip("/") if gateway is not None else ""
+        except Exception:
+            gateway_url = ""
+        if gateway_url:
+            expected_bases.add(gateway_url)
         actual_model = str(state.get("model") or "")
         actual_base = str(state.get("base_url") or "").rstrip("/")
         registered = {str(name).strip() for name in (state.get("registered_models") or [])}
         model_known = actual_model == expected_model or model_name in registered
-        if model_known and actual_base == expected_base:
+        if model_known and actual_base in expected_bases:
             return ""
         return (
             f"Local Ollama model selected ({expected_model}) but Kilo config is not configured for it. "
@@ -380,6 +428,9 @@ class ChatPanelOllamaMixin:
         except Exception:
             keep_alive, num_ctx = "1h", None
         base_url = self._ollama_base_url()
+        relay = _ModelWarmRelay(self)
+        if hasattr(self, "_maybe_start_kilo_prefix_warm"):
+            relay.loaded.connect(self._maybe_start_kilo_prefix_warm)
 
         def _warm() -> None:
             try:
@@ -388,8 +439,19 @@ class ChatPanelOllamaMixin:
                 OllamaRuntimeManager(base_url).load_model(
                     name, keep_alive=keep_alive, num_ctx=num_ctx
                 )
+                try:
+                    from aura.ai.thinking_control import agent_thinking_option
+
+                    agent_thinking_option(base_url, name, timeout=60.0)
+                except Exception:
+                    pass
             except Exception:
                 pass
+            finally:
+                try:
+                    relay.loaded.emit()
+                except RuntimeError:
+                    pass
 
         threading.Thread(
             target=_warm,

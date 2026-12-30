@@ -63,3 +63,61 @@ def test_kilo_mixins_are_composed_without_duplicate_definitions() -> None:
 
     assert ChatPanel._start_kilo_discovery is ChatPanelKiloSessionMixin._start_kilo_discovery
     assert ChatPanel.fork_kilo_session is ChatPanelKiloSessionMixin.fork_kilo_session
+
+
+def test_kilo_worker_runs_prepare_baseline_off_gui_thread_before_runner(qapp) -> None:
+    import threading
+
+    calls: list[tuple[str, int]] = []
+    main_ident = threading.get_ident()
+
+    class _Cli:
+        def run_stream(self, *args, **kwargs):
+            calls.append(("run", threading.get_ident()))
+            return 0
+
+    worker = KiloWorker(
+        cli=_Cli(),
+        client=None,
+        prompt="p",
+        model="",
+        cwd="",
+        legacy=True,
+        prepare_baseline=lambda: calls.append(("baseline", threading.get_ident())),
+    )
+    worker.start()
+    assert worker.wait(5)
+    assert [name for name, _ in calls] == ["baseline", "run"]
+    assert all(ident != main_ident for _, ident in calls)
+
+
+def test_kilo_worker_skips_prepare_baseline_when_cancelled(qapp) -> None:
+    calls: list[str] = []
+
+    class _Cli:
+        def run_stream(self, *args, **kwargs):
+            return 0
+
+    worker = KiloWorker(
+        cli=_Cli(),
+        client=None,
+        prompt="p",
+        model="",
+        cwd="",
+        legacy=True,
+        prepare_baseline=lambda: calls.append("baseline"),
+    )
+    worker._cancelled = True
+    worker.run()
+    assert calls == []
+
+
+def test_write_kilo_ollama_config_bounds_tool_output(
+    qapp, app_state, tmp_path: Path
+) -> None:
+    import json
+
+    panel = ChatPanel(app_state)
+    panel._write_kilo_ollama_config(tmp_path, "ollama/qwen2.5-coder:7b")
+    data = json.loads(default_project_config_path(tmp_path).read_text(encoding="utf-8"))
+    assert data["tool_output"] == {"max_lines": 200, "max_bytes": 12000}

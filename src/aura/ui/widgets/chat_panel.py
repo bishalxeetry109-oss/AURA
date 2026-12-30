@@ -309,6 +309,10 @@ class ChatPanel(
         if app is not None:
             app.aboutToQuit.connect(self._shutdown_kilo_client)
             app.installEventFilter(self)
+            try:
+                app.applicationStateChanged.connect(self._on_kilo_app_state_changed)
+            except Exception:
+                pass
         single_shot(self, 0, self.show_coding_recovery)
 
     # -- construction --------------------------------------------------
@@ -739,6 +743,10 @@ class ChatPanel(
             return
         mode_id = str(self.kilo_mode_combo.itemData(index) or "")
         self._update_mode_chip(self.kilo_mode_combo.currentText())
+        try:
+            self._maybe_start_kilo_prefix_warm()
+        except Exception:
+            pass
         client = self._kilo_acp_client
         sid = self._kilo_session_id
         if not mode_id or not client or not sid or self.is_running() or self._kilo_control_worker is not None:
@@ -2613,6 +2621,10 @@ class ChatPanel(
                 plan = self._coding_plan_service().current_for_task(task.task_id)
                 if plan is not None:
                     self._refresh_plan_card(plan)
+        except Exception:
+            pass
+        try:
+            self._maybe_start_kilo_prefix_warm()
         except Exception:
             pass
 

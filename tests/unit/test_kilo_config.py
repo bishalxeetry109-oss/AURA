@@ -68,3 +68,21 @@ def test_ensure_local_ollama_writes_options_baseurl_that_kilo_reads(tmp_path: Pa
         tool_call=True,
     )
     assert change2.changed is False
+
+
+def test_ensure_tool_output_limits_bounds_defaults_and_keeps_tighter_values(
+    tmp_path: Path,
+) -> None:
+    cfg = tmp_path / "kilo.json"
+    mgr = KiloConfigManager(cfg)
+    change = mgr.ensure_tool_output_limits()
+    assert change.changed is True
+    data = json.loads(cfg.read_text(encoding="utf-8"))
+    assert data["tool_output"] == {"max_lines": 200, "max_bytes": 12000}
+    assert mgr.ensure_tool_output_limits().changed is False
+
+    data["tool_output"] = {"max_lines": 80, "max_bytes": 4000}
+    cfg.write_text(json.dumps(data), encoding="utf-8")
+    assert mgr.ensure_tool_output_limits().changed is False
+    preserved = json.loads(cfg.read_text(encoding="utf-8"))
+    assert preserved["tool_output"] == {"max_lines": 80, "max_bytes": 4000}

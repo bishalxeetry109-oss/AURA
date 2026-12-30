@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
+from aura.ui.qt import Qt, QTimer
 from aura.ui.widgets.chat_panel_ui import _esc
-from aura.ui.widgets.chat_workers import KiloDiscoveryWorker, _KiloControlWorker
+from aura.ui.widgets.chat_workers import (
+    KiloDiscoveryWorker,
+    _KiloControlWorker,
+    _KiloPrefixWarmWorker,
+)
 
 
 class ChatPanelKiloSessionMixin:
@@ -113,6 +119,7 @@ class ChatPanelKiloSessionMixin:
         self._kilo_connect_pending = None
         self.send_btn.setEnabled(True)
         if pending is None:
+            self._maybe_start_kilo_prefix_warm()
             return
         text, status, display_title, deferred = pending
         # Config and client were already prepared for this send; re-writing
@@ -136,6 +143,152 @@ class ChatPanelKiloSessionMixin:
             return
         self._kilo_session_id = session_id
         self._kilo_session_cwd = cwd
+
+    def _maybe_start_kilo_prefix_warm(self) -> None:
+        """Warm Ollama's KV prefix with Kilo's system prompt and tool schema.
+
+        Without this the first user turn of a session pays the full ~4k-token
+        prefill; a discarded ACP session with a one-word prompt populates the
+        cache so the real turn starts from the warm prefix instead.
+        """
+        if getattr(self, "_kilo_shutting_down", False) or self.is_running():
+            return
+        if os.environ.get("PYTEST_CURRENT_TEST") and not getattr(
+            self, "_kilo_prewarm_force", False
+        ):
+            return
+        if getattr(self, "_kilo_prefix_warm_worker", None) is not None:
+            return
+        if getattr(self, "_kilo_connect_worker", None) is not None:
+            return
+        client = getattr(self, "_kilo_acp_client", None)
+        if client is None or not getattr(client, "initialized", False):
+            return
+        try:
+            model_id = str(self._routed_kilo_model_id() or "")
+        except Exception:
+            return
+        if not model_id.startswith("ollama/"):
+            return
+        root = self.state.workspace.root
+        if root is None:
+            return
+        try:
+            mode = str(self._kilo_mode_id() or "")
+        except Exception:
+            mode = ""
+        worker = _KiloPrefixWarmWorker(
+            client, str(root), model_id, mode=mode, parent=self
+        )
+        worker.finished.connect(self._on_kilo_prefix_warm_finished)
+        self._kilo_prefix_warm_worker = worker
+        self._kilo_prefix_warm_model = model_id
+        self._kilo_prefix_warm_mode = mode
+        self._kilo_prefix_warm_cwd = str(root)
+        self._kilo_prefix_warm_started_at = time.monotonic()
+        self._kilo_status_before_warm = str(getattr(self, "_status_text", "") or "")
+        try:
+            self._set_status(self._kilo_warming_status_text())
+            timer = QTimer(self)
+            timer.setInterval(1000)
+            timer.timeout.connect(self._update_kilo_warming_status)
+            timer.start()
+            self._kilo_warm_status_timer = timer
+        except Exception:
+            pass
+        worker.start()
+
+    def _kilo_warming_status_text(self) -> str:
+        started = float(getattr(self, "_kilo_prefix_warm_started_at", 0.0) or 0.0)
+        elapsed = int(time.monotonic() - started) if started else 0
+        return "Warming local model..." if elapsed < 1 else f"Warming local model... {elapsed}s"
+
+    def _update_kilo_warming_status(self) -> None:
+        if str(getattr(self, "_status_text", "") or "").startswith("Warming local model"):
+            try:
+                self._set_status(self._kilo_warming_status_text())
+            except Exception:
+                pass
+
+    def _kilo_prefix_warm_ttl_seconds(self) -> float:
+        """How long the warmed prefix survives: Ollama's model keep-alive."""
+        try:
+            config = getattr(self.state, "config_service", None)
+            ai = getattr(getattr(config, "config", None), "ai", None)
+            raw = str(getattr(ai, "ollama_keep_alive", "1h") or "1h").strip().lower()
+        except Exception:
+            raw = "1h"
+        if not raw or raw in {"-1", "forever"}:
+            return 0.0
+        unit = raw[-1] if raw[-1].isalpha() else "s"
+        try:
+            value = float(raw[:-1] if raw[-1].isalpha() else raw)
+        except ValueError:
+            return 0.0
+        factor = {"s": 1.0, "m": 60.0, "h": 3600.0}.get(unit, 0.0)
+        if factor <= 0 or value <= 0:
+            return 0.0
+        return value * factor
+
+    def _on_kilo_app_state_changed(self, state: object) -> None:
+        """Re-warm the prefix after the app was away past the keep-alive window.
+
+        Ollama unloads the model (and its KV prefix cache) once keep-alive
+        expires, so a turn after a long break would pay the cold prefill again.
+        """
+        now = time.monotonic()
+        if state != Qt.ApplicationState.ApplicationActive:
+            if not getattr(self, "_kilo_app_inactive_at", 0.0):
+                self._kilo_app_inactive_at = now
+            return
+        inactive_at = float(getattr(self, "_kilo_app_inactive_at", 0.0) or 0.0)
+        self._kilo_app_inactive_at = 0.0
+        if not inactive_at:
+            return
+        ttl = self._kilo_prefix_warm_ttl_seconds()
+        if ttl <= 0 or (now - inactive_at) < ttl:
+            return
+        self._maybe_start_kilo_prefix_warm()
+
+    def _on_kilo_prefix_warm_finished(self) -> None:
+        self._kilo_prefix_warm_worker = None
+        timer = getattr(self, "_kilo_warm_status_timer", None)
+        self._kilo_warm_status_timer = None
+        if timer is not None:
+            try:
+                timer.stop()
+                timer.deleteLater()
+            except Exception:
+                pass
+        previous_status = str(getattr(self, "_kilo_status_before_warm", "") or "")
+        self._kilo_status_before_warm = ""
+        pending = getattr(self, "_kilo_prefix_warm_pending", None)
+        if pending is not None:
+            self._kilo_prefix_warm_pending = None
+            text, status, display_title, deferred = pending
+            self._start_kilo_task(
+                text, status, display_title=display_title, deferred=deferred
+            )
+            return
+        if str(getattr(self, "_status_text", "") or "").startswith("Warming local model"):
+            try:
+                self._set_status(previous_status or "Ready")
+            except Exception:
+                pass
+        try:
+            model_id = str(self._routed_kilo_model_id() or "")
+            mode = str(self._kilo_mode_id() or "")
+        except Exception:
+            return
+        root = self.state.workspace.root
+        if not model_id:
+            return
+        if (
+            model_id != getattr(self, "_kilo_prefix_warm_model", "")
+            or mode != getattr(self, "_kilo_prefix_warm_mode", "")
+            or str(root or "") != getattr(self, "_kilo_prefix_warm_cwd", "")
+        ):
+            self._maybe_start_kilo_prefix_warm()
 
     def _on_kilo_connect_failed(self, err: str, worker: object | None = None) -> None:
         if worker is not None and getattr(self, "_kilo_connect_worker", None) is not worker:

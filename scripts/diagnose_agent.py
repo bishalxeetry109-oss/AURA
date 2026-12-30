@@ -149,8 +149,15 @@ def check_runtime_budget(base_url: str, model: str) -> dict[str, Any]:
         return {}
     manager = OllamaRuntimeManager(base_url)
     info = manager.effective_context(model, configured_context=16384)
-    from aura.core.agent_budget import compute_prompt_budget
-
+    result = {
+        "effective_context": info.get("effective_context"),
+        "runtime_context": info.get("runtime_context"),
+        "context_source": info.get("source"),
+    }
+    try:
+        from aura.core.agent_budget import compute_prompt_budget
+    except Exception:
+        return result
     budget = compute_prompt_budget(
         model=model,
         model_context=info.get("model_max_context") or None,
@@ -159,9 +166,7 @@ def check_runtime_budget(base_url: str, model: str) -> dict[str, Any]:
         runtime_source=str(info.get("source") or ""),
     )
     return {
-        "effective_context": info.get("effective_context"),
-        "runtime_context": info.get("runtime_context"),
-        "context_source": info.get("source"),
+        **result,
         "output_reserve": budget.output_reserve,
         "available_input": budget.available_input,
         "budget": budget.to_dict(),
@@ -404,7 +409,7 @@ def run_acp_diagnostic(
             "auth_methods": [m.method_id for m in caps.auth_methods],
         }
         session_started = time.perf_counter()
-        session = client.create_session(cwd, mcp_servers=[])
+        session = client.create_session(cwd)
         result["timings"]["session_new"] = round(time.perf_counter() - session_started, 3)
         session_id = str(session.get("sessionId") or "")
         result["session_created"] = bool(session_id)
