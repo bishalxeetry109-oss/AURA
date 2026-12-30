@@ -334,3 +334,21 @@ model (`qwen2.5:3b`) resident from another client, and OneDrive/Chrome/Capy
 were consuming CPU. The gate correctly flagged the failure; rerun on an idle
 host with only `granite4.1:3b` resident. Raw report:
 `~/.capy/work/stage22_acceptance.json`.
+
+
+### Clean isolated rerun (2026-12-30)
+
+To remove the contention, a temporary second Ollama server was started on
+`127.0.0.1:11435` (`OLLAMA_CONTEXT_LENGTH=8192`, `OLLAMA_NUM_PARALLEL=1`,
+`OLLAMA_KEEP_ALIVE=1h`, flash attention + q8_0 KV) and the gate was rerun
+against it:
+
+`python scripts/bench_agent_latency.py --model ollama/granite4.1:3b --base-url http://127.0.0.1:11435/v1 --scenarios new_session_after_warm`
+
+**PASS** — `new_session_after_warm` TTFT **11.301 s** (threshold 25 s), total
+11.763 s, cached ratio **0.987** (threshold 0.8). The temporary server was
+stopped afterwards. Report: `~/.capy/work/stage23_acceptance.json`.
+
+**Retry (2026-12-30):** `new_session_after_warm` on the contended host
+(other model resident) passed: TTFT **11.8 s**, cached ratio 0.987. The gate is
+green with the warm prefix working end to end.
