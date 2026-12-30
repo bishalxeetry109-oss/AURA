@@ -402,3 +402,17 @@ seconds can still be won; Phases 5–8 protect those wins and remove unknowns.
   so it remains unverified.
 - Next step: re-run `scripts/bench_agent_grade.py` when the host is idle and
   check the captured request's `tools` list before blaming the model.
+
+### Phase 7 — hardware acceleration spike (negative, 2026-12-30)
+
+- Host GPU: Qualcomm Adreno X1-45 (integrated, Windows 11 ARM64).
+- `ollama ps` reports `PROCESSOR: 100% CPU` and `/api/ps` shows `size_vram: 0` for
+  every loaded model; Ollama 0.40.21 exposes no Vulkan/GPU toggle for this
+  platform (`ollama serve --help` lists only CUDA/ROCm-style GPU env vars).
+- Upstream status: llama.cpp Vulkan does not work on Snapdragon X Windows on
+  ARM, and Ollama has no Adreno GPU/NPU backend (llama.cpp issue #8455,
+  r/ollama).
+- Conclusion: CPU-only is the hard floor on this host; no configuration is
+  written. A future Ollama build with Adreno support would be required before
+  this becomes a lever.
+
