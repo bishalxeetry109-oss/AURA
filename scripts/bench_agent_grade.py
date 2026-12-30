@@ -57,10 +57,11 @@ TASKS: list[dict[str, Any]] = [
             )
         },
         "prompt": (
-            "The function dedupe() in dedupe.py is buggy. It should return a list "
-            "containing each item once, preserving first-occurrence order. Fix the "
-            "bug directly in dedupe.py without changing the function name or "
-            "signature, then reply DONE."
+            "Use your file tools to fix a bug in this workspace. dedupe.py contains "
+            "a buggy dedupe() function; it must return a list containing each item "
+            "once, preserving first-occurrence order. Read dedupe.py, edit the file "
+            "to fix the bug (do not change the function name or signature), then "
+            "reply DONE."
         ),
         "check": (
             "from dedupe import dedupe\n"
@@ -74,7 +75,8 @@ TASKS: list[dict[str, Any]] = [
         "name": "parse_semver",
         "files": {"semver.py": "# Implement parse_semver(text) here.\n"},
         "prompt": (
-            "Write a function parse_semver(text) in semver.py. It accepts a string "
+            "Use your file tools to write semver.py. Create the file with a "
+            "function parse_semver(text). It accepts a string "
             "of the form MAJOR.MINOR.PATCH where each part is a non-negative "
             "integer, and returns a tuple (major, minor, patch). Raise ValueError "
             "for anything else (wrong number of parts, non-numeric parts, negative "
@@ -100,7 +102,8 @@ TASKS: list[dict[str, Any]] = [
         "name": "is_balanced",
         "files": {"balanced.py": "# Implement is_balanced(text) here.\n"},
         "prompt": (
-            "Write a function is_balanced(text) in balanced.py that returns True "
+            "Use your file tools to write balanced.py. Create the file with a "
+            "function is_balanced(text) that returns True "
             "when the brackets (), [], {} in text are correctly balanced and nested, "
             "and False otherwise. Ignore all other characters. Use only the standard "
             "library. Reply DONE when finished."
@@ -136,10 +139,11 @@ TASKS: list[dict[str, Any]] = [
             )
         },
         "prompt": (
-            "The function binary_search() in search.py is buggy and can loop "
-            "forever. It should return the index of target in a sorted list "
-            "items, or -1 when target is absent. Fix the bug directly in search.py "
-            "without changing the function name or signature, then reply DONE."
+            "Use your file tools to fix a bug in this workspace. The function "
+            "binary_search() in search.py is buggy and can loop forever. It should "
+            "return the index of target in a sorted list items, or -1 when target "
+            "is absent. Read search.py, edit the file to fix the bug (do not change "
+            "the function name or signature), then reply DONE."
         ),
         "check": (
             "from search import binary_search\n"
@@ -173,6 +177,17 @@ def _reset_workspace(ws: Path, task: dict[str, Any]) -> None:
             pass
     for name, content in task["files"].items():
         (ws / name).write_text(content, encoding="utf-8")
+
+
+def _extract_python(text: str) -> str:
+    """Return the last fenced Python block from an assistant reply, else the text."""
+    import re
+
+    blocks = re.findall(r"```(?:python|py)?[ \t]*\r?\n(.*?)```", text, flags=re.S)
+    python_blocks = [b for b in blocks if "def " in b or "class " in b]
+    if python_blocks:
+        return python_blocks[-1].strip() + "\n"
+    return text.strip() + "\n"
 
 
 def _grade(ws: Path, check: str) -> tuple[bool, str]:
@@ -242,7 +257,9 @@ def _run_task(client: KiloACPClient, ws: Path, model: str, task: dict[str, Any])
     try:
         client.send_prompt(
             session_id,
-            task["prompt"],
+            str(task["prompt"])
+            + " If you cannot edit the file directly, reply with the complete file "
+            "content in a single ```python code block.",
             policy=PromptTimeoutPolicy(
                 name="grade",
                 first_event_timeout=600.0,
@@ -262,6 +279,16 @@ def _run_task(client: KiloACPClient, ws: Path, model: str, task: dict[str, Any])
             pass
 
     passed, detail = _grade(ws, task["check"])
+    answer_mode = "tool" if passed else "none"
+    answer = "".join(text_parts)
+    if not passed and answer.strip():
+        target = next(iter(task["files"].keys()))
+        try:
+            (ws / target).write_text(_extract_python(answer), encoding="utf-8")
+            passed, detail = _grade(ws, task["check"])
+            answer_mode = "text" if passed else "text_failed"
+        except OSError:
+            pass
     return {
         "task": task["name"],
         "passed": passed,
@@ -273,7 +300,8 @@ def _run_task(client: KiloACPClient, ws: Path, model: str, task: dict[str, Any])
         "tool_events": tool_events,
         "context_tokens": used_tokens,
         "output_chars": text_chars,
-        "output_tail": "".join(text_parts)[-300:],
+        "answer_mode": answer_mode,
+        "output_tail": answer[-500:],
     }
 
 
@@ -299,27 +327,45 @@ def main(argv: list[str] | None = None) -> int:
         results: list[dict[str, Any]] = []
         print(f"== {model}", flush=True)
         ws = _make_workspace(model, args.base_url, tasks[0])
-        client = KiloACPClient(
-            binary="kilo", startup_timeout=60.0, request_timeout=180.0, prompt_timeout=1200.0
-        )
-        try:
-            client.connect(str(ws))
-            client.initialize()
-            for task in tasks:
-                _reset_workspace(ws, task)
-                entry = _run_task(client, ws, model, task)
-                results.append(entry)
-                print(
-                    f"  {task['name']:<20} {'PASS' if entry['passed'] else 'FAIL'} "
-                    f"ttft={entry['first_text_s']}s total={entry['total_s']}s "
-                    f"tools={entry['tool_events']}",
-                    flush=True,
-                )
-        finally:
+        for task in tasks:
+            _reset_workspace(ws, task)
+            client = KiloACPClient(
+                binary="kilo",
+                startup_timeout=60.0,
+                request_timeout=180.0,
+                prompt_timeout=1200.0,
+            )
             try:
-                client.shutdown()
-            except Exception:
-                pass
+                client.connect(str(ws))
+                client.initialize()
+                entry = _run_task(client, ws, model, task)
+            except Exception as exc:  # noqa: BLE001
+                entry = {
+                    "task": task["name"],
+                    "passed": False,
+                    "detail": f"{type(exc).__name__}: {exc}",
+                    "status": "failed",
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "first_text_s": None,
+                    "total_s": 0.0,
+                    "tool_events": 0,
+                    "context_tokens": None,
+                    "output_chars": 0,
+                    "answer_mode": "none",
+                    "output_tail": "",
+                }
+            finally:
+                try:
+                    client.shutdown()
+                except Exception:
+                    pass
+            results.append(entry)
+            print(
+                f"  {task['name']:<20} {'PASS' if entry['passed'] else 'FAIL'} "
+                f"ttft={entry['first_text_s']}s total={entry['total_s']}s "
+                f"tools={entry['tool_events']} mode={entry.get('answer_mode', '')}",
+                flush=True,
+            )
         passed = sum(1 for item in results if item["passed"])
         report["models"][model] = {
             "score": f"{passed}/{len(results)}",

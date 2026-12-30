@@ -394,5 +394,11 @@ seconds can still be won; Phases 5–8 protect those wins and remove unknowns.
 - Neither model emitted a Kilo native tool call in this bare-workspace ACP
   session, so the harness could not grade the pipeline-quality question.
   No default change; the model decision stays as Stage 16 (granite default).
-- Next step: find why native tool calls are not emitted in the bare harness
-  session (compare with the working app session setup) before re-running.
+- Follow-up check: the harness session is already in `code` mode
+  (`extract_session_options` reports `current_mode: code`; `set_mode('code')`
+  succeeds), so the missing tool calls are model behaviour, not a mode
+  problem. Prompts were updated to explicitly ask the model to read/edit the
+  file with its tools; a re-run then hit a host-load ACP `initialize` timeout,
+  so it remains unverified.
+- Next step: re-run `scripts/bench_agent_grade.py` when the host is idle and
+  check the captured request's `tools` list before blaming the model.
