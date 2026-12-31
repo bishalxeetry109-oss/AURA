@@ -39,6 +39,13 @@ output quality), versus granite's 3/4. Not promoted; default remains
 
 **S5:** no new Ollama build; GPU path stays negative (`size_vram: 0`).
 
+**S3 (2026-12-31):** tuned server env (`OLLAMA_FLASH_ATTENTION=1`,
+`OLLAMA_KV_CACHE_TYPE=q8_0`, `OLLAMA_NUM_PARALLEL=1`, `OLLAMA_CONTEXT_LENGTH=8192`,
+`OLLAMA_MAX_LOADED_MODELS=1`, `OLLAMA_KEEP_ALIVE=1h`) measured against the default
+server on `granite4.1:3b`, ctx 8192, median of 3: tuned 24.0 / 14.2 tok/s vs
+default 24.1 / 15.8 tok/s (prefill/decode) — no prefill gain, so `MANAGED_OLLAMA_ENV`
+is unchanged; `runtime_profile` keeps the non-managed-server warning and `expected_env`.
+
 ---
 
 ## 1. Verdict
