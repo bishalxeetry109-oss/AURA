@@ -9,30 +9,95 @@ from __future__ import annotations
 import time
 
 from aura.ui.qt import (
+    QColor,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QPainter,
     QPushButton,
+    QRectF,
     QScrollArea,
     Qt,
     QVBoxLayout,
     QWidget,
 )
+from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
+from aura.ui.theme.tokens import active_tokens
+from aura.ui.widgets.depth_empty import DepthEmptyState
 from aura.ui.widgets.file_icons import ui_icon
-from aura.ui.widgets.primitives import EmptyState, SectionHeader
+from aura.ui.widgets.primitives import SectionHeader
+from aura.ui.widgets.sidebar_3d import paint_glass_slab
 
 _STATE_ICONS = {
-    "run": ("activity", "#d29922"),
-    "done": ("check", "#3fb950"),
-    "fail": ("close", "#f85149"),
-    "wait": ("history", "#8b8e96"),
-    "info": ("info", "#8b8e96"),
+    "run": ("activity", "warning"),
+    "done": ("check", "success"),
+    "fail": ("close", "error"),
+    "wait": ("history", "text_muted"),
+    "info": ("info", "text_muted"),
 }
 
 
-def _state_icon(state: str):
-    name, color = _STATE_ICONS.get(state, ("info", "#8b8e96"))
+def _state_icon(state: str, tokens: dict | None = None):
+    name, key = _STATE_ICONS.get(state, ("info", "text_muted"))
+    palette = tokens or {}
+    color = str(palette.get(key) or DEFAULT_TOKENS.get(key) or "#96989f")
     return ui_icon(name, color, size=14)
+
+
+class _ActivityRow(QFrame):
+    """One timeline event painted as a raised glass slab."""
+
+    def __init__(self, state: str = "run", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._state = state
+        self._hovered = False
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
+
+    def set_state(self, state: str) -> None:
+        self._state = state
+        self.update()
+
+    def enterEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        rect = QRectF(self.rect()).adjusted(2.0, 2.0, -2.0, -3.0)
+        if rect.width() <= 8.0 or rect.height() <= 8.0:
+            return
+        tokens = active_tokens()
+        _icon, tone = _STATE_ICONS.get(self._state, _STATE_ICONS["info"])
+        accent = QColor(str(tokens.get(tone) or tokens.get("accent") or "#6c94f5"))
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        paint_glass_slab(
+            painter,
+            rect,
+            tokens,
+            radius=11.0,
+            lift=0.7 if self._hovered else 0.0,
+            active=False,
+            sheen=0.38 if self._hovered else None,
+            accent=accent,
+        )
+        if self._hovered:
+            pillar = QColor(accent)
+            pillar.setAlphaF(0.92)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(pillar)
+            painter.drawRoundedRect(
+                QRectF(rect.left() + 1.5, rect.top() + 8.0, 2.4, max(4.0, rect.height() - 16.0)),
+                1.2,
+                1.2,
+            )
+        painter.end()
 
 
 class ActivityPanel(QWidget):
@@ -66,8 +131,10 @@ class ActivityPanel(QWidget):
         self.empty_container = QWidget()
         empty_layout = QVBoxLayout(self.empty_container)
         empty_layout.setContentsMargins(14, 16, 14, 16)
-        self.empty = EmptyState(
-            "No activity yet.\nStart a task in the agent workspace to see live tool and status events."
+        self.empty = DepthEmptyState(
+            "activity",
+            "No activity yet",
+            "Start a task in the agent workspace to see live tool and status events.",
         )
         empty_layout.addWidget(self.empty)
         empty_layout.addStretch(1)
@@ -83,6 +150,9 @@ class ActivityPanel(QWidget):
         self.rows.setSpacing(6)
         self.rows.addStretch(1)
         self.scroll.setWidget(self.container)
+        from aura.ui.widgets.scroll_edge_shade import ScrollEdgeShade
+
+        self._scroll_shade = ScrollEdgeShade(self.scroll)
         layout.addWidget(self.scroll, 1)
         self.scroll.setVisible(False)
 
@@ -104,24 +174,6 @@ class ActivityPanel(QWidget):
         bar = self.scroll.verticalScrollBar()
         bar.setValue(bar.maximum())
 
-    def mark_last(self, state: str, detail: str = "") -> None:
-        if not self._rows:
-            return
-        row, _ = self._rows[-1]
-        row.setProperty("state", state)
-        row.style().unpolish(row)
-        row.style().polish(row)
-        label = row.findChild(QLabel, "activityDetail")
-        if label is not None and detail:
-            label.setText(detail)
-            label.setVisible(True)
-        glyph = row.findChild(QLabel, "activityGlyph")
-        if glyph is not None:
-            icon = _state_icon(state)
-            if not icon.isNull():
-                glyph.setPixmap(icon.pixmap(14, 14))
-        self._rows[-1] = (row, state)
-
     def clear(self) -> None:
         while self.rows.count() > 1:
             item = self.rows.takeAt(0)
@@ -135,7 +187,7 @@ class ActivityPanel(QWidget):
 
     # -- rendering -----------------------------------------------------
     def _make_row(self, title: str, detail: str, state: str, elapsed: str) -> QWidget:
-        row = QFrame()
+        row = _ActivityRow(state)
         row.setObjectName("activityRow")
         row.setProperty("state", state)
         layout = QHBoxLayout(row)
@@ -146,7 +198,7 @@ class ActivityPanel(QWidget):
         glyph.setObjectName("activityGlyph")
         glyph.setFixedSize(18, 18)
         glyph.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon = _state_icon(state)
+        icon = _state_icon(state, self._tokens)
         if not icon.isNull():
             glyph.setPixmap(icon.pixmap(14, 14))
         layout.addWidget(glyph, 0, Qt.AlignmentFlag.AlignTop)
@@ -183,6 +235,9 @@ class ActivityPanel(QWidget):
 
     def apply_theme(self, tokens: dict) -> None:
         self._tokens = tokens
+        empty = getattr(self, "empty", None)
+        if empty is not None and hasattr(empty, "set_tokens"):
+            empty.set_tokens(tokens)
         for row, state in self._rows:
             glyph = row.findChild(QLabel, "activityGlyph")
             if glyph is not None:

@@ -22,6 +22,16 @@ def stable_block(label: str, body: str) -> str:
     return f"[{label}]\n{body.strip()}"
 
 
+def clip_block(body: str, max_chars: int) -> str:
+    """Trim a context block to a byte budget so one block can't crowd prefill."""
+    text = str(body or "").strip()
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    marker = "\n… [truncated]"
+    keep = max(0, max_chars - len(marker))
+    return text[:keep].rstrip() + marker
+
+
 def assemble_prompt(
     static_blocks: list[tuple[str, str]],
     dynamic_blocks: list[tuple[str, str]],

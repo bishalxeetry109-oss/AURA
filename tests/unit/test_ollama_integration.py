@@ -10,23 +10,6 @@ from aura.integrations.kilo_config import KiloConfigManager
 from aura.integrations.ollama_runtime import OllamaRuntimeManager
 
 
-class FakeResp:
-    def __init__(self, payload):
-        self._payload = json.dumps(payload).encode("utf-8")
-
-    def read(self):
-        return self._payload
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        return False
-
-    def __iter__(self):
-        return iter([])
-
-
 def test_ollama_status_detects_api_and_models(monkeypatch, tmp_path: Path) -> None:
     mgr = OllamaRuntimeManager(base_url="http://127.0.0.1:11434", state_path=tmp_path / "ollama.json")
     monkeypatch.setattr(mgr, "detect_executable", lambda: "C:/ollama.exe")
@@ -61,7 +44,7 @@ def test_kilo_config_writes_local_ollama_provider(tmp_path: Path) -> None:
     )
     assert change.changed is True
     data = json.loads(cfg.read_text(encoding="utf-8"))
-    assert data["provider"]["ollama"]["baseURL"] == "http://localhost:11434/v1"
+    assert data["provider"]["ollama"]["options"]["baseURL"] == "http://localhost:11434/v1"
     assert data["model"] == "ollama/qwen3-coder:30b"
     assert data["provider"]["ollama"]["models"]["qwen3-coder:30b"]["limit"]["context"] == 32768
     assert data["provider"]["ollama"]["models"]["qwen3-coder:30b"]["tool_call"] is True
@@ -85,7 +68,7 @@ def test_kilo_config_preserves_other_settings(tmp_path: Path) -> None:
     data = json.loads(cfg.read_text(encoding="utf-8"))
     assert data["theme"] == "dark"
     assert data["provider"]["openai"]["apiKey"] == "x"
-    assert data["provider"]["ollama"]["baseURL"].endswith("/v1")
+    assert data["provider"]["ollama"]["options"]["baseURL"].endswith("/v1")
 
 
 def test_model_fit_marks_large_models_too_heavy_for_16gb() -> None:
@@ -150,23 +133,6 @@ def test_adopt_running_service_records_observed_not_owned(tmp_path: Path, monkey
     assert rec["owned_by_kali"] is False
     assert rec["external"] is True
     assert rec["api_reachable"] is True
-
-def test_smoke_test_uses_generate_endpoint(tmp_path: Path, monkeypatch) -> None:
-    mgr = OllamaRuntimeManager(state_path=tmp_path / "ollama.json")
-    seen = {}
-
-    def fake_post(path, payload):
-        seen["path"] = path
-        seen["payload"] = payload
-        return {"response": "OK", "done": True}
-
-    monkeypatch.setattr(mgr, "_post_json", fake_post)
-    res = mgr.smoke_test("qwen2.5-coder:7b")
-    assert seen["path"] == "/api/generate"
-    assert seen["payload"]["model"] == "qwen2.5-coder:7b"
-    assert seen["payload"]["stream"] is False
-    assert res["response"] == "OK"
-
 
 def test_stop_without_confirmation_is_refused(tmp_path: Path, monkeypatch) -> None:
     mgr = OllamaRuntimeManager(state_path=tmp_path / "ollama.json")

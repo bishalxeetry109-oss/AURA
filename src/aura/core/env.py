@@ -12,7 +12,7 @@ from pathlib import Path
 
 def project_root() -> Path:
     """Repository root, resolved from this file (``src/aura/core/env.py``)."""
-    return Path(__file__).resolve().parents[3]
+    return Path(__file__).absolute().parents[3]
 
 
 def load_dotenv(path: str | Path | None = None, *, override: bool = False) -> dict[str, str]:

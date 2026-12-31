@@ -17,6 +17,8 @@ from aura.ui.qt import (
     QWidget,
     Signal,
 )
+from aura.ui.theme.tokens import muted_color as _muted_color
+from aura.ui.widgets.chat_3d import SLAB_PAD, ChatSlab
 from aura.ui.widgets.file_icons import ui_icon
 from aura.ui.widgets.primitives import SectionHeader
 
@@ -29,7 +31,6 @@ _WORKSPACE_ICONS: dict[str, str] = {
     "git": "git_branch",
     "changes": "activity",
     "preview": "expand",
-    "automation": "activity",
     "models": "models",
     "settings": "settings",
 }
@@ -90,6 +91,9 @@ class ContextSidebar(QWidget):
         self.body.setSpacing(8)
         self.body.addStretch(1)
         scroll.setWidget(self.body_widget)
+        from aura.ui.widgets.scroll_edge_shade import ScrollEdgeShade
+
+        self._scroll_shade = ScrollEdgeShade(scroll)
         layout.addWidget(scroll, 1)
 
         self.footer = QLabel("")
@@ -114,7 +118,7 @@ class ContextSidebar(QWidget):
         self._key = key
         self.header.set_title(title)
         icon_name = _WORKSPACE_ICONS.get(key, "info")
-        badge_icon = ui_icon(icon_name, "#8b8e96", size=14)
+        badge_icon = ui_icon(icon_name, _muted_color(), size=14)
         if not badge_icon.isNull():
             self.icon_badge.setPixmap(badge_icon.pixmap(14, 14))
         self.subtitle.setText(subtitle)
@@ -142,10 +146,12 @@ class ContextSidebar(QWidget):
 
         # Info card — all key/value rows in a single card
         if rows:
-            card = QFrame()
+            card = ChatSlab(kind="card")
             card.setObjectName("kali-card-3d")
             card_layout = QVBoxLayout(card)
-            card_layout.setContentsMargins(12, 8, 12, 8)
+            card_layout.setContentsMargins(
+                12 + int(SLAB_PAD), 8 + int(SLAB_PAD), 12 + int(SLAB_PAD), 8 + int(SLAB_PAD)
+            )
             card_layout.setSpacing(0)
             for i, (label, value) in enumerate(rows):
                 card_layout.addWidget(self._row(label, value))

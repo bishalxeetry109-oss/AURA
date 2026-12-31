@@ -90,7 +90,7 @@ def test_side_by_side_parse_aligns_rows() -> None:
         " tail\n"
     )
     rows = SideBySideDiffView._parse(diff)
-    assert rows[0] == (("meta", "diff --git a/x.py b/x.py"), None)
+    assert rows[0] == (("hunk", "@@ -1,3 +1,3 @@"), None)
     assert rows[0][1] is None
     hunk = [r for r in rows if r[0] and r[0][0] == "hunk"]
     assert hunk and hunk[0][0][1].startswith("@@")

@@ -1,0 +1,26 @@
+{
+  "session_id": "ses_replay_1",
+  "thought": "Read app.py before proposing the edit.",
+  "tool_call": {
+    "id": "call-1",
+    "title": "Read app.py",
+    "input": {"path": "app.py"},
+    "output": "x = 1"
+  },
+  "usage": {"used": 1200, "size": 16384},
+  "proposal": {
+    "type": "kali_change_proposal",
+    "version": 1,
+    "summary": "Raise x to 10",
+    "rationale": "Replay pipeline test",
+    "task_id": "task-replay",
+    "files": [
+      {
+        "path": "app.py",
+        "explanation": "Set x to 10",
+        "operation": "replace",
+        "proposed_content": "x = 10\n"
+      }
+    ]
+  }
+}

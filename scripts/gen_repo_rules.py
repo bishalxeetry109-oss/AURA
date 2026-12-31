@@ -95,9 +95,6 @@ ARCHITECTURE_NOTES = """
   discovery.
 - `src/aura/integrations/ollama_runtime.py` — managed `ollama serve`
   (keep-alive, flash-attention/KV env), pull/load/probe.
-- `src/aura/integrations/ide_context_server.py` — read-only
-  `kali-ide-context` MCP server (outline/facts/search/git/checkpoints).
-- `src/aura/integrations/mcp_client.py` — user MCP servers (stdio, trusted).
 - `src/aura/core/` — config, permissions policy, hardware detection,
   project index/memory, diagnostics, targeted-test derivation.
 - `src/aura/ai/` — model manager/catalog/capabilities, Ollama + compatible

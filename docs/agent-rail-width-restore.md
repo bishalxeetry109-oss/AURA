@@ -1,0 +1,1 @@
+The agent rail expansion now runs after the current layout settles, so the previous dock width is captured correctly and restored when the rail closes. This fixes test_opening_agent_rail_widens_dock_then_restores (dock restores to its pre-expand width).

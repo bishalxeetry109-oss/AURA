@@ -32,7 +32,6 @@ def _request(tool_call: dict) -> PermissionRequest:
 
 def _worker(client: _FakeClient, mode: str, **kwargs) -> KiloWorker:
     return KiloWorker(
-        None,  # type: ignore[arg-type] - cli unused on the permission path
         client,  # type: ignore[arg-type]
         "",
         "",

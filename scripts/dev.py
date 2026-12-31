@@ -31,7 +31,7 @@ def _env() -> dict[str, str]:
 
 
 def _start() -> subprocess.Popen[bytes]:
-    return subprocess.Popen([sys.executable, "-m", "aura"], cwd=ROOT, env=_env())
+    return subprocess.Popen([sys.executable, "-m", "aura", str(ROOT)], cwd=ROOT, env=_env())
 
 
 def _stop(proc: subprocess.Popen[bytes]) -> None:

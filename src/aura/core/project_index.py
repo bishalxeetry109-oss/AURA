@@ -50,16 +50,12 @@ LANGUAGE_BY_SUFFIX = {
     ".cs": "C#", ".rb": "Ruby", ".css": "CSS", ".html": "HTML", ".md": "Markdown",
     ".json": "JSON", ".yaml": "YAML", ".yml": "YAML", ".toml": "TOML", ".sh": "Shell",
 }
-MANIFESTS = ("pyproject.toml", "package.json", "Cargo.toml", "go.mod", "pom.xml",
-             "requirements.txt", "composer.json", "Gemfile")
-
 
 @dataclass
 class ProjectFact:
     kind: str
     content: str
     source: str
-
 
 @dataclass
 class ScanResult:
@@ -68,7 +64,6 @@ class ScanResult:
     languages: dict[str, int] = field(default_factory=dict)
     facts: list[ProjectFact] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
-
 
 def _gitignore_patterns(root: Path) -> list[str]:
     path = root / ".gitignore"
@@ -80,7 +75,6 @@ def _gitignore_patterns(root: Path) -> list[str]:
         return []
     return [ln.strip() for ln in lines if ln.strip() and not ln.startswith("#") and not ln.startswith("!")]
 
-
 def _ignored(rel: str, name: str, patterns: list[str]) -> bool:
     for pattern in patterns:
         clean = pattern.rstrip("/")
@@ -90,18 +84,15 @@ def _ignored(rel: str, name: str, patterns: list[str]) -> bool:
             return True
     return False
 
-
 def _is_secret(name: str) -> bool:
     lowered = name.lower()
     return lowered in SECRET_NAMES or lowered.startswith(".env.") or lowered.endswith(SECRET_SUFFIXES)
-
 
 def _read_text(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8", errors="replace")
     except Exception:
         return ""
-
 
 def _manifest_facts(root: Path) -> list[ProjectFact]:
     facts: list[ProjectFact] = []
@@ -137,7 +128,6 @@ def _manifest_facts(root: Path) -> list[ProjectFact]:
         facts.append(ProjectFact("dependency", "Rust Cargo project", "Cargo.toml"))
     return facts
 
-
 def _readme_fact(root: Path) -> list[ProjectFact]:
     for name in ("README.md", "README.rst", "README.txt"):
         path = root / name
@@ -147,7 +137,6 @@ def _readme_fact(root: Path) -> list[ProjectFact]:
                 if clean:
                     return [ProjectFact("architecture", clean[:200], name)]
     return []
-
 
 def scan_project(root: str | Path, max_files: int = MAX_FILES) -> ScanResult:
     base = Path(root).resolve()
@@ -202,47 +191,3 @@ def scan_project(root: str | Path, max_files: int = MAX_FILES) -> ScanResult:
     result.facts.extend(_manifest_facts(base))
     result.facts.extend(_readme_fact(base))
     return result
-
-
-def rank_facts(facts: list[ProjectFact], query: str, limit: int = 8) -> list[ProjectFact]:
-    tokens = [t for t in re.split(r"[^a-z0-9]+", query.lower()) if len(t) > 2]
-    if not tokens:
-        return facts[:limit]
-
-    def score(fact: ProjectFact) -> int:
-        text = f"{fact.kind} {fact.content} {fact.source}".lower()
-        return sum(1 for token in tokens if token in text)
-
-    ranked = sorted(facts, key=score, reverse=True)
-    selected = [f for f in ranked if score(f) > 0]
-    return (selected or ranked)[:limit]
-
-
-class ProjectMemoryService:
-    """Stores scan facts for the open project and builds prompt context."""
-
-    def __init__(self, storage) -> None:
-        self.storage = storage
-        self._last = ScanResult(root="")
-
-    def refresh(self, root: str | Path) -> ScanResult:
-        result = scan_project(root)
-        self._last = result
-        if str(root) and self.storage is not None:
-            self.storage.replace_project_memory(result.root, result.facts)
-        return result
-
-    def facts(self, root: str | Path) -> list[ProjectFact]:
-        if self.storage is None:
-            return self._last.facts
-        rows = self.storage.project_memory(str(Path(root).resolve()))
-        return [ProjectFact(kind=r.kind, content=r.content, source=r.source) for r in rows]
-
-    def context_for(self, root: str | Path | None, query: str = "", limit: int = 8) -> str:
-        if root is None:
-            return ""
-        facts = rank_facts(self.facts(root), query, limit)
-        if not facts:
-            return ""
-        lines = [f"- [{f.kind}] {f.content} ({f.source})" for f in facts]
-        return "\n".join(lines)

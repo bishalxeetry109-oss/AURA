@@ -40,7 +40,7 @@ def build_compatibility_report(base_url: str = "http://127.0.0.1:11434") -> Comp
         report.warnings.append(f"Ollama check failed: {exc}")
 
     try:
-        kilo = KiloCLI().status(timeout=3)
+        kilo = KiloCLI().status(timeout=15)
         report.kilo_installed = kilo.available
         report.kilo_version = kilo.version
         report.kilo_acp_supported = bool(kilo.acp_supported)
@@ -58,11 +58,10 @@ def build_compatibility_report(base_url: str = "http://127.0.0.1:11434") -> Comp
     elif not report.kilo_installed:
         report.recommended_action = "Install/configure Kilo CLI to use Kilo agent mode."
     elif not report.kilo_acp_supported:
-        report.recommended_action = "Kilo CLI detected but ACP support not confirmed; legacy mode may be limited."
+        report.recommended_action = "Kilo CLI detected but ACP support was not confirmed; update Kilo to use the agent."
     else:
         report.recommended_action = (
-            "Local Ollama and Kilo ACP detected. "
-            "Validate tool-calling with a selected model before relying on agent mode."
+            "Local Ollama and Kilo ACP detected. Select a local model to start the Kilo agent."
         )
 
     if report.ollama_installed and "0.40" not in (report.ollama_version or ""):

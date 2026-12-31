@@ -24,6 +24,7 @@ from aura.integrations.kilo_acp import (
     ToolCallComplete,
     ToolCallStart,
     ToolFailure,
+    UsageUpdate,
 )
 
 
@@ -277,6 +278,19 @@ def test_initialize_discovers_capabilities_and_auth_without_claiming_login(monke
         client.shutdown()
 
 
+def test_initialize_does_not_send_unsupported_initialized_notification(monkeypatch) -> None:
+    # Kilo 7.8.40 answers an "initialized" notification with -32601 Method not
+    # found; ACP has no such client notification, so it must not be sent.
+    process = _FakeProcess()
+    client = _client(monkeypatch, process)
+    try:
+        methods = [m.get("method") for m in process.stdin.messages]
+        assert "initialize" in methods
+        assert "initialized" not in methods
+    finally:
+        client.shutdown()
+
+
 def test_initialization_rejects_unsupported_protocol(monkeypatch) -> None:
     process = _FakeProcess(protocol_version=2)
     monkeypatch.setattr(kilo_acp, "launch_acp_process", lambda *_a, **_k: process)
@@ -435,6 +449,25 @@ def test_permission_without_ui_callback_is_cancelled_not_approved(monkeypatch) -
     try:
         client.create_session(".")
         client.send_prompt("ses_test", "run the test suite")
+        response = next(
+            item for item in process.stdin.messages if item.get("id") == "perm-1"
+        )
+        assert response["result"] == {"outcome": {"outcome": "cancelled"}}
+    finally:
+        client.shutdown()
+
+
+def test_permission_callback_error_cancels_instead_of_failing_transport(monkeypatch) -> None:
+    process = _FakeProcess(permission=True)
+
+    def _broken(_request: PermissionRequest) -> None:
+        raise RuntimeError("ui callback failed")
+
+    client = _client(monkeypatch, process, on_permission=_broken)
+    try:
+        client.create_session(".")
+        result = client.send_prompt("ses_test", "run the test suite")
+        assert result.stop_reason == "end_turn"
         response = next(
             item for item in process.stdin.messages if item.get("id") == "perm-1"
         )
@@ -615,5 +648,18 @@ def test_plan_and_tool_updates_map_to_structured_events() -> None:
         )
         assert isinstance(failed[0], ToolFailure)
         assert failed[0].message == "failed"
+    finally:
+        client.shutdown()
+
+
+def test_usage_update_maps_to_context_usage_event() -> None:
+    client = KiloACPClient()
+    try:
+        events = client._map_update(
+            "s1", {"sessionUpdate": "usage_update", "used": 2121, "size": 16384}, False
+        )
+        assert isinstance(events[0], UsageUpdate)
+        assert events[0].used == 2121
+        assert events[0].size == 16384
     finally:
         client.shutdown()

@@ -1,9 +1,8 @@
 """AI provider interfaces and base types."""
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any
 
 
 @dataclass
@@ -35,17 +34,3 @@ class StreamChunk:
     eval_tokens: int = 0
 
 
-class ProviderAdapter(Protocol):
-    name: str
-
-    async def list_models(self) -> list[ModelInfo]: ...
-
-    async def chat(
-        self,
-        messages: list[ChatMessage],
-        *,
-        model: str,
-        temperature: float = 0.2,
-        tools: list[dict[str, Any]] | None = None,
-        stream: bool = True,
-    ) -> AsyncIterator[StreamChunk]: ...

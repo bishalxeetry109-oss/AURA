@@ -10,7 +10,7 @@ from aura.ai.providers.ollama import OllamaProvider
 from aura.ai.providers.ollama_openai import OllamaOpenAICompatProvider
 from aura.core.config import AppConfig
 from aura.integrations.kilo_acp import ACPCapabilities, AgentThoughtDelta, KiloACPClient
-from aura.integrations.kilo_config import KiloConfigManager, discover_rules
+from aura.integrations.kilo_config import discover_rules
 from aura.integrations.ollama_runtime import OllamaRuntimeManager
 from aura.ui.widgets.chat_markdown import prose_to_html, split_markdown_segments
 
@@ -94,11 +94,10 @@ def test_ollama_openai_compat_stream_reassembles_split_tool_calls(monkeypatch) -
     assert final.tool_calls[0]["function"]["arguments"] == '{"path":"x.py"}'
 
 
-def test_model_manager_resolves_role_and_injects_ollama_options(monkeypatch) -> None:
+def test_model_manager_uses_active_model_and_injects_ollama_options(monkeypatch) -> None:
     cfg = AppConfig()
     cfg.ai.provider = "ollama"
     cfg.ai.model_name = "qwen2.5-coder:3b"
-    cfg.ai.role_code_review = "qwen2.5-coder:14b"
     cfg.ai.ollama_context_tokens = 16384
     cfg.ai.ollama_output_tokens = 4096
     mm = ModelManager(cfg)
@@ -121,12 +120,12 @@ def test_model_manager_resolves_role_and_injects_ollama_options(monkeypatch) -> 
 
     async def _run() -> str:
         out = ""
-        async for ch in mm.chat([ChatMessage(role="user", content="hi")], role="code_review", keep_alive="15m"):
+        async for ch in mm.chat([ChatMessage(role="user", content="hi")], keep_alive="15m"):
             out += ch.delta
         return out
 
     assert asyncio.run(_run()) == "ok"
-    assert captured["model"] == "qwen2.5-coder:14b"
+    assert captured["model"] == "qwen2.5-coder:3b"
     assert captured["options"] == {"num_ctx": 16384, "num_predict": 4096}
     assert captured["keep_alive"] == "15m"
 
@@ -148,7 +147,7 @@ def test_format_running_models_displays_vram_and_size() -> None:
     assert "exp 2026-12-10 19:15:00" in text
 
 
-def test_kilo_config_mcp_crud_and_rule_discovery(tmp_path: Path, monkeypatch) -> None:
+def test_kilo_config_rule_discovery(tmp_path: Path, monkeypatch) -> None:
     home = tmp_path / "home"
     (home / ".config" / "kilo" / "rules").mkdir(parents=True)
     (home / ".config" / "kilo" / "AGENTS.md").write_text("# Global agents\n", encoding="utf-8")
@@ -167,14 +166,6 @@ def test_kilo_config_mcp_crud_and_rule_discovery(tmp_path: Path, monkeypatch) ->
     assert "AGENTS.md" in names
     assert "style.md" in names
 
-    cfg_path = proj / ".kilocode" / "kilo.json"
-    mgr = KiloConfigManager(cfg_path)
-    change = mgr.upsert_mcp_server("fs", {"type": "local", "command": ["npx", "mcp-fs"], "enabled": True})
-    assert change.changed is True
-    assert "fs" in mgr.list_mcp_servers()
-    rem = mgr.remove_mcp_server("fs")
-    assert rem.changed is True
-    assert "fs" not in mgr.list_mcp_servers()
 
 
 def test_kilo_acp_thought_delta_and_fork_updates_session(monkeypatch) -> None:
@@ -219,3 +210,76 @@ def test_chat_markdown_segmentation_and_xss_escaping() -> None:
     assert "<img" not in html
     assert "&lt;img" in html
     assert "<b>bold</b>" in html
+
+
+def test_kilo_acp_lifecycle_health_sessions_and_task_status(monkeypatch) -> None:
+    from aura.integrations import kilo_acp
+    from tests.unit.test_kilo_acp import _FakeProcess
+
+    process = _FakeProcess()
+    monkeypatch.setattr(kilo_acp, "launch_acp_process", lambda *_a, **_k: process)
+    client = KiloACPClient()
+    client.connect(".")
+    client.initialize()
+    client.create_session(".")
+    result = client.send_prompt("ses_test", "hello")
+    assert result.stop_reason == "end_turn"
+    health = client.get_health()
+    assert health.connected is True
+    assert health.initialized is True
+    assert health.session_count == 1
+    assert health.pending_permissions == 0
+    assert health.task_state == "completed"
+    assert health.uptime_seconds >= 0
+    assert len(client.sessions()) == 1
+    assert client.sessions()[0]["status"] == "active"
+    client.shutdown()
+    assert client.get_health().connected is False
+    assert client.task_status()["state"] in {"completed", "stopped"}
+
+
+def test_kilo_acp_cancellation_updates_task_status_and_emits_event(monkeypatch) -> None:
+    import threading
+    import time
+
+    from aura.integrations import kilo_acp
+    from aura.integrations.kilo_acp import TaskCancelled
+    from tests.unit.test_kilo_acp import _FakeProcess
+
+    process = _FakeProcess(hold_prompt=True)
+    monkeypatch.setattr(kilo_acp, "launch_acp_process", lambda *_a, **_k: process)
+    client = KiloACPClient()
+    events = []
+    client.on_event = events.append
+    client.connect(".")
+    client.initialize()
+    client.create_session(".")
+    results = []
+    thread = threading.Thread(target=lambda: results.append(client.send_prompt("ses_test", "hello")))
+    thread.start()
+    deadline = time.monotonic() + 3.0
+    while client._prompt_request is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    client.cancel_prompt()
+    thread.join(3.0)
+    assert not thread.is_alive()
+    assert results and results[0].stop_reason == "cancelled"
+    assert any(isinstance(event, TaskCancelled) for event in events)
+    assert client.task_status()["state"] == "cancelled"
+    client.shutdown()
+
+
+def test_ollama_model_max_context_reads_model_info(monkeypatch) -> None:
+    from aura.integrations.ollama_runtime import clear_runtime_caches
+
+    manager = OllamaRuntimeManager()
+    monkeypatch.setattr(
+        manager,
+        "show_model",
+        lambda name: {"model_info": {"general.architecture": "qwen2", "qwen2.context_length": 32768}},
+    )
+    assert manager.model_max_context("ollama/qwen2.5-coder:7b") == 32768
+
+    clear_runtime_caches()
+    monkeypatch.setattr(manager, "show_model", lambda name: {})
+    assert manager.model_max_context("qwen2.5-coder:7b") == 0

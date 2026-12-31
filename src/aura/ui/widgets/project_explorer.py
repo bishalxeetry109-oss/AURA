@@ -1,9 +1,9 @@
-"""Project explorer: Kilo/VS Code-style tree with inline editing.
+"""Project explorer: VS Code-style tree with inline editing.
 
-Layout: compact action bar (new file/folder, expand/collapse, refresh),
-filter bar, tree, and an empty state that invites opening or creating a
-project when no workspace is open. The workspace switcher itself lives in
-``ExplorerPanel`` (project selector card above this tree).
+Layout: one compact toolbar (filter box + new file/folder, expand/collapse,
+refresh actions), the file tree with chevron branches, and an empty state that
+invites opening or creating a project when no workspace is open. The workspace
+switcher itself lives in ``ExplorerPanel`` (folder header above this tree).
 """
 from __future__ import annotations
 
@@ -12,8 +12,11 @@ import shutil
 from pathlib import Path
 
 from aura.ui.qt import (
+    QAction,
+    QBrush,
     QColor,
     QDir,
+    QEvent,
     QFileSystemModel,
     QFont,
     QFrame,
@@ -24,10 +27,13 @@ from aura.ui.qt import (
     QMenu,
     QMessageBox,
     QModelIndex,
-    QPushButton,
+    QPainter,
+    QRect,
+    QRectF,
     QShortcut,
     QSize,
     QSortFilterProxyModel,
+    QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
     Qt,
@@ -38,7 +44,10 @@ from aura.ui.qt import (
     Signal,
 )
 from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
+from aura.ui.theme.tokens import muted_color
+from aura.ui.widgets.depth_empty import DepthEmptyState
 from aura.ui.widgets.file_icons import file_icon, folder_icon, ui_icon
+from aura.ui.widgets.sidebar_3d import paint_glass_slab
 
 IGNORED_DIRS = {
     ".git", "__pycache__", "node_modules", ".venv", "venv", "dist", "build",
@@ -61,6 +70,31 @@ class _ExplorerProxyModel(QSortFilterProxyModel):
         self._git_status: dict[str, tuple[str, str]] = {}
         self._root = ""
         self._tokens: dict = DEFAULT_TOKENS
+        self._sort_order = "name"
+
+    def set_sort_order(self, order: str) -> None:
+        self._sort_order = order if order in ("name", "type", "modified") else "name"
+        self.invalidate()
+
+    def lessThan(self, left: QModelIndex, right: QModelIndex) -> bool:
+        model = self.sourceModel()
+        if model is None:
+            return super().lessThan(left, right)
+        left_info = model.fileInfo(left)
+        right_info = model.fileInfo(right)
+        if left_info.isDir() != right_info.isDir():
+            return left_info.isDir()
+        if self._sort_order == "type":
+            left_type = "dir" if left_info.isDir() else left_info.suffix().lower()
+            right_type = "dir" if right_info.isDir() else right_info.suffix().lower()
+            if left_type != right_type:
+                return left_type < right_type
+        elif self._sort_order == "modified":
+            left_time = left_info.lastModified()
+            right_time = right_info.lastModified()
+            if left_time != right_time:
+                return left_time > right_time
+        return left_info.fileName().lower() < right_info.fileName().lower()
 
     def set_root(self, root: str) -> None:
         self._root = root or ""
@@ -142,14 +176,40 @@ class _ExplorerProxyModel(QSortFilterProxyModel):
         return super().filterAcceptsRow(source_row, source_parent)
 
 
+def _paint_depth_gutter(painter: QPainter, rect: QRect, depth: int, indent: int, tokens: dict) -> None:
+    """Shade nested tree gutters so depth reads as layered sheets, not lines."""
+    if depth <= 0:
+        return
+    surface = QColor(tokens.get("surface_alt") or tokens.get("panel") or "#1f2026")
+    for level in range(depth):
+        right = rect.left() - 4.0 - level * indent
+        left = max(4.0, right - indent)
+        if right <= left + 1.5:
+            continue
+        shade = QColor(surface)
+        shade.setAlphaF(0.11 if level % 2 == 0 else 0.06)
+        painter.fillRect(
+            QRectF(left + 1.0, rect.top() + 0.5, right - left - 2.0, rect.height() - 1.0),
+            shade,
+        )
+
+
 class _ExplorerItemDelegate(QStyledItemDelegate):
-    """Paints VS Code-style per-type file/folder icons on tree rows."""
+    """Paints VS Code-style rows: per-type icon, hover and selection."""
+
+    ROW_HEIGHT = 24
+    ICON_X = 2
+    TEXT_X = 22
 
     def __init__(self, tree: QTreeView, proxy, model: QFileSystemModel, parent=None) -> None:
         super().__init__(parent)
         self._tree = tree
         self._proxy = proxy
         self._model = model
+        self._tokens: dict = DEFAULT_TOKENS
+
+    def set_tokens(self, tokens: dict) -> None:
+        self._tokens = tokens
 
     def initStyleOption(self, option: QStyleOptionViewItem, index: QModelIndex) -> None:
         super().initStyleOption(option, index)
@@ -161,22 +221,112 @@ class _ExplorerItemDelegate(QStyledItemDelegate):
             return
         expanded = bool(is_dir and self._tree.isExpanded(index))
         option.icon = folder_icon(expanded) if is_dir else file_icon(path)
-        option.decorationSize = QSize(20, 20)
+        option.decorationSize = QSize(14, 14)
+
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:  # noqa: N802
+        return QSize(0, self.ROW_HEIGHT)
+
+    def _depth(self, index: QModelIndex) -> int:
+        depth = 0
+        parent = index.parent()
+        root = self._tree.rootIndex()
+        while parent.isValid() and parent != root:
+            depth += 1
+            parent = parent.parent()
+        return depth
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        tokens = self._tokens
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = option.rect
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        depth = self._depth(index)
+        _paint_depth_gutter(painter, rect, depth, max(6, self._tree.indentation()), tokens)
+        if selected or hovered:
+            row_width = max(0.0, float(self._tree.viewport().width() - 10))
+            row_rect = QRectF(4, rect.top() + 1.5, row_width, rect.height() - 2.0)
+            paint_glass_slab(
+                painter,
+                row_rect,
+                tokens,
+                radius=8.0,
+                lift=1.0 if hovered and not selected else 0.0,
+                active=selected,
+                sheen=0.5 if hovered and not selected else None,
+            )
+
+        try:
+            src = self._proxy.mapToSource(index)
+            path = self._model.filePath(src)
+            is_dir = self._model.isDir(src)
+        except Exception:
+            painter.restore()
+            return
+        expanded = bool(is_dir and self._tree.isExpanded(index))
+        center_y = rect.center().y()
+
+        if depth > 0:
+            painter.setPen(QColor(tokens.get("border") or tokens.get("border_subtle") or "#2a2d2e"))
+            indent = max(6, self._tree.indentation())
+            guide_x = rect.left() - 4
+            for _ in range(depth):
+                if guide_x > 4:
+                    painter.drawLine(guide_x, rect.top(), guide_x, rect.bottom())
+                guide_x -= indent
+
+        icon = folder_icon(expanded, 16) if is_dir else file_icon(path, 16)
+        icon_rect = QRect(rect.left() + self.ICON_X, center_y - 8, 16, 16)
+        icon.paint(painter, icon_rect)
+
+        color: QColor | None = None
+        foreground = index.data(Qt.ItemDataRole.ForegroundRole)
+        if isinstance(foreground, QBrush):
+            color = foreground.color()
+        elif isinstance(foreground, QColor):
+            color = foreground
+        if color is None:
+            color = QColor(tokens.get("text") or "#c7ccd1")
+        painter.setPen(color)
+        font = QFont(option.font)
+        if is_dir:
+            font.setWeight(QFont.Weight.Medium)
+        painter.setFont(font)
+        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        text_rect = QRect(
+            rect.left() + self.TEXT_X,
+            rect.top(),
+            max(0, rect.width() - self.TEXT_X - 6),
+            rect.height(),
+        )
+        elided = painter.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, text_rect.width())
+        painter.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
+        painter.restore()
 
 
 class ProjectExplorer(QWidget):
     file_open_requested = Signal(str)
+    file_preview_requested = Signal(str)  # single-click preview tab
+    file_split_requested = Signal(str)  # open in the side editor group
+    find_in_folder_requested = Signal(str)  # scope search to a folder
     file_created = Signal(str)
     file_renamed = Signal(str, str)  # old_path, new_path
     file_deleted = Signal(str)
     project_open_requested = Signal()
     project_create_requested = Signal()
     file_context_requested = Signal(str)  # send a file as context to the agent chat
+    compare_select_requested = Signal(str)  # mark a file as the compare source
+    compare_with_requested = Signal(str)  # compare this file against the marked source
+    sort_order_changed = Signal(str)  # explorer sort order: name / type / modified
     open_in_terminal_requested = Signal(str)  # open the terminal at a directory
+    workspace_folder_removed = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._root = ""
+        self._roots: list[str] = []
+        self._folder_chips: dict[str, QToolButton] = {}
         self._git_provider = None
         self._inline_editor: QLineEdit | None = None
         self._inline_mode = ""
@@ -196,12 +346,30 @@ class ProjectExplorer(QWidget):
         self.workspace_label.setObjectName("explorerWorkspaceName")
         self.workspace_label.setVisible(False)
 
-        # ── Compact action bar (Kilo/VS Code tree actions) ────────────
-        actions_row = QFrame()
+        self.folder_strip = self._build_folder_strip()
+        layout.addWidget(self.folder_strip)
+
+        # ── Toolbar: filter well over a quiet action strip ────────────
+        toolbar = QWidget()
+        toolbar.setObjectName("explorerFilterBar")
+        self.toolbar = toolbar
+        tb = QVBoxLayout(toolbar)
+        tb.setContentsMargins(8, 5, 8, 4)
+        tb.setSpacing(4)
+
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setObjectName("explorerFilterInput")
+        self.filter_edit.setPlaceholderText("Filter files…")
+        self.filter_edit.setClearButtonEnabled(True)
+        self.filter_edit.textChanged.connect(self._on_filter_changed)
+        self.filter_edit.installEventFilter(self)
+        tb.addWidget(self.filter_edit)
+
+        actions_row = QFrame(toolbar)
         actions_row.setObjectName("explorerActionBar")
         actions = QHBoxLayout(actions_row)
-        actions.setContentsMargins(8, 1, 8, 1)
-        actions.setSpacing(1)
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setSpacing(2)
 
         self._themed_buttons: list[tuple[QToolButton, str]] = []
 
@@ -211,10 +379,11 @@ class ProjectExplorer(QWidget):
             btn.setToolTip(tip)
             btn.setAccessibleName(tip)
             btn.setAutoRaise(True)
+            btn.setFixedSize(22, 22)
             btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-            btn.setIconSize(QSize(16, 16))
-            color = str(DEFAULT_TOKENS.get("text_muted") or "#8b8e96")
-            icon = ui_icon(icon_name, color)
+            btn.setIconSize(QSize(12, 12))
+            color = muted_color()
+            icon = ui_icon(icon_name, color, size=12)
             if icon.isNull():
                 btn.setText(icon_name)
             else:
@@ -226,26 +395,32 @@ class ProjectExplorer(QWidget):
 
         add_action("new_file", "New file", self._new_file_action)
         add_action("new_folder", "New folder", self._new_folder_action)
-        actions.addStretch(1)
-        add_action("expand_all", "Expand all folders", lambda: self.tree.expandAll())
-        add_action("collapse_all", "Collapse all folders", self._collapse_all)
         add_action("refresh", "Refresh explorer", self.refresh)
-        add_action("open_folder", "Open project folder…", self.project_open_requested.emit)
-        layout.addWidget(actions_row)
+        add_action("collapse_all", "Collapse all folders", self._collapse_all)
+        add_action("expand_all", "Expand all folders", lambda: self.tree.expandAll())
 
-        # ── Filter bar ────────────────────────────────────────────────
-        self.filter_edit = QLineEdit()
-        self.filter_edit.setObjectName("searchBar")
-        self.filter_edit.setPlaceholderText("Filter files…")
-        self.filter_edit.setClearButtonEnabled(True)
-        self.filter_edit.textChanged.connect(self._on_filter_changed)
-        filter_wrapper = QWidget()
-        filter_wrapper.setObjectName("explorerFilterBar")
-        from aura.ui.qt import QHBoxLayout as _HBox
-        fw = _HBox(filter_wrapper)
-        fw.setContentsMargins(8, 4, 8, 4)
-        fw.addWidget(self.filter_edit)
-        layout.addWidget(filter_wrapper)
+        self._sort_order = "name"
+        sort_btn = QToolButton(actions_row)
+        sort_btn.setObjectName("explorerActionButton")
+        sort_btn.setToolTip("Sort explorer files")
+        sort_btn.setAccessibleName("Sort explorer files")
+        sort_btn.setAutoRaise(True)
+        sort_btn.setFixedSize(22, 22)
+        sort_btn.setText("\u21c5")
+        sort_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        sort_menu = QMenu(sort_btn)
+        self._sort_actions: dict[str, QAction] = {}
+        for key, label in (("name", "Name"), ("type", "Type"), ("modified", "Modified")):
+            action = sort_menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(key == "name")
+            action.triggered.connect(lambda _checked=False, k=key: self.set_sort_order(k, announce=True))
+            self._sort_actions[key] = action
+        sort_btn.setMenu(sort_menu)
+        actions.addWidget(sort_btn)
+        actions.addStretch(1)
+        tb.addWidget(actions_row)
+        layout.addWidget(toolbar)
 
         self.model = QFileSystemModel(self)
         self.model.setRootPath("")
@@ -258,22 +433,39 @@ class ProjectExplorer(QWidget):
         self.tree = QTreeView()
         self.tree.setObjectName("explorerTree")
         self.tree.setModel(self.proxy)
+        self.tree.setSortingEnabled(True)
+        self.tree.sortByColumn(0, Qt.SortOrder.AscendingOrder)
         self.tree.setHeaderHidden(True)
-        self.tree.setIndentation(12)
-        self.tree.setIconSize(QSize(20, 20))
-        self.tree.setItemDelegate(
-            _ExplorerItemDelegate(self.tree, self.proxy, self.model, self.tree)
-        )
-        self.tree.setAnimated(True)
+        self.tree.setRootIsDecorated(True)
+        self.tree.setIndentation(14)
+        self.tree.setIconSize(QSize(14, 14))
         self.tree.setUniformRowHeights(True)
+        self.tree.setMouseTracking(True)
+        self._delegate = _ExplorerItemDelegate(self.tree, self.proxy, self.model, self.tree)
+        self.tree.setItemDelegate(self._delegate)
+        self.tree.setAnimated(True)
         self.tree.setAllColumnsShowFocus(False)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._on_context_menu)
         for col in range(1, 4):
             self.tree.hideColumn(col)
         self.tree.doubleClicked.connect(self._on_double_clicked)
+        self.tree.activated.connect(self._on_double_clicked)
+        self.tree.clicked.connect(self._on_clicked)
         self.tree.setExpandsOnDoubleClick(True)
         layout.addWidget(self.tree, 1)
+        from aura.ui.widgets.scroll_edge_shade import ScrollEdgeShade
+
+        self._scroll_shade = ScrollEdgeShade(self.tree)
+        self.filter_empty = DepthEmptyState(
+            "search",
+            "No matching files",
+            "Try a broader filter or clear the search.",
+            parent=self.tree.viewport(),
+            emblem_size=44,
+        )
+        self.filter_empty.hide()
+        self.tree.viewport().installEventFilter(self)
 
         # ── Empty state (no project open) ─────────────────────────────
         self.empty_state = QFrame()
@@ -282,28 +474,39 @@ class ProjectExplorer(QWidget):
         empty_layout.setContentsMargins(12, 16, 12, 16)
         empty_layout.setSpacing(8)
         empty_layout.addStretch(1)
-        empty_title = QLabel("No project open")
+        from aura.ui.widgets.premium_pages import AuroraEmblem, DepthButton, GradientTextLabel
+
+        self.empty_emblem = AuroraEmblem("folder", size=64)
+        self.empty_emblem.setObjectName("explorerEmptyEmblem")
+        empty_layout.addWidget(self.empty_emblem, 0, Qt.AlignmentFlag.AlignHCenter)
+        empty_title = GradientTextLabel(
+            "No project open",
+            pixel_size=17,
+            align=Qt.AlignmentFlag.AlignHCenter,
+        )
         empty_title.setObjectName("explorerEmptyTitle")
-        empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        empty_layout.addWidget(empty_title)
+        self.empty_title = empty_title
+        empty_layout.addWidget(empty_title, 0, Qt.AlignmentFlag.AlignHCenter)
         empty_hint = QLabel("Open a folder or create a new project to browse its files here.")
         empty_hint.setObjectName("explorerEmptyHint")
         empty_hint.setWordWrap(True)
         empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         empty_layout.addWidget(empty_hint)
-        open_btn = QPushButton("Open Project…")
+        open_btn = DepthButton("Open Project…", variant="primary")
         open_btn.setObjectName("explorerEmptyButton")
         open_btn.setProperty("primary", True)
+        open_btn.set_pulse(True)
         open_btn.clicked.connect(self.project_open_requested.emit)
         empty_layout.addWidget(open_btn, 0, Qt.AlignmentFlag.AlignHCenter)
-        create_btn = QPushButton("New Project…")
+        create_btn = DepthButton("New Project…", variant="secondary")
         create_btn.setObjectName("explorerEmptyButton")
         create_btn.setProperty("secondary", True)
         create_btn.clicked.connect(self.project_create_requested.emit)
         empty_layout.addWidget(create_btn, 0, Qt.AlignmentFlag.AlignHCenter)
+        self._empty_buttons = (open_btn, create_btn)
         empty_layout.addStretch(2)
         layout.addWidget(self.empty_state, 1)
-        self.empty_state.setVisible(False)
+        self._show_root("")
 
     def _install_shortcuts(self) -> None:
         rename_sc = QShortcut(QKeySequence(Qt.Key.Key_F2), self.tree)
@@ -315,9 +518,58 @@ class ProjectExplorer(QWidget):
         new_file_sc = QShortcut(QKeySequence("Ctrl+N"), self.tree)
         new_file_sc.setContext(Qt.ShortcutContext.WidgetShortcut)
         new_file_sc.activated.connect(self._new_file_action)
+        side_sc = QShortcut(QKeySequence("Ctrl+Return"), self.tree)
+        side_sc.setContext(Qt.ShortcutContext.WidgetShortcut)
+        side_sc.activated.connect(self._open_selected_to_side)
+
+    def _open_selected_to_side(self) -> None:
+        path = self._selected_path()
+        if path and Path(path).is_file():
+            self.file_split_requested.emit(path)
+
+    def set_sort_order(self, order: str, *, announce: bool = False) -> None:
+        """Sort the explorer tree by name, type or modified date (dirs first)."""
+        order = order if order in ("name", "type", "modified") else "name"
+        self._sort_order = order
+        proxy = getattr(self, "proxy", None)
+        if proxy is not None:
+            proxy.set_sort_order(order)
+        tree = getattr(self, "tree", None)
+        if tree is not None:
+            tree.sortByColumn(0, Qt.SortOrder.AscendingOrder)
+        for key, action in getattr(self, "_sort_actions", {}).items():
+            action.setChecked(key == order)
+        if announce:
+            self.sort_order_changed.emit(order)
 
     # ── root / theme ──────────────────────────────────────────────────
+    def _build_folder_strip(self) -> QWidget:
+        strip = QWidget(self)
+        strip.setObjectName("workspaceFolders")
+        strip.setVisible(False)
+        lay = QHBoxLayout(strip)
+        lay.setContentsMargins(6, 3, 6, 3)
+        lay.setSpacing(3)
+        strip._layout = lay  # type: ignore[attr-defined]
+        return strip
+
+    def set_roots(self, roots: list[str] | str) -> None:
+        """Show one or more workspace folders (multi-root workspace)."""
+        if isinstance(roots, str):
+            roots = [roots] if roots else []
+        clean: list[str] = []
+        for root in roots:
+            if root and str(root) not in clean:
+                clean.append(str(root))
+        self._roots = clean
+        self._rebuild_folder_strip()
+        target = self._root if self._root in clean else (clean[0] if clean else "")
+        self._show_root(target)
+
     def set_root(self, path: str) -> None:
+        self.set_roots([path] if path else [])
+
+    def _show_root(self, path: str) -> None:
         self._root = path
         self.proxy.set_root(path)
         src_index = self.model.setRootPath(path)
@@ -326,7 +578,52 @@ class ProjectExplorer(QWidget):
         has_project = bool(path)
         self.workspace_label.setText(Path(path).name if has_project else "No project open")
         self.tree.setVisible(has_project)
+        toolbar = getattr(self, "toolbar", None)
+        if toolbar is not None:
+            toolbar.setVisible(has_project)
         self.empty_state.setVisible(not has_project)
+        self._sync_filter_empty()
+        for root, chip in self._folder_chips.items():
+            chip.setChecked(root == path)
+
+    def _rebuild_folder_strip(self) -> None:
+        lay = self.folder_strip.layout()
+        while lay.count():
+            item = lay.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self._folder_chips.clear()
+        for root in self._roots:
+            chip = QToolButton(self.folder_strip)
+            chip.setObjectName("workspaceFolderChip")
+            chip.setText(Path(root).name or root)
+            chip.setToolTip(root)
+            chip.setCheckable(True)
+            chip.setAutoRaise(True)
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            chip.customContextMenuRequested.connect(
+                lambda _pos, r=root: self._folder_chip_menu(r)
+            )
+            chip.clicked.connect(lambda _checked=False, r=root: self._show_root(r))
+            lay.addWidget(chip)
+            self._folder_chips[root] = chip
+        lay.addStretch(1)
+        self.folder_strip.setVisible(len(self._roots) > 1)
+
+    def _folder_chip_menu(self, root: str) -> None:
+        menu = QMenu(self)
+        remove = menu.addAction("Remove Folder from Workspace")
+        if remove is not None:
+            remove.triggered.connect(
+                lambda _checked=False, r=root: self.workspace_folder_removed.emit(r)
+            )
+            remove.setEnabled(len(self._roots) > 1)
+        menu.exec(self.cursor().pos())
+
+    def workspace_roots(self) -> list[str]:
+        return list(self._roots)
 
     def set_git_provider(self, provider) -> None:
         """Subscribe to a GitStatusProvider for tree status decorations."""
@@ -340,16 +637,38 @@ class ProjectExplorer(QWidget):
     def apply_theme(self, tokens: dict) -> None:
         self.proxy.set_tokens(tokens)
         self.proxy.invalidate()
+        self._delegate.set_tokens(tokens)
+        self.tree.viewport().update()
+        emblem = getattr(self, "empty_emblem", None)
+        if emblem is not None:
+            emblem.set_tokens(tokens)
+        for button in getattr(self, "_empty_buttons", ()):
+            button.set_tokens(tokens)
         color = str(tokens.get("text_muted") or "#8b8e96")
         for btn, icon_name in getattr(self, "_themed_buttons", []):
-            icon = ui_icon(icon_name, color)
+            icon = ui_icon(icon_name, color, size=12)
             if not icon.isNull():
                 btn.setIcon(icon)
+
+    def set_motion_enabled(self, enabled: bool) -> None:
+        emblem = getattr(self, "empty_emblem", None)
+        if emblem is not None:
+            emblem.set_animated(bool(enabled))
+        for button in getattr(self, "_empty_buttons", ()):
+            button.set_animated(bool(enabled))
+        title = getattr(self, "empty_title", None)
+        if title is not None:
+            title.set_animated(bool(enabled))
 
     def reveal_path(self, path: str) -> None:
         """Expand and select a workspace path in the tree (e.g. active editor file)."""
         if not self._root or not path:
             return
+        if path not in self._root and not str(path).startswith(self._root + os.sep):
+            for root in self._roots:
+                if str(path) == root or str(path).startswith(root + os.sep):
+                    self._show_root(root)
+                    break
         try:
             resolved = Path(path).resolve()
             src = self.model.index(str(resolved))
@@ -385,6 +704,39 @@ class ProjectExplorer(QWidget):
 
     def _on_filter_changed(self, text: str) -> None:
         self.proxy.setFilterFixedString(text)
+        self._sync_filter_empty()
+
+    def _sync_filter_empty(self) -> None:
+        state = getattr(self, "filter_empty", None)
+        if state is None:
+            return
+        query = self.filter_edit.text().strip()
+        no_matches = bool(query) and bool(self._root) and self.proxy.rowCount(self.tree.rootIndex()) == 0
+        if not no_matches:
+            state.hide()
+            return
+        self._position_filter_empty()
+        state.show()
+        state.raise_()
+
+    def _position_filter_empty(self) -> None:
+        state = getattr(self, "filter_empty", None)
+        if state is None:
+            return
+        viewport = self.tree.viewport()
+        width = max(170, min(300, viewport.width() - 20))
+        height = min(140, max(112, viewport.height() - 12))
+        x = (viewport.width() - width) // 2
+        y = max(4, (viewport.height() - height) // 2 - 8)
+        state.setGeometry(x, y, width, height)
+
+    def _on_clicked(self, index: QModelIndex) -> None:
+        """Single-click a file to open it in a preview tab (VS Code)."""
+        if not index.isValid():
+            return
+        path = self._file_path(index)
+        if path and Path(path).is_file():
+            self.file_preview_requested.emit(path)
 
     def _on_double_clicked(self, index: QModelIndex) -> None:
         path = self._file_path(index)
@@ -467,10 +819,26 @@ class ProjectExplorer(QWidget):
         self._inline_target = target
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802 (Qt naming)
-        if obj is self._inline_editor and event.type() == event.Type.KeyPress:
+        inline_editor = getattr(self, "_inline_editor", None)
+        if obj is not None and obj == inline_editor and event.type() == event.Type.KeyPress:
             if event.key() == Qt.Key.Key_Escape:
                 self._cancel_inline_editor()
                 return True
+        tree = getattr(self, "tree", None)
+        filter_edit = getattr(self, "filter_edit", None)
+        if tree is not None and obj is tree.viewport() and event.type() == QEvent.Type.Resize:
+            self._position_filter_empty()
+        if (
+            tree is not None
+            and filter_edit is not None
+            and obj is filter_edit
+            and event.type() == QEvent.Type.KeyPress
+            and event.key() == Qt.Key.Key_Escape
+        ):
+            if filter_edit.text():
+                filter_edit.clear()
+            tree.setFocus()
+            return True
         return super().eventFilter(obj, event)
 
     def _commit_inline_editor(self) -> None:
@@ -542,7 +910,13 @@ class ProjectExplorer(QWidget):
         menu = QMenu(self)
         if is_file:
             menu.addAction("Open", lambda: self.file_open_requested.emit(path))
+            side_action = menu.addAction(
+                "Open to the Side", lambda: self.file_split_requested.emit(path)
+            )
+            side_action.setShortcut(QKeySequence("Ctrl+Enter"))
             menu.addAction("Add to Agent Chat", lambda: self.file_context_requested.emit(path))
+            menu.addAction("Select for Compare", lambda: self.compare_select_requested.emit(path))
+            menu.addAction("Compare with Selected", lambda: self.compare_with_requested.emit(path))
             menu.addSeparator()
         menu.addAction("New File...", lambda: self._begin_inline_create_at(path, file=True))
         menu.addAction("New Folder...", lambda: self._begin_inline_create_at(path, file=False))
@@ -560,6 +934,10 @@ class ProjectExplorer(QWidget):
             menu.addAction("Copy Path", lambda: self._copy_path(path, relative=False))
             if is_dir:
                 menu.addAction("Open in Terminal", lambda: self.open_in_terminal_requested.emit(path))
+                menu.addAction(
+                    "Find in Folder…",
+                    lambda: self.find_in_folder_requested.emit(path),
+                )
         menu.addAction("Reveal in File Manager", lambda: self._reveal(path))
         menu.addSeparator()
         menu.addAction("Refresh", self.refresh)

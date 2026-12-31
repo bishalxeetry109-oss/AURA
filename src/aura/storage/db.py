@@ -14,7 +14,6 @@ from typing import Any
 from aura.core.config import data_dir
 
 # Cap on auto-learned (source='learned') facts kept per project.
-_MAX_LEARNED_FACTS = 200
 
 # Migration 1 — original schema.
 _SCHEMA_V1 = """
@@ -264,15 +263,6 @@ class KiloSessionRecord:
     selected_mode: str = ""
     selected_model: str = ""
     status: str = "idle"
-
-
-@dataclass
-class MemoryRecord:
-    kind: str
-    content: str
-    source: str = ""
-    id: str = ""
-    project_root: str = ""
 
 
 @dataclass
@@ -565,34 +555,6 @@ class Storage:
             "priced_requests": len(costs),
         }
 
-    # -- projects ------------------------------------------------------
-    def save_project(self, rec: ProjectRecord) -> None:
-        import time
-
-        now = time.time()
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO projects (id, name, root, is_git, languages, instructions,
-                                      is_trusted, created_at, last_opened)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    name = excluded.name,
-                    root = excluded.root,
-                    is_git = excluded.is_git,
-                    languages = excluded.languages,
-                    instructions = excluded.instructions,
-                    is_trusted = excluded.is_trusted,
-                    last_opened = excluded.last_opened
-                """,
-                (
-                    rec.id, rec.name, rec.root, 1 if rec.is_git else 0,
-                    ",".join(rec.languages), rec.instructions,
-                    1 if rec.is_trusted else 0,
-                    rec.created_at or now, rec.last_opened or now,
-                ),
-            )
-
     def list_projects(self) -> list[ProjectRecord]:
         with self._connect() as conn:
             rows = conn.execute(
@@ -608,10 +570,6 @@ class Storage:
             )
             for r in rows
         ]
-
-    def delete_project(self, project_id: str) -> None:
-        with self._connect() as conn:
-            conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
 
     def get_or_create_project_id(self, root: str) -> str:
         """Return the existing project ID or register a project for ACP metadata."""
@@ -732,10 +690,6 @@ class Storage:
                 (status, time.time(), session_id),
             )
 
-    def delete_kilo_session(self, session_id: str) -> None:
-        with self._connect() as conn:
-            conn.execute("DELETE FROM kilo_sessions WHERE session_id = ?", (session_id,))
-
     @staticmethod
     def _kilo_session_from_row(row: tuple[Any, ...]) -> KiloSessionRecord:
         return KiloSessionRecord(
@@ -762,115 +716,6 @@ class Storage:
                 "VALUES (?, ?, ?, ?, ?)",
                 (cid, project_root, label, file_count, time.time()),
             )
-
-    def list_checkpoints(self, project_root: str, limit: int = 50) -> list[dict[str, Any]]:
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT id, label, file_count, created_at FROM checkpoints "
-                "WHERE project_root = ? ORDER BY created_at DESC LIMIT ?",
-                (project_root, limit),
-            ).fetchall()
-        return [
-            {"id": r[0], "label": r[1], "file_count": r[2], "created_at": r[3]}
-            for r in rows
-        ]
-
-    def delete_checkpoint_meta(self, cid: str) -> None:
-        with self._connect() as conn:
-            conn.execute("DELETE FROM checkpoints WHERE id = ?", (cid,))
-
-    # -- project memory ------------------------------------------------
-    def replace_project_memory(self, project_root: str, facts: list[Any]) -> int:
-        """Replace stored facts for one project. Other projects are untouched."""
-        import time
-        import uuid
-
-        now = time.time()
-        rows = [
-            (uuid.uuid4().hex, project_root, fact.kind, fact.content, fact.source, now, now)
-            for fact in facts
-        ]
-        with self._connect() as conn:
-            conn.execute("DELETE FROM project_memory WHERE project_root = ?", (project_root,))
-            conn.executemany(
-                "INSERT INTO project_memory "
-                "(id, project_root, kind, content, source, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                rows,
-            )
-        return len(rows)
-
-    def project_memory(self, project_root: str) -> list[MemoryRecord]:
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT id, project_root, kind, content, source FROM project_memory "
-                "WHERE project_root = ? ORDER BY rowid",
-                (project_root,),
-            ).fetchall()
-        return [
-            MemoryRecord(kind=r[2], content=r[3], source=r[4], id=r[0], project_root=r[1])
-            for r in rows
-        ]
-
-    def clear_project_memory(self, project_root: str) -> int:
-        with self._connect() as conn:
-            cur = conn.execute("DELETE FROM project_memory WHERE project_root = ?", (project_root,))
-        return int(cur.rowcount or 0)
-
-    def add_project_fact(self, project_root: str, kind: str, content: str, source: str) -> bool:
-        """Insert one fact unless an identical fact already exists for the project.
-
-        Returns True when a new row was written. Learned facts are capped per
-        project; once the cap is reached the oldest learned fact is replaced.
-        """
-        import time
-        import uuid
-
-        content = (content or "").strip()
-        if not content:
-            return False
-        with self._connect() as conn:
-            dup = conn.execute(
-                "SELECT 1 FROM project_memory WHERE project_root = ? AND lower(content) = lower(?)",
-                (project_root, content),
-            ).fetchone()
-            if dup is not None:
-                return False
-            learned_count = conn.execute(
-                "SELECT COUNT(*) FROM project_memory WHERE project_root = ? AND source = 'learned'",
-                (project_root,),
-            ).fetchone()[0]
-            if source == "learned" and learned_count >= _MAX_LEARNED_FACTS:
-                conn.execute(
-                    "DELETE FROM project_memory WHERE id IN ("
-                    "SELECT id FROM project_memory WHERE project_root = ? AND source = 'learned' "
-                    "ORDER BY created_at LIMIT ?)",
-                    (project_root, learned_count - _MAX_LEARNED_FACTS + 1),
-                )
-            conn.execute(
-                "INSERT INTO project_memory "
-                "(id, project_root, kind, content, source, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (uuid.uuid4().hex, project_root, kind, content, source, time.time(), time.time()),
-            )
-        return True
-
-    def forget_learned_facts(self, project_root: str, keyword: str = "") -> int:
-        """Delete learned facts for a project, optionally filtered by keyword."""
-        if keyword:
-            with self._connect() as conn:
-                cur = conn.execute(
-                    "DELETE FROM project_memory WHERE project_root = ? AND source = 'learned' "
-                    "AND content LIKE ?",
-                    (project_root, f"%{keyword}%"),
-                )
-        else:
-            with self._connect() as conn:
-                cur = conn.execute(
-                    "DELETE FROM project_memory WHERE project_root = ? AND source = 'learned'",
-                    (project_root,),
-                )
-        return int(cur.rowcount or 0)
 
     # -- tasks ----------------------------------------------------------
     def save_task(self, record: TaskRecord) -> None:
@@ -957,10 +802,6 @@ class Storage:
             )
             for r in rows
         ]
-
-    def delete_task(self, task_id: str) -> None:
-        with self._connect() as conn:
-            conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
 
     # -- agent changes --------------------------------------------------
     def save_agent_change(self, record: AgentChangeRecord) -> None:

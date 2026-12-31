@@ -1,0 +1,87 @@
+"""ChatPanel @-mention mixin: workspace file and agent candidates."""
+from __future__ import annotations
+
+import os
+import threading
+import time
+from pathlib import Path
+
+from aura.ui.widgets.chat_composer import (
+    _MENTION_CACHE_SECONDS,
+    _MENTION_MAX_FILES,
+    _MENTION_SKIP_DIRS,
+)
+
+
+class ChatPanelMentionMixin:
+    def _mention_file_candidates(self) -> list[str]:
+        """Workspace-relative file paths for the @-mention popup (cached).
+
+        The directory walk runs on a background thread; callers always get
+        the last completed scan (or an empty list on first use) so the GUI
+        thread never blocks on large workspaces.
+        """
+        root = self.state.workspace.root
+        if root is None:
+            return []
+        root = Path(root)
+        if self._mention_files_root != root:
+            self._mention_files_root = root
+            self._mention_files_cache = None
+            self._mention_files_ts = 0.0
+        now = time.monotonic()
+        if self._mention_files_cache is not None and now - self._mention_files_ts < (
+            _MENTION_CACHE_SECONDS
+        ):
+            return self._mention_files_cache
+        if not self._mention_scan_pending:
+            self._mention_scan_pending = True
+            threading.Thread(
+                target=self._scan_mention_files,
+                args=(root,),
+                daemon=True,
+                name="mention-file-scan",
+            ).start()
+        return self._mention_files_cache or []
+
+    def _scan_mention_files(self, root: Path) -> None:
+        try:
+            files: list[str] = []
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = [d for d in dirnames if d not in _MENTION_SKIP_DIRS]
+                for name in filenames:
+                    rel = (Path(dirpath) / name).relative_to(root).as_posix()
+                    files.append(rel)
+                    if len(files) >= _MENTION_MAX_FILES:
+                        break
+                if len(files) >= _MENTION_MAX_FILES:
+                    break
+            files.sort()
+            # Atomic attribute swaps; the GUI thread only reads these.
+            self._mention_files_cache = files
+            self._mention_files_ts = time.monotonic()
+        finally:
+            self._mention_scan_pending = False
+
+    def _attach_mentioned_file(self, rel_path: str) -> None:
+        """Attach the content of an @-mentioned workspace file to the prompt."""
+        root = self.state.workspace.root
+        if root is None:
+            self._set_status("Open a workspace first")
+            return
+        path = Path(root) / rel_path
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            self._set_status(f"Cannot read {rel_path}: {exc}")
+            return
+        if b"\0" in raw[:8192]:
+            self._set_status(f"Skipped binary file: {rel_path}")
+            return
+        text = raw.decode("utf-8", errors="replace")
+        if not text.strip():
+            self._set_status(f"Skipped empty file: {rel_path}")
+            return
+        self.attach_context(f"File: {rel_path}", text[:24000])
+
+    # -- theme ---------------------------------------------------------

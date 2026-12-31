@@ -8,6 +8,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeAlias
 
+from aura.integrations.acp_protocol import (
+    ACPValidationError,
+    parse_rpc_envelope,
+    valid_rpc_id,
+    validate_initialize_result,
+    validate_method_params,
+    validate_permission_request,
+    validate_prompt_result,
+    validate_session_result,
+    validate_session_update,
+)
 from aura.integrations.acp_transport import (
     ACPRemoteError,
     ACPRequest,
@@ -31,6 +42,77 @@ class ACPUnsupportedOperation(KiloACPError):
 class KiloACPAuthenticationRequired(KiloACPError):
     """Raised when Kilo reports that local authentication is required."""
 
+
+class KiloACPBusy(KiloACPError):
+    """Raised when a prompt is submitted while another one is already running."""
+
+
+class KiloACPPromptTimeout(KiloACPError, ACPRequestTimeout):
+    """Raised when a prompt exceeds its bounded lifecycle budget."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        stage: str = "",
+        elapsed: float = 0.0,
+        last_event_age: float | None = None,
+        last_event_type: str = "",
+        session_id: str = "",
+        policy: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.stage = stage
+        self.elapsed = elapsed
+        self.last_event_age = last_event_age
+        self.last_event_type = last_event_type
+        self.session_id = session_id
+        self.policy = policy
+
+    def diagnostics(self) -> dict[str, Any]:
+        return {
+            "stage": self.stage,
+            "elapsed_seconds": round(self.elapsed, 2),
+            "last_event_age_seconds": None
+            if self.last_event_age is None
+            else round(self.last_event_age, 2),
+            "last_event_type": self.last_event_type,
+            "session_id": self.session_id,
+            "policy": self.policy,
+        }
+
+
+@dataclass(frozen=True)
+class PromptTimeoutPolicy:
+    """Separate budgets for first response, stall detection and total prompt."""
+
+    name: str = "agent"
+    first_event_timeout: float = 180.0
+    stall_timeout: float = 300.0
+    prompt_timeout: float = 1800.0
+
+    @classmethod
+    def inline(cls) -> PromptTimeoutPolicy:
+        return cls(name="inline", first_event_timeout=45.0, stall_timeout=90.0, prompt_timeout=300.0)
+
+    @classmethod
+    def agent(cls) -> PromptTimeoutPolicy:
+        return cls(name="agent", first_event_timeout=360.0, stall_timeout=300.0, prompt_timeout=1800.0)
+
+    @classmethod
+    def local_agent(cls) -> PromptTimeoutPolicy:
+        """Relaxed first-event budget for local models on CPU.
+
+        Prefilling a few thousand prompt tokens on CPU can take several minutes
+        before the first streamed event, and the same wait repeats after each
+        tool result, so both the first-event and stall budgets are relaxed.
+        """
+        return cls(
+            name="local-agent",
+            first_event_timeout=900.0,
+            stall_timeout=900.0,
+            prompt_timeout=3600.0,
+        )
 
 @dataclass(frozen=True)
 class ACPOption:
@@ -172,6 +254,15 @@ class SessionStatus:
 
 
 @dataclass(frozen=True)
+class UsageUpdate:
+    """Context-window usage reported by Kilo after a prompt."""
+
+    session_id: str
+    used: int = 0
+    size: int = 0
+
+
+@dataclass(frozen=True)
 class RuntimeErrorEvent:
     session_id: str
     error: ACPErrorInfo
@@ -233,6 +324,12 @@ class ACPHealth:
     auth_status: str
     error: str = ""
     diagnostics: str = ""
+    uptime_seconds: float = 0.0
+    session_count: int = 0
+    pending_permissions: int = 0
+    task_state: str = "idle"
+    last_error: str = ""
+    reconnect_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -253,6 +350,9 @@ class _SessionState:
     result: dict[str, Any]
     selected_mode: str = ""
     selected_model: str = ""
+    created_at: float = 0.0
+    last_used_at: float = 0.0
+    status: str = "active"
 
 
 class KiloACPClient:
@@ -262,7 +362,7 @@ class KiloACPClient:
         self,
         binary: str = "kilo",
         *,
-        startup_timeout: float = 15.0,
+        startup_timeout: float = 90.0,
         request_timeout: float = 120.0,
         prompt_timeout: float = 1800.0,
         cancel_grace_period: float = 8.0,
@@ -295,7 +395,39 @@ class KiloACPClient:
         self._cancel_timer: threading.Timer | None = None
         self._prompt_started_at: float | None = None
         self._first_event_seconds: float | None = None
+        self._first_progress_seconds: float | None = None
+        self._last_progress_at: float | None = None
+        self._last_progress_type = ""
+        self._first_reasoning_seconds: float | None = None
+        self._first_reasoning_at: float | None = None
+        self._last_reasoning_at: float | None = None
+        self._reasoning_event_count = 0
+        self._assistant_event_count = 0
+        self._first_assistant_seconds: float | None = None
+        self._first_tool_call_seconds: float | None = None
+        self._tool_call_started_count = 0
+        self._tool_update_event_count = 0
+        self._tool_completed_count = 0
+        self._tool_failed_count = 0
+        self._tool_running_since: dict[str, float] = {}
+        self._tool_wait_seconds = 0.0
+        self._timeout_reason = ""
+        self._prompt_cancel_event = threading.Event()
         self.timings: dict[str, float] = {}
+        self._lifecycle_lock = threading.RLock()
+        self._process_started_at: float | None = None
+        self._last_error = ""
+        self._reconnect_count = 0
+        self._recovery_count = 0
+        self._last_recovery: dict[str, Any] = {}
+        self._last_resource_plan: dict[str, Any] = {}
+        self._tool_call_event_count = 0
+        self._last_permission_decision = ""
+        self._last_event_at: float | None = None
+        self._last_event_type = ""
+        self._prompt_policy: PromptTimeoutPolicy = PromptTimeoutPolicy.agent()
+        self._task_state = "idle"
+        self._task_history: list[dict[str, Any]] = []
 
     @property
     def connected(self) -> bool:
@@ -307,27 +439,31 @@ class KiloACPClient:
         return self.connected and self.capabilities is not None
 
     def connect(self, cwd: str) -> None:
-        if self.connected:
-            return
-        if self.transport is not None:
-            self.shutdown()
-        working_directory = str(Path(cwd).resolve())
-        started = time.perf_counter()
-        process = launch_acp_process(self.binary, cwd=working_directory)
-        try:
-            transport = ACPTransport(
-                process,
-                on_notification=self._on_notification,
-                on_server_request=self._on_server_request,
-            )
-        except Exception:
-            process.kill()
-            process.wait(timeout=5)
-            raise
-        self.process = process
-        self.transport = transport
-        self.cwd = working_directory
-        self.timings["process_start"] = time.perf_counter() - started
+        with self._lifecycle_lock:
+            if self.connected:
+                return
+            if self.transport is not None:
+                self.shutdown()
+            working_directory = str(Path(cwd).resolve())
+            started = time.perf_counter()
+            process = launch_acp_process(self.binary, cwd=working_directory)
+            try:
+                transport = ACPTransport(
+                    process,
+                    on_notification=self._on_notification,
+                    on_server_request=self._on_server_request,
+                )
+            except Exception:
+                process.kill()
+                process.wait(timeout=5)
+                raise
+            self.process = process
+            self.transport = transport
+            self.cwd = working_directory
+            self._process_started_at = time.monotonic()
+            self._last_error = ""
+            self._task_state = "idle"
+            self.timings["process_start"] = time.perf_counter() - started
 
     def initialize(self) -> ACPCapabilities:
         transport = self._require_transport()
@@ -357,6 +493,7 @@ class KiloACPClient:
                 agent_info = {}
             auth_methods_payload = result.get("authMethods", [])
             auth_methods = self._parse_auth_methods(auth_methods_payload)
+            validate_initialize_result(result)
             self.agent_capabilities = capabilities
             self.agent_info = agent_info
             self.capabilities = ACPCapabilities(
@@ -376,8 +513,8 @@ class KiloACPClient:
                 auth_methods=auth_methods,
             )
             self.auth_status = "unknown"
-            transport.notify("initialized", {})
-        except Exception:
+        except Exception as exc:
+            self._last_error = f"{type(exc).__name__}: {exc}"
             self.shutdown()
             raise
         self.timings["initialize"] = time.perf_counter() - started
@@ -423,15 +560,13 @@ class KiloACPClient:
             self.auth_status = "unauthenticated"
         return result
 
-    def create_session(
-        self, cwd: str, *, mcp_servers: list[dict[str, Any]] | None = None
-    ) -> dict[str, Any]:
+    def create_session(self, cwd: str) -> dict[str, Any]:
         self._require_initialized()
         working_directory = str(Path(cwd).resolve())
         started = time.perf_counter()
         result = self._request(
             "session/new",
-            {"cwd": working_directory, "mcpServers": list(mcp_servers or [])},
+            {"cwd": working_directory, "mcpServers": []},
         )
         state = self._register_session(result, working_directory)
         self.current_session_id = self._session_id(result)
@@ -444,7 +579,6 @@ class KiloACPClient:
         cwd: str,
         *,
         replay_events: bool = False,
-        mcp_servers: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         if not self.get_capabilities().load_session:
             raise ACPUnsupportedOperation("Kilo did not advertise session/load support")
@@ -465,7 +599,7 @@ class KiloACPClient:
                 {
                     "sessionId": session_id,
                     "cwd": working_directory,
-                    "mcpServers": list(mcp_servers or []),
+                    "mcpServers": [],
                 },
             )
         finally:
@@ -482,17 +616,57 @@ class KiloACPClient:
         prompt: str,
         *,
         timeout: float | None = None,
+        policy: PromptTimeoutPolicy | None = None,
     ) -> ACPPromptResult:
         transport = self._require_initialized()
         if session_id not in self._sessions:
             raise KiloACPError(f"Kilo session is not open: {session_id}")
+        effective = policy or self._default_prompt_policy()
+        if timeout is not None:
+            effective = PromptTimeoutPolicy(
+                name=effective.name,
+                first_event_timeout=min(effective.first_event_timeout, float(timeout)),
+                stall_timeout=min(effective.stall_timeout, float(timeout)),
+                prompt_timeout=float(timeout),
+            )
+        with self._lock:
+            active = self._prompt_request
+            if active is not None and not active.future.done():
+                raise KiloACPBusy(
+                    "A Kilo prompt is already running; wait for it to finish or cancel it first."
+                )
         started = time.perf_counter()
         self._first_event_seconds = None
+        self._first_progress_seconds = None
+        self._first_reasoning_seconds = None
+        self._first_reasoning_at = None
+        self._last_reasoning_at = None
+        self._reasoning_event_count = 0
+        self._assistant_event_count = 0
+        self._first_assistant_seconds = None
+        self._first_tool_call_seconds = None
+        self._tool_call_started_count = 0
+        self._tool_update_event_count = 0
+        self._tool_completed_count = 0
+        self._tool_failed_count = 0
+        self._tool_running_since = {}
+        self._tool_wait_seconds = 0.0
+        self._timeout_reason = ""
         self._prompt_started_at = started
+        self._prompt_cancel_event.clear()
         with self._lock:
             self._prompt_cancelled = False
             self._prompt_session_id = session_id
             self._cancel_requested_at = None
+            self._last_event_at = started
+            self._last_event_type = "AgentMessageStart"
+            self._last_progress_at = started
+            self._last_progress_type = "waiting_for_model"
+            self._prompt_policy = effective
+            self._task_state = "running"
+            session_state = self._sessions.get(session_id)
+            if session_state is not None:
+                session_state.last_used_at = time.monotonic()
         self._emit(AgentMessageStart(session_id))
         try:
             handle = transport.request_async(
@@ -514,15 +688,30 @@ class KiloACPClient:
         if cancel_pending:
             self._dispatch_prompt_cancel(session_id, handle)
         try:
-            result = handle.result(self.prompt_timeout if timeout is None else timeout)
+            timed_out_stage = self._wait_for_prompt(handle, started, effective)
+            if timed_out_stage == "cancelled":
+                if not handle.future.done():
+                    handle.cancel()
+                timed_out_stage = ""
+            if timed_out_stage:
+                self._handle_prompt_timeout(
+                    session_id, handle, effective, timed_out_stage, started
+                )
+            result = handle.future.result()
             if not isinstance(result, dict):
                 raise KiloACPError("Kilo ACP session/prompt returned an invalid response")
+            try:
+                result = validate_prompt_result(result)
+            except ACPValidationError as exc:
+                raise KiloACPError(str(exc)) from exc
             stop_reason = str(result.get("stopReason", ""))
             self._emit(AgentMessageComplete(session_id, stop_reason))
             if stop_reason == "cancelled" or self._prompt_cancelled:
                 self._record_cancel_latency()
+                self._set_task_state("cancelled", session_id, stop_reason or "cancelled")
                 self._emit(TaskCancelled(session_id, stop_reason or "cancelled"))
             else:
+                self._set_task_state("completed", session_id, stop_reason)
                 self._emit(TaskCompleted(session_id, stop_reason))
             return ACPPromptResult(
                 session_id=session_id,
@@ -530,6 +719,8 @@ class KiloACPClient:
                 elapsed_seconds=time.perf_counter() - started,
                 first_event_seconds=self._first_event_seconds,
             )
+        except KiloACPPromptTimeout:
+            raise
         except ACPRequestCancelled as exc:
             if not self._prompt_cancelled:
                 self._emit(
@@ -537,6 +728,7 @@ class KiloACPClient:
                 )
                 raise
             self._record_cancel_latency()
+            self._set_task_state("cancelled", session_id, "request cancelled")
             self._emit(TaskCancelled(session_id))
             return ACPPromptResult(
                 session_id=session_id,
@@ -556,10 +748,14 @@ class KiloACPClient:
                 transport.close(graceful_timeout=1.0)
             self._record_cancel_latency()
             info = self._error_info(exc)
+            self._last_error = info.message
+            self._set_task_state("timeout", session_id, info.message)
             self._emit(RuntimeErrorEvent(session_id, info))
             raise
         except ACPRemoteError as exc:
             auth_error = self._authentication_error(exc)
+            self._last_error = str(auth_error or exc)
+            self._set_task_state("failed", session_id, self._last_error)
             if auth_error is not None:
                 self.auth_status = "unauthenticated"
                 self._emit(RuntimeErrorEvent(session_id, self._error_info(auth_error)))
@@ -567,6 +763,8 @@ class KiloACPClient:
             self._emit(RuntimeErrorEvent(session_id, self._error_info(exc)))
             raise
         except Exception as exc:
+            self._last_error = f"{type(exc).__name__}: {exc}"
+            self._set_task_state("failed", session_id, self._last_error)
             self._emit(RuntimeErrorEvent(session_id, self._error_info(exc)))
             raise
         finally:
@@ -575,10 +773,244 @@ class KiloACPClient:
                     self._prompt_request = None
                     self._prompt_session_id = ""
                     self._prompt_cancelled = False
+                    self._prompt_cancel_event.clear()
                 timer = self._cancel_timer
                 self._cancel_timer = None
             if timer is not None:
                 timer.cancel()
+
+    def _wait_for_prompt(
+        self,
+        handle: ACPRequest,
+        started: float,
+        policy: PromptTimeoutPolicy,
+    ) -> str:
+        """Block until the prompt finishes or a timeout stage is hit.
+
+        Only meaningful progress (assistant text, tool-call lifecycle, plan
+        updates) satisfies the first-response budget and resets the stall
+        timer. Reasoning deltas are counted and timed separately; session
+        metadata and bookkeeping updates do not count as model progress.
+        """
+        deadline = started + policy.prompt_timeout
+        while not handle.future.done():
+            now = time.perf_counter()
+            if self._prompt_cancel_event.is_set():
+                return "cancelled"
+            if now >= deadline:
+                return "prompt_timeout"
+            with self._lock:
+                first_progress_seconds = self._first_progress_seconds
+                last_progress_at = self._last_progress_at
+            if first_progress_seconds is None and (now - started) > policy.first_event_timeout:
+                return "first_event_timeout"
+            if (
+                first_progress_seconds is not None
+                and last_progress_at is not None
+                and (now - last_progress_at) > policy.stall_timeout
+            ):
+                return "stalled"
+            remaining = deadline - now
+            time.sleep(min(0.25, max(0.01, remaining)))
+        return ""
+
+    def _handle_prompt_timeout(
+        self,
+        session_id: str,
+        handle: ACPRequest,
+        policy: PromptTimeoutPolicy,
+        stage: str,
+        started: float,
+    ) -> None:
+        now = time.perf_counter()
+        elapsed = now - started
+        with self._lock:
+            last_event_at = self._last_progress_at or self._last_event_at
+            last_event_type = self._last_progress_type or self._last_event_type
+            reasoning_events = self._reasoning_event_count
+            self._prompt_cancelled = True
+            self._timeout_reason = stage
+            transport = self.transport
+        last_event_age = None if last_event_at is None else max(0.0, now - last_event_at)
+        handle.cancel()
+        if transport is not None and transport.is_open:
+            try:
+                transport.notify("session/cancel", {"sessionId": session_id})
+            except ACPTransportError:
+                pass
+            transport.close(graceful_timeout=1.0)
+        self._record_cancel_latency()
+        message = (
+            f"Kilo prompt timed out ({stage}) after {elapsed:.1f}s "
+            f"[policy={policy.name}, first_event={policy.first_event_timeout:.0f}s, "
+            f"stall={policy.stall_timeout:.0f}s, total={policy.prompt_timeout:.0f}s, "
+            f"reasoning_events={reasoning_events}"
+            + (
+                f", last_event={last_event_type or 'none'}"
+                f" {last_event_age:.1f}s ago"
+                if last_event_age is not None
+                else ""
+            )
+            + "]"
+        )
+        error = KiloACPPromptTimeout(
+            message,
+            stage=stage,
+            elapsed=elapsed,
+            last_event_age=last_event_age,
+            last_event_type=last_event_type,
+            session_id=session_id,
+            policy=policy.name,
+        )
+        self._last_error = message
+        self._set_task_state("timeout", session_id, message)
+        self._emit(RuntimeErrorEvent(session_id, self._error_info(error)))
+        raise error
+
+    def ensure_session(
+        self,
+        session_id: str,
+        cwd: str,
+        *,
+        replay_events: bool = False,
+    ) -> dict[str, Any]:
+        """Return a usable session, recovering by load or recreate if needed."""
+        if session_id and session_id in self._sessions:
+            return dict(self._sessions[session_id].result)
+        if session_id:
+            try:
+                loaded = self.load_session(
+                    session_id,
+                    cwd,
+                    replay_events=replay_events,
+                )
+                with self._lock:
+                    self._last_recovery = {
+                        "requested_session_id": session_id,
+                        "active_session_id": str(loaded.get("sessionId", session_id)),
+                        "action": "loaded",
+                        "reason": "",
+                    }
+                return loaded
+            except Exception as exc:
+                failure = f"{type(exc).__name__}: {exc}"
+                with self._lock:
+                    self._recovery_count += 1
+                    self._last_error = f"session recovery failed: {failure}"
+                self._emit(
+                    RuntimeErrorEvent(
+                        session_id,
+                        ACPErrorInfo(None, f"Session restore failed; starting a replacement session: {failure}"),
+                    )
+                )
+        created = self.create_session(cwd)
+        active = str(created.get("sessionId", ""))
+        with self._lock:
+            self._last_recovery = {
+                "requested_session_id": session_id,
+                "active_session_id": active,
+                "action": "recreated" if session_id else "created",
+                "reason": str(self._last_error if session_id else ""),
+            }
+        return created
+
+    def diagnostics(self) -> dict[str, Any]:
+        """Copyable, secret-free snapshot of the ACP client state."""
+        with self._lock:
+            caps = self.capabilities
+            now = time.perf_counter()
+            session_state = self._sessions.get(self._prompt_session_id or self.current_session_id)
+            reasoning_duration = None
+            if self._first_reasoning_at is not None and self._last_reasoning_at is not None:
+                reasoning_duration = max(0.0, self._last_reasoning_at - self._first_reasoning_at)
+            tool_wait = self._tool_wait_seconds + sum(
+                max(0.0, now - started) for started in self._tool_running_since.values()
+            )
+            return {
+                "connected": self.connected,
+                "initialized": self.initialized,
+                "runtime_version": caps.runtime_version if caps else "",
+                "protocol_version": caps.protocol_version if caps else None,
+                "auth_status": self.auth_status,
+                "session_id": self.current_session_id or self._prompt_session_id,
+                "selected_model": session_state.selected_model if session_state else "",
+                "task_state": self._task_state,
+                "last_error": self._last_error,
+                "last_event_type": self._last_event_type,
+                "seconds_since_last_event": (
+                    None if self._last_event_at is None else round(now - self._last_event_at, 2)
+                ),
+                "first_response_seconds": (
+                    None
+                    if self._first_progress_seconds is None
+                    else round(self._first_progress_seconds, 3)
+                ),
+                "first_meaningful_progress_seconds": (
+                    None
+                    if self._first_progress_seconds is None
+                    else round(self._first_progress_seconds, 3)
+                ),
+                "first_reasoning_seconds": (
+                    None
+                    if self._first_reasoning_seconds is None
+                    else round(self._first_reasoning_seconds, 3)
+                ),
+                "reasoning_event_count": self._reasoning_event_count,
+                "reasoning_duration_seconds": (
+                    None if reasoning_duration is None else round(reasoning_duration, 3)
+                ),
+                "seconds_since_last_reasoning": (
+                    None if self._last_reasoning_at is None else round(now - self._last_reasoning_at, 2)
+                ),
+                "assistant_message_event_count": self._assistant_event_count,
+                "first_assistant_seconds": self._first_assistant_seconds,
+                "first_tool_call_seconds": self._first_tool_call_seconds,
+                "tool_call_started_count": self._tool_call_started_count,
+                "tool_update_event_count": self._tool_update_event_count,
+                "tool_completed_count": self._tool_completed_count,
+                "tool_failed_count": self._tool_failed_count,
+                "tool_lifecycle_event_count": (
+                    self._tool_call_started_count
+                    + self._tool_update_event_count
+                    + self._tool_completed_count
+                    + self._tool_failed_count
+                ),
+                "tool_wait_seconds": round(tool_wait, 3),
+                "last_progress_type": self._last_progress_type,
+                "seconds_since_last_progress": (
+                    None
+                    if self._last_progress_at is None
+                    else round(now - self._last_progress_at, 2)
+                ),
+                "pending_permissions": len(self._permissions),
+                "reconnect_count": self._reconnect_count,
+                "recovery_count": self._recovery_count,
+                "last_recovery": dict(self._last_recovery),
+                "resource_plan": dict(self._last_resource_plan),
+                "tool_call_events": self._tool_call_event_count,
+                "last_permission_decision": self._last_permission_decision,
+                "provider": (
+                    str(session_state.selected_model).split("/", 1)[0]
+                    if session_state is not None and session_state.selected_model
+                    else ""
+                ),
+                "timeout_reason": self._timeout_reason,
+                "timings": dict(self.timings),
+                "policy": self._prompt_policy.name,
+            }
+
+    def _default_prompt_policy(self) -> PromptTimeoutPolicy:
+        """Agent policy bounded by the client's configured prompt timeout."""
+        base = PromptTimeoutPolicy.agent()
+        if self.prompt_timeout >= base.prompt_timeout:
+            return base
+        half = max(0.01, self.prompt_timeout / 2.0)
+        return PromptTimeoutPolicy(
+            name="agent",
+            first_event_timeout=min(base.first_event_timeout, half),
+            stall_timeout=min(base.stall_timeout, half),
+            prompt_timeout=self.prompt_timeout,
+        )
 
     def cancel_prompt(self) -> None:
         with self._lock:
@@ -587,6 +1019,8 @@ class KiloACPClient:
             if not session_id:
                 return
             self._prompt_cancelled = True
+            self._prompt_cancel_event.set()
+            self._task_state = "cancelling"
             if self._cancel_requested_at is None:
                 self._cancel_requested_at = time.perf_counter()
             if request is None:
@@ -656,6 +1090,14 @@ class KiloACPClient:
         state.selected_model = model_id
         return dict(state.result)
 
+    def selected_model(self, session_id: str) -> str:
+        state = self._sessions.get(session_id)
+        return state.selected_model if state is not None else ""
+
+    def note_resource_plan(self, plan: dict[str, Any]) -> None:
+        with self._lock:
+            self._last_resource_plan = dict(plan)
+
     def list_sessions(self, cwd: str) -> list[dict[str, Any]]:
         if not self.get_capabilities().list_sessions:
             raise ACPUnsupportedOperation("Kilo did not advertise session/list support")
@@ -711,6 +1153,8 @@ class KiloACPClient:
             if option_id and option_id in offered
             else {"outcome": "cancelled"}
         )
+        with self._lock:
+            self._last_permission_decision = str(option_id or "cancelled")
         transport = self._require_transport()
         transport.respond(request_id, result={"outcome": outcome})
 
@@ -726,6 +1170,17 @@ class KiloACPClient:
         error = ""
         if transport is not None and transport.error is not None:
             error = str(transport.error)
+        with self._lock:
+            uptime = (
+                max(0.0, time.monotonic() - self._process_started_at)
+                if is_connected and self._process_started_at is not None
+                else 0.0
+            )
+            session_count = len(self._sessions)
+            pending_permissions = len(self._permissions)
+            task_state = self._task_state
+            last_error = self._last_error
+            reconnect_count = self._reconnect_count
         return ACPHealth(
             connected=is_connected,
             initialized=self.initialized,
@@ -733,15 +1188,74 @@ class KiloACPClient:
             protocol_version=self.capabilities.protocol_version if self.capabilities else None,
             runtime_version=self.capabilities.runtime_version if self.capabilities else "",
             auth_status=self.auth_status,
-            error=error,
+            error=error or last_error,
             diagnostics=transport.stderr_tail if transport is not None else "",
+            uptime_seconds=uptime,
+            session_count=session_count,
+            pending_permissions=pending_permissions,
+            task_state=task_state,
+            last_error=last_error,
+            reconnect_count=reconnect_count,
         )
+
+    def is_alive(self) -> bool:
+        """True when the process is connected and the ACP handshake completed."""
+        return self.initialized
+
+    def pending_permissions(self) -> list[PermissionRequest]:
+        with self._lock:
+            return list(self._permissions.values())
+
+    def sessions(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                {
+                    "session_id": session_id,
+                    "cwd": state.cwd,
+                    "created_at": state.created_at,
+                    "last_used_at": state.last_used_at,
+                    "status": state.status,
+                    "selected_mode": state.selected_mode,
+                    "selected_model": state.selected_model,
+                }
+                for session_id, state in self._sessions.items()
+            ]
+
+    def task_status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "state": self._task_state,
+                "session_id": self._prompt_session_id,
+                "cancelled": self._prompt_cancelled,
+                "elapsed_seconds": (
+                    max(0.0, time.perf_counter() - self._prompt_started_at)
+                    if self._prompt_started_at is not None and self._task_state in {"running", "cancelling"}
+                    else 0.0
+                ),
+                "history": list(self._task_history[-10:]),
+            }
+
+    def _set_task_state(self, state: str, session_id: str = "", detail: str = "") -> None:
+        with self._lock:
+            self._task_state = state
+            if state != "cancelling":
+                self._task_history.append(
+                    {
+                        "state": state,
+                        "session_id": session_id,
+                        "detail": detail,
+                        "finished_at": time.monotonic(),
+                    }
+                )
+                if len(self._task_history) > 50:
+                    self._task_history = self._task_history[-50:]
 
     def shutdown(self) -> None:
         with self._lock:
             timer = self._cancel_timer
             self._cancel_timer = None
             transport = self.transport
+            process = self.process
             self.transport = None
             self.process = None
             self.capabilities = None
@@ -754,19 +1268,41 @@ class KiloACPClient:
             self._sessions.clear()
             self.current_session_id = ""
             self.cwd = ""
+            self._process_started_at = None
+            if self._task_state in {"running", "cancelling"}:
+                self._task_state = "stopped"
         if timer is not None:
             timer.cancel()
         if transport is not None:
             transport.close()
-
-    def reconnect(self, cwd: str) -> ACPCapabilities:
-        self.shutdown()
-        self.connect(cwd)
-        return self.initialize()
+        elif process is not None:
+            try:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=2)
+            except Exception:
+                pass
 
     def _on_notification(self, message: dict[str, Any]) -> None:
         method = message.get("method")
         params = message.get("params", {})
+        try:
+            parse_rpc_envelope(message)
+            if method == "session/update":
+                validate_session_update(params)
+        except ACPValidationError as exc:
+            session_id = (
+                str(params.get("sessionId", self.current_session_id))
+                if isinstance(params, dict)
+                else self.current_session_id
+            )
+            self._emit(
+                RuntimeErrorEvent(
+                    session_id,
+                    ACPErrorInfo(exc.code, exc.message, {"path": exc.path} if exc.path else None),
+                )
+            )
+            return
         if method != "session/update" or not isinstance(params, dict):
             return
         update = params.get("update")
@@ -775,8 +1311,6 @@ class KiloACPClient:
         session_id = str(params.get("sessionId", self.current_session_id))
         with self._lock:
             replayed = session_id in self._replay_sessions
-            if self._prompt_started_at is not None and self._first_event_seconds is None:
-                self._first_event_seconds = time.perf_counter() - self._prompt_started_at
         for event in self._map_update(session_id, update, replayed):
             self._emit(event)
 
@@ -790,20 +1324,23 @@ class KiloACPClient:
                 error={"code": -32601, "message": f"Unsupported client method: {method}"},
             )
             return
-        if not isinstance(params, dict) or not self._valid_id(request_id):
+        if not isinstance(params, dict) or not valid_rpc_id(request_id):
             self._require_transport().respond(
                 request_id,
                 error={"code": -32602, "message": "Malformed permission request"},
+            )
+            return
+        try:
+            parse_rpc_envelope(message)
+            validate_permission_request(params)
+        except ACPValidationError as exc:
+            self._require_transport().respond(
+                request_id,
+                error={"code": exc.code, "message": exc.message},
             )
             return
         tool_call = params.get("toolCall")
         options = params.get("options")
-        if not isinstance(tool_call, dict) or not isinstance(options, list):
-            self._require_transport().respond(
-                request_id,
-                error={"code": -32602, "message": "Malformed permission request"},
-            )
-            return
         permission = PermissionRequest(
             request_id=request_id,
             session_id=str(params.get("sessionId", self.current_session_id)),
@@ -819,8 +1356,16 @@ class KiloACPClient:
         self._emit(permission)
         if self.on_permission is None:
             self.resolve_permission(request_id, None)
-        else:
+            return
+        try:
             self.on_permission(permission)
+        except Exception:
+            # A failing UI callback must never leave the turn waiting for a
+            # permission answer or tear down the ACP reader thread.
+            try:
+                self.resolve_permission(request_id, None)
+            except Exception:
+                pass
 
     def _map_update(
         self, session_id: str, update: dict[str, Any], replayed: bool
@@ -886,6 +1431,13 @@ class KiloACPClient:
                     else (),
                 )
             ]
+        if kind == "usage_update":
+            try:
+                used = int(update.get("used") or 0)
+                size = int(update.get("size") or 0)
+            except (TypeError, ValueError):
+                used, size = 0, 0
+            return [UsageUpdate(session_id, max(0, used), max(0, size))]
         if kind == "session_info_update":
             status = str(update.get("status", "updated"))
             return [
@@ -915,12 +1467,17 @@ class KiloACPClient:
     ) -> _SessionState:
         if not isinstance(result, dict):
             raise KiloACPError("Kilo ACP session operation returned an invalid response")
+        try:
+            validate_session_result(result, expected_session_id=expected_id)
+        except ACPValidationError as exc:
+            raise KiloACPError(str(exc)) from exc
         session_id = self._session_id(result) or expected_id
         if not session_id:
             raise KiloACPError("Kilo ACP did not return a session ID")
         if expected_id and session_id != expected_id:
             raise KiloACPError("Kilo ACP loaded a different session than requested")
-        state = _SessionState(cwd=cwd, result=dict(result))
+        now = time.monotonic()
+        state = _SessionState(cwd=cwd, result=dict(result), created_at=now, last_used_at=now)
         self._sessions[session_id] = state
         return state
 
@@ -932,6 +1489,10 @@ class KiloACPClient:
 
     def _request(self, method: str, params: dict[str, Any]) -> Any:
         transport = self._require_initialized()
+        try:
+            validate_method_params(method, params, direction="client_request")
+        except ACPValidationError as exc:
+            raise KiloACPError(str(exc)) from exc
         try:
             return transport.request(method, params, timeout=self.request_timeout)
         except ACPRequestTimeout:
@@ -977,9 +1538,74 @@ class KiloACPClient:
         return transport
 
     def _emit(self, event: ACPEvent) -> None:
+        now = time.perf_counter()
+        meaningful = isinstance(
+            event,
+            (
+                AgentMessageDelta,
+                ToolCallStart,
+                ToolCallUpdate,
+                ToolCallComplete,
+                ToolFailure,
+                PlanUpdate,
+            ),
+        )
+        with self._lock:
+            self._last_event_at = now
+            self._last_event_type = type(event).__name__
+            elapsed = (
+                now - self._prompt_started_at
+                if self._prompt_started_at is not None
+                else None
+            )
+            if isinstance(event, AgentThoughtDelta):
+                self._reasoning_event_count += 1
+                if self._first_reasoning_at is None:
+                    self._first_reasoning_at = now
+                    self._first_reasoning_seconds = elapsed
+                self._last_reasoning_at = now
+            elif isinstance(event, AgentMessageDelta):
+                self._assistant_event_count += 1
+                if self._first_assistant_seconds is None:
+                    self._first_assistant_seconds = elapsed
+            elif isinstance(event, ToolCallStart):
+                self._tool_call_event_count += 1
+                self._tool_call_started_count += 1
+                if self._first_tool_call_seconds is None:
+                    self._first_tool_call_seconds = elapsed
+                if event.tool_call_id:
+                    self._tool_running_since[event.tool_call_id] = now
+            elif isinstance(event, ToolCallUpdate):
+                self._tool_update_event_count += 1
+                if event.tool_call_id and event.tool_call_id not in self._tool_running_since:
+                    self._tool_running_since[event.tool_call_id] = now
+            elif isinstance(event, ToolCallComplete):
+                self._tool_completed_count += 1
+                started = self._tool_running_since.pop(event.tool_call_id, None)
+                if started is not None:
+                    self._tool_wait_seconds += max(0.0, now - started)
+            elif isinstance(event, ToolFailure):
+                self._tool_failed_count += 1
+                started = self._tool_running_since.pop(event.tool_call_id, None)
+                if started is not None:
+                    self._tool_wait_seconds += max(0.0, now - started)
+            if (
+                meaningful
+                and self._prompt_started_at is not None
+                and self._task_state in {"running", "cancelling"}
+            ):
+                if self._first_progress_seconds is None:
+                    self._first_progress_seconds = elapsed
+                    self._first_event_seconds = elapsed
+                self._last_progress_at = now
+                self._last_progress_type = type(event).__name__
         callback = self.on_event
         if callback is not None:
-            callback(event)
+            try:
+                callback(event)
+            except Exception:
+                # Sink failures must not kill the ACP reader thread.
+                pass
 
     def _force_cancel_prompt(self, request: ACPRequest) -> None:
         with self._lock:
@@ -1148,3 +1774,26 @@ class KiloACPClient:
         if isinstance(exc, ACPRemoteError):
             return ACPErrorInfo(exc.code, exc.message, exc.data)
         return ACPErrorInfo(None, str(exc))
+
+
+def send_prompt_with_policy(
+    client: Any,
+    session_id: str,
+    prompt: str,
+    *,
+    timeout: float | None = None,
+    policy: PromptTimeoutPolicy | None = None,
+) -> Any:
+    """Call ``client.send_prompt`` passing ``policy`` when the client supports it."""
+    import inspect
+
+    try:
+        params = inspect.signature(client.send_prompt).parameters
+    except (TypeError, ValueError):
+        params = {}
+    kwargs: dict[str, Any] = {}
+    if "timeout" in params:
+        kwargs["timeout"] = timeout
+    if policy is not None and "policy" in params:
+        kwargs["policy"] = policy
+    return client.send_prompt(session_id, prompt, **kwargs)

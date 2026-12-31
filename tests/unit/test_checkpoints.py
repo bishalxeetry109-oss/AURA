@@ -242,3 +242,31 @@ def test_checkpoint_file_permissions(tmp_path):
     # Check permissions
     restored_mode = file1.stat().st_mode
     assert restored_mode == original_mode
+
+
+def test_list_summaries_filters_projects_and_respects_limit(tmp_path):
+    manager = CheckpointManager(data_dir=tmp_path)
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    file1 = project_dir / "a.txt"
+    file1.write_text("one")
+
+    first = manager.create(label="first", project_root=project_dir, files=[file1])
+    for index in range(4):
+        file1.write_text(f"change {index}")
+        manager.create(label=f"later {index}", project_root=project_dir, files=[file1])
+    other_file = other_dir / "b.txt"
+    other_file.write_text("other")
+    manager.create(label="other project", project_root=other_dir, files=[other_file])
+
+    rows = manager.list_summaries(project_dir, limit=2)
+    assert len(rows) == 2
+    assert all(row[2] > 0 for row in rows)
+    assert rows[0][2] >= rows[1][2]
+    assert all(label != "other project" for _, label, _, _ in rows)
+    assert all(count == 1 for _, _, _, count in rows)
+    everything = manager.list_summaries(project_dir, limit=10)
+    assert len(everything) == 5
+    assert first not in {row[0] for row in rows}

@@ -11,9 +11,10 @@ from aura.integrations.ollama_runtime import MANAGED_OLLAMA_ENV
 def test_managed_ollama_env_speed_flags():
     assert MANAGED_OLLAMA_ENV["OLLAMA_FLASH_ATTENTION"] == "1"
     assert MANAGED_OLLAMA_ENV["OLLAMA_KV_CACHE_TYPE"] == "q8_0"
-    assert MANAGED_OLLAMA_ENV["OLLAMA_MAX_LOADED_MODELS"] == "2"
+    assert MANAGED_OLLAMA_ENV["OLLAMA_MAX_LOADED_MODELS"] == "1"
     assert MANAGED_OLLAMA_ENV["OLLAMA_KEEP_ALIVE"] == "1h"
-    assert MANAGED_OLLAMA_ENV["OLLAMA_NUM_PARALLEL"] == "2"
+    assert MANAGED_OLLAMA_ENV["OLLAMA_NUM_PARALLEL"] == "1"
+    assert MANAGED_OLLAMA_ENV["OLLAMA_CONTEXT_LENGTH"] == "8192"
 
 
 def test_default_context_for_tiers():
@@ -79,6 +80,64 @@ def test_derive_targeted_tests_maps_source_and_tests(tmp_path):
         "tests/ui/test_foo.py",
         "tests/unit/test_bar.py",
     ]
+
+
+def test_targeted_verify_command_handles_js_tests_and_npm_script(tmp_path):
+    from aura.core.targeted_tests import targeted_verify_command
+
+    (tmp_path / "package.json").write_text('{"scripts": {"test": "vitest run"}}', encoding="utf-8")
+    _touch(tmp_path, "src/foo.ts")
+    _touch(tmp_path, "src/foo.test.ts")
+    command, targets, label = targeted_verify_command(["src/foo.ts"], tmp_path)
+    assert command == "npm test --silent -- src/foo.test.ts"
+    assert targets == ["src/foo.test.ts"]
+    assert label == "npm test"
+
+    command, targets, label = targeted_verify_command(["src/other.ts"], tmp_path)
+    assert command == "npm test --silent"
+    assert targets == []
+    assert label == "npm test"
+
+
+def test_targeted_verify_command_ignores_js_without_test_script(tmp_path):
+    from aura.core.targeted_tests import targeted_verify_command
+
+    _touch(tmp_path, "src/foo.ts")
+    (tmp_path / "package.json").write_text('{"scripts": {}}', encoding="utf-8")
+    assert targeted_verify_command(["src/foo.ts"], tmp_path) == ("", [], "")
+
+
+def test_targeted_verify_commands_runs_python_and_js_for_mixed_changes(tmp_path):
+    from aura.core.targeted_tests import targeted_verify_commands
+
+    (tmp_path / "package.json").write_text(
+        '{"scripts": {"test": "vitest run"}}', encoding="utf-8"
+    )
+    _touch(tmp_path, "tests/unit/test_foo.py")
+    _touch(tmp_path, "src/foo.ts")
+    _touch(tmp_path, "src/foo.test.ts")
+
+    steps = targeted_verify_commands(["src/foo.py", "src/foo.ts"], tmp_path)
+
+    assert [step[2] for step in steps] == ["pytest", "npm test"]
+    assert steps[0][0] == "python -m pytest -q tests/unit/test_foo.py"
+    assert steps[1][0] == "npm test --silent -- src/foo.test.ts"
+
+
+def test_targeted_verify_commands_adds_rust_and_go_checks(tmp_path, monkeypatch):
+    from aura.core.targeted_tests import targeted_verify_commands
+
+    (tmp_path / "Cargo.toml").write_text('[package]\nname = "demo"\n', encoding="utf-8")
+    (tmp_path / "go.mod").write_text("module demo\n", encoding="utf-8")
+    _touch(tmp_path, "src/main.rs")
+    _touch(tmp_path, "cmd/main.go")
+    monkeypatch.setattr("shutil.which", lambda name: name if name in {"cargo", "go"} else None)
+
+    steps = targeted_verify_commands(["src/main.rs", "cmd/main.go"], tmp_path)
+
+    assert [step[2] for step in steps] == ["cargo test", "go test"]
+    assert steps[0][:2] == ("cargo test", [])
+    assert steps[1][:2] == ("go test ./...", [])
 
 
 def test_derive_targeted_tests_fallback_and_command(tmp_path):

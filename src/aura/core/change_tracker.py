@@ -19,9 +19,11 @@ IGNORED_DIRS = {
 
 @dataclass(frozen=True)
 class _Snapshot:
-    sha256: str
-    text: str | None
+    sha256: str = ""
+    text: str | None = None
     existed: bool = True
+    mtime_ns: int = 0
+    size: int = 0
 
 
 class AgentChangeTracker:
@@ -41,15 +43,17 @@ class AgentChangeTracker:
 
     def start_task(
         self,
-        project_root: Path,
+        project_root: Path | str,
         *,
         task_id: str | None = None,
         kilo_session_id: str = "",
         project_id: str = "",
     ) -> str:
-        root = project_root.resolve()
+        root = Path(project_root).resolve()
         tid = task_id or uuid.uuid4().hex[:12]
-        self._baselines[tid] = self._snapshot_project(root)
+        # Stat-only baseline: no file contents are read here. Only files whose
+        # mtime/size changed are hashed and diffed at finalize.
+        self._baselines[tid] = self._snapshot_metadata(root)
 
         files = [root / rel for rel in self._baselines[tid]]
         try:
@@ -61,28 +65,22 @@ class AgentChangeTracker:
         except Exception:
             checkpoint_id = ""
         self._checkpoints[tid] = checkpoint_id
-
-        if self.storage is not None:
-            for _rel, snap in self._baselines[tid].items():
-                if not snap.existed:
-                    continue
-            # Store no per-file row yet; reconciliation below creates real records.
         return tid
 
     def finalize_task(
         self,
         task_id: str,
-        project_root: Path,
+        project_root: Path | str,
         *,
         kilo_session_id: str = "",
         project_id: str = "",
     ) -> list[AgentChangeRecord]:
-        root = project_root.resolve()
+        root = Path(project_root).resolve()
         baseline = self._baselines.get(task_id)
         if baseline is None:
-            baseline = self._snapshot_project(root)
+            baseline = self._snapshot_metadata(root)
 
-        final = self._snapshot_project(root)
+        final = self._snapshot_metadata(root)
         paths = sorted(set(baseline) | set(final))
         records: list[AgentChangeRecord] = []
         checkpoint_id = self._checkpoints.get(task_id, "")
@@ -92,19 +90,37 @@ class AgentChangeTracker:
             before = baseline.get(rel)
             after = final.get(rel)
             if before is not None and after is not None:
-                if before.sha256 == after.sha256:
+                if before.mtime_ns == after.mtime_ns and before.size == after.size:
+                    continue
+                before_path = root / rel
+                if checkpoint_id:
+                    stored = self.checkpoint_manager.stored_path(checkpoint_id, rel)
+                    if stored.is_file():
+                        before_path = stored
+                original_text = self._read_text(before_path)
+                new_text = self._read_text(root / rel)
+                original_hash = self._hash_file(before_path)
+                new_hash = self._hash_file(root / rel)
+                if original_hash == new_hash:
                     continue
                 change_type = "modified"
-                original_text = before.text
-                new_text = after.text
             elif before is not None:
                 change_type = "deleted"
-                original_text = before.text
+                before_path = root / rel
+                if checkpoint_id:
+                    stored = self.checkpoint_manager.stored_path(checkpoint_id, rel)
+                    if stored.is_file():
+                        before_path = stored
+                original_text = self._read_text(before_path)
                 new_text = None
+                original_hash = self._hash_file(before_path)
+                new_hash = ""
             else:
                 change_type = "created"
                 original_text = None
-                new_text = after.text if after is not None else None
+                new_text = self._read_text(root / rel) if after is not None else None
+                original_hash = ""
+                new_hash = self._hash_file(root / rel) if after is not None else ""
 
             record = AgentChangeRecord(
                 task_id=task_id,
@@ -114,8 +130,8 @@ class AgentChangeTracker:
                 change_type=change_type,
                 original_content=original_text,
                 new_content=new_text,
-                original_hash=before.sha256 if before is not None else "",
-                new_hash=after.sha256 if after is not None else "",
+                original_hash=original_hash,
+                new_hash=new_hash,
                 status="pending",
                 checkpoint_id=checkpoint_id,
                 timestamp=now,
@@ -144,8 +160,8 @@ class AgentChangeTracker:
         self.storage.save_agent_change(record)
         return True
 
-    def reject(self, record: AgentChangeRecord, project_root: Path) -> tuple[bool, str]:
-        root = project_root.resolve()
+    def reject(self, record: AgentChangeRecord, project_root: Path | str) -> tuple[bool, str]:
+        root = Path(project_root).resolve()
         target = (root / record.file_path).resolve()
         try:
             target.relative_to(root)
@@ -193,14 +209,14 @@ class AgentChangeTracker:
         self,
         record: AgentChangeRecord,
         new_content: str,
-        project_root: Path,
+        project_root: Path | str,
     ) -> tuple[bool, str]:
         """Persist a reconstructed file content as an accepted change.
 
         ``new_content`` is the file text after applying the user's accepted
         hunks. Writes it to disk and marks the record accepted.
         """
-        root = project_root.resolve()
+        root = Path(project_root).resolve()
         target = (root / record.file_path).resolve()
         try:
             target.relative_to(root)
@@ -227,7 +243,7 @@ class AgentChangeTracker:
                     count += 1
         return count
 
-    def reject_task(self, task_id: str, project_root: Path) -> tuple[int, list[str]]:
+    def reject_task(self, task_id: str, project_root: Path | str) -> tuple[int, list[str]]:
         rejected = 0
         conflicts: list[str] = []
         for record in self.list_changes(task_id=task_id):
@@ -240,31 +256,49 @@ class AgentChangeTracker:
                 conflicts.append(f"{record.file_path}: {error}")
         return rejected, conflicts
 
-    def _snapshot_project(self, root: Path) -> dict[str, _Snapshot]:
+    def _snapshot_metadata(self, root: Path) -> dict[str, _Snapshot]:
+        """Walk the project recording only stat metadata (no file reads)."""
         result: dict[str, _Snapshot] = {}
         if not root.is_dir():
             return result
-        for dirpath, dirs, files in os.walk(root):
-            dirs[:] = [name for name in dirs if name not in IGNORED_DIRS]
-            base = Path(dirpath)
-            for name in sorted(files):
-                path = base / name
-                try:
-                    rel = str(path.resolve().relative_to(root)).replace("\\", "/")
-                    if path.stat().st_size > self.MAX_TEXT_BYTES:
-                        result[rel] = _Snapshot(self._hash_file(path), None)
+        root = root.resolve()
+        stack: list[tuple[str, str]] = [(str(root), "")]
+        while stack:
+            dir_path, prefix = stack.pop()
+            try:
+                with os.scandir(dir_path) as entries:
+                    items = sorted(entries, key=lambda entry: entry.name)
+            except OSError:
+                continue
+            subdirs: list[tuple[str, str]] = []
+            for entry in items:
+                if entry.is_dir():
+                    if entry.name in IGNORED_DIRS:
                         continue
-                    data = path.read_bytes()
-                    if len(data) > self.MAX_TEXT_BYTES:
-                        result[rel] = _Snapshot(hashlib.sha256(data).hexdigest(), None)
-                    else:
-                        result[rel] = _Snapshot(
-                            hashlib.sha256(data).hexdigest(),
-                            data.decode("utf-8", errors="replace"),
-                        )
-                except (OSError, ValueError):
+                    subdirs.append((entry.path, f"{prefix}{entry.name}/"))
                     continue
+                if not entry.is_file():
+                    continue
+                try:
+                    stat = entry.stat()
+                except OSError:
+                    continue
+                rel = f"{prefix}{entry.name}".replace("\\", "/")
+                result[rel] = _Snapshot(
+                    existed=True,
+                    mtime_ns=int(stat.st_mtime_ns),
+                    size=int(stat.st_size),
+                )
+            stack.extend(reversed(subdirs))
         return result
+
+    def _read_text(self, path: Path) -> str | None:
+        try:
+            if path.stat().st_size > self.MAX_TEXT_BYTES:
+                return None
+            return path.read_bytes().decode("utf-8", errors="replace")
+        except OSError:
+            return None
 
     @staticmethod
     def _hash_file(path: Path) -> str:

@@ -38,38 +38,6 @@ def test_message_bubble_final_render_highlights_code(qapp):
     bubble.close()
 
 
-def test_compose_prompt_injects_semantic_and_repo_map(qapp, app_state, tmp_path):
-    import time as _time
-
-    from aura.core.embedding_cache import EmbeddingCache
-    from aura.core.symbol_index import SymbolIndex
-    from aura.ui.widgets.chat_panel import ChatPanel
-
-    (tmp_path / "mod.py").write_text(
-        "def parse_config(path):\n    with open(path) as f:\n        return f.read()\n",
-        encoding="utf-8",
-    )
-    panel = ChatPanel(app_state)
-    symbols = SymbolIndex(tmp_path / "symbols.db")
-    symbols.index_project(tmp_path)
-    panel._symbol_index = symbols
-    panel._symbols_indexed_at = _time.monotonic()
-    # Prime the embedding cache so its snippet is present and deterministic.
-    cache = EmbeddingCache(tmp_path / "emb.db")
-    cache.index_project(tmp_path)
-    panel._embedding_cache = cache
-    panel._embeddings_indexed_at = _time.monotonic()
-
-    prompt = panel._compose_prompt_with_attachments("read a config file")
-    assert prompt.startswith("[repo-map]")
-    assert "[semantic-chunks]" in prompt
-    assert prompt.index("[repo-map]") < prompt.index("[semantic-chunks]")
-    assert prompt.rstrip().endswith("read a config file")
-    panel.close()
-    symbols.close()
-    cache.close()
-
-
 def test_compose_prompt_no_context_still_ends_with_user_text(qapp, app_state, tmp_path):
     from aura.ui.widgets.chat_panel import ChatPanel
 
@@ -77,35 +45,6 @@ def test_compose_prompt_no_context_still_ends_with_user_text(qapp, app_state, tm
     prompt = panel._compose_prompt_with_attachments("hello there")
     assert prompt.rstrip().endswith("hello there")
     panel.close()
-
-
-def test_compose_prompt_injects_repo_map_first(qapp, app_state, tmp_path):
-    import time as _time
-
-    from aura.core.symbol_index import SymbolIndex
-    from aura.ui.widgets.chat_panel import ChatPanel
-
-    (tmp_path / "mod.py").write_text(
-        "class Alpha:\n    def run(self):\n        pass\n", encoding="utf-8"
-    )
-    panel = ChatPanel(app_state)
-    index = SymbolIndex(tmp_path / "symbols.db")
-    index.index_project(tmp_path)
-    panel._symbol_index = index
-    panel._symbols_indexed_at = _time.monotonic()
-
-    prompt = panel._compose_prompt_with_attachments("please fix Alpha run")
-    # Static prefix: repo-map first (label-sorted), then semantic chunks,
-    # then attachments, then the user message last (KV-cache friendly).
-    assert prompt.startswith("[repo-map]")
-    assert "mod.py:" in prompt
-    assert prompt.rstrip().endswith("please fix Alpha run")
-    # Semantic cache may or may not be ready in this test; if present it is
-    # ordered after repo-map and still before the user text.
-    if "[semantic-chunks]" in prompt:
-        assert prompt.index("[repo-map]") < prompt.index("[semantic-chunks]")
-    panel.close()
-    index.close()
 
 
 def test_streaming_indicator_shows_and_hides_on_finish(qapp, app_state):

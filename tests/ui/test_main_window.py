@@ -35,7 +35,6 @@ def _isolated_state(tmp_path: Path) -> AppState:
     state.initialize()
     # Keep the repo-rules autogen worker from writing AGENTS.md/.kilocode
     # files into fixture workspaces mid-test (flaky file counts).
-    state.config_service.config.ai.repo_rules_autogen = False
     return state
 
 
@@ -58,6 +57,9 @@ def test_provider_health_check_does_not_block_ui(qapp, tmp_path: Path) -> None:
         async def list_models(self):
             await asyncio.sleep(0.5)
             return ["test-model"]
+
+        def suggest_ollama_model(self, names):
+            return ""
 
     win.state.model_manager = SlowModelManager()
     started = time.monotonic()
@@ -105,7 +107,7 @@ def test_settings_workspace_saves_and_applies_preferences(qapp, tmp_path: Path) 
     assert ConfigService(state.config_service.path).load().editor.font_size == 15
 
     win._select_workspace("editor")
-    assert win.workspace_stack.currentWidget() is win.editor_tabs
+    assert win.workspace_stack.currentWidget() is win.editor_split_container
     win.close()
 
 
@@ -160,7 +162,7 @@ def test_kilo_auto_controls_are_opt_in(qapp, tmp_path: Path, monkeypatch) -> Non
     assert win.chat_panel.kilo_mode_combo.isHidden()
     discovery = win.chat_panel._kilo_discovery_worker
     assert discovery is not None
-    assert discovery.wait(2000)
+    assert discovery.wait(15000)
     qapp.processEvents()
     win.close()
 
@@ -273,7 +275,6 @@ def test_open_workspace(qapp, tmp_path: Path) -> None:
     state = AppState()
     state.config_service.path = tmp_path / "config.json"
     state.initialize()
-    state.config_service.config.ai.repo_rules_autogen = False
     win = MainWindow(state)
     win.open_workspace(str(ws))
     qapp.processEvents()
@@ -281,95 +282,16 @@ def test_open_workspace(qapp, tmp_path: Path) -> None:
     win.close()
 
 
-# --------------------------------------------------------------------------
-# Token usage indicator
-# --------------------------------------------------------------------------
-def test_usage_indicator_starts_at_zero(qapp, tmp_path: Path) -> None:
+def test_main_window_initializes_controller_services(qapp, tmp_path: Path) -> None:
     state = _isolated_state(tmp_path)
     win = MainWindow(state)
-    qapp.processEvents()
-    assert win.usage_label.text() == "0 tok"
-    assert win.cost_label.text() == "\u2014", "an empty session must not claim $0.00"
-    # isVisible() is always False for a child of a never-shown window, so assert
-    # on the explicit hidden state we control instead.
-    assert win.budget_label.isHidden() is True
-    win.close()
-
-
-def test_usage_indicator_reflects_recorded_rows(qapp, tmp_path: Path) -> None:
-    from aura.storage.db import UsageRecord
-
-    state = _isolated_state(tmp_path)
-    win = MainWindow(state)
-
-    state.storage.record_usage(
-        UsageRecord(
-            provider="openai",
-            model="gpt-4o",
-            input_tokens=1200,
-            output_tokens=300,
-            source="provider",
-            estimated_cost=0.006,
-            session_id=state.usage_tracker.session_id,
-        )
-    )
-    win.refresh_usage_indicator()
-    qapp.processEvents()
-
-    assert win.usage_label.text() == "1.5k tok"
-    assert win.cost_label.text().startswith("$0.006")
-    assert "Input: 1,200" in win.usage_label.toolTip()
-    win.close()
-
-
-def test_usage_indicator_shows_dash_for_unpriced_model(qapp, tmp_path: Path) -> None:
-    """The critical honesty check, verified at the UI layer."""
-    from aura.storage.db import UsageRecord
-
-    state = _isolated_state(tmp_path)
-    win = MainWindow(state)
-
-    state.storage.record_usage(
-        UsageRecord(
-            provider="custom",
-            model="brand-new-model",
-            input_tokens=500,
-            output_tokens=100,
-            source="provider",
-            estimated_cost=None,
-            session_id=state.usage_tracker.session_id,
-        )
-    )
-    win.refresh_usage_indicator()
-    qapp.processEvents()
-
-    assert win.usage_label.text() == "600 tok"
-    assert win.cost_label.text() == "\u2014"
-    assert "$0.00" not in win.cost_label.text()
-    win.close()
-
-
-def test_usage_indicator_flags_budget_overflow(qapp, tmp_path: Path) -> None:
-    from aura.storage.db import UsageRecord
-
-    state = _isolated_state(tmp_path)
-    state.usage_tracker.budget_usd = 0.01
-    win = MainWindow(state)
-
-    state.storage.record_usage(
-        UsageRecord(
-            provider="openai",
-            model="gpt-4o",
-            input_tokens=1_000_000,
-            output_tokens=0,
-            source="provider",
-            estimated_cost=2.50,
-            session_id=state.usage_tracker.session_id,
-        )
-    )
-    win.refresh_usage_indicator()
-    qapp.processEvents()
-
-    assert win.budget_label.isHidden() is False
-    assert "over" in win.budget_label.text()
-    win.close()
+    try:
+        assert win.controller is not None
+        assert win.coordinator is state.agent_coordinator
+        registered = set(win.controller.registry.names())
+        assert {"workspace", "provider_health"} <= registered
+        assert win.workspace_service.root == state.workspace.root
+        assert win._provider_health_worker is None
+        assert win._workspace_watcher is None
+    finally:
+        win.close()

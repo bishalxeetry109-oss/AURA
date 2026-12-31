@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self' file: data: blob: qrc:; script-src 'self' 'unsafe-inline' 'unsafe-eval' file: qrc:; style-src 'self' 'unsafe-inline' file:; font-src 'self' file: data:; img-src 'self' data: blob: file:; connect-src 'none'; worker-src 'self' blob: file:;">
+  <title>KALI Monaco Editor</title>
+  <link rel="stylesheet" href="monaco.css">
+  <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
+  <script src="vs/loader.js"></script>
+</head>
+<body>
+  <div id="editor" role="application" aria-label="Code editor"></div>
+  <div id="loading">
+    <div class="loading-mark">K</div>
+    <div class="loading-text">Starting KALI editor…</div>
+  </div>
+  <div id="status" aria-live="polite"></div>
+  <script src="monaco.js"></script>
+</body>
+</html>

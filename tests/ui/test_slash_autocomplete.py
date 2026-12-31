@@ -29,18 +29,29 @@ def _await_mention_files(panel: ChatPanel, timeout: float = 5.0) -> list[str]:
     return files
 
 
+def test_composer_popups_use_compact_row_slabs(qapp, app_state) -> None:
+    from aura.ui.widgets.sidebar_3d import CompactRowDelegate
+
+    panel = ChatPanel(app_state)
+    panel.input.setPlainText("/co")
+    assert isinstance(panel.input._slash_popup.itemDelegate(), CompactRowDelegate)
+    panel.input.setPlainText("@")
+    assert isinstance(panel.input._mention_popup.itemDelegate(), CompactRowDelegate)
+    panel.close()
+
+
 def test_popup_filters_and_executes_command(qapp, app_state, tmp_path: Path) -> None:
     panel = ChatPanel(app_state)
 
-    panel.input.setPlainText("/co")
+    panel.input.setPlainText("/k")
     assert panel.input._slash_popup.isVisible()
-    assert panel.input._slash_popup.count() == 2
+    assert panel.input._slash_popup.count() == 1
     item = panel.input._slash_popup.item(0)
-    assert str(item.data(Qt.ItemDataRole.UserRole)) == "/code"
+    assert str(item.data(Qt.ItemDataRole.UserRole)) == "/kilo"
 
     panel.input._accept_slash_item(item)
     assert not panel.input._slash_popup.isVisible()
-    assert _mode_of(panel).lower() == "code"
+    assert "Kilo" in panel.status_label.text()
 
 
 def test_popup_hides_for_plain_text_and_unknown_token(qapp, app_state, tmp_path: Path) -> None:
@@ -103,32 +114,7 @@ def test_mention_files_scan_skips_ignored_dirs(qapp, app_state, tmp_path: Path) 
 
 def test_command_table_matches_web() -> None:
     cmds = [c for c, _ in SLASH_COMMANDS]
-    for expected in ("/kilo", "/code", "/plan", "/ask", "/debug",
-                     "/review", "/diff", "/context", "/new", "/fork", "/clear", "/help"):
+    for expected in ("/kilo", "/new", "/fork", "/stop", "/steer", "/undo", "/export", "/clear", "/help"):
         assert expected in cmds
-
-
-def test_mention_popup_lists_kilo_agents(qapp, app_state, tmp_path: Path) -> None:
-    agents_dir = tmp_path / ".kilo" / "agents"
-    agents_dir.mkdir(parents=True)
-    (agents_dir / "tester.md").write_text(
-        "---\ndescription: Writes and runs tests\nmode: subagent\n---\nBody\n",
-        encoding="utf-8",
-    )
-    panel = ChatPanel(app_state)
-
-    candidates = panel._mention_agent_candidates()
-    assert ("tester", "Writes and runs tests") in candidates
-
-    panel.input.setPlainText("have @tes")
-    popup = panel.input._mention_popup
-    assert popup.isVisible()
-    texts = [popup.item(i).text() for i in range(popup.count())]
-    assert any("@tester" in t and "Writes and runs tests" in t for t in texts)
-
-    agent_row = next(i for i, t in enumerate(texts) if "@tester" in t)
-    popup.setCurrentRow(agent_row)
-    panel.input._accept_mention_item(popup.currentItem())
-    assert "@tester " in panel.input.toPlainText()
-    # Agent mentions are prompt text only — nothing attached as file context.
-    assert panel._attached_contexts == []
+    for removed in ("/code", "/plan", "/ask", "/debug", "/review", "/diff", "/context"):
+        assert removed not in cmds
