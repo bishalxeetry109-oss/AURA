@@ -58,6 +58,9 @@ def test_provider_health_check_does_not_block_ui(qapp, tmp_path: Path) -> None:
             await asyncio.sleep(0.5)
             return ["test-model"]
 
+        def suggest_ollama_model(self, names):
+            return ""
+
     win.state.model_manager = SlowModelManager()
     started = time.monotonic()
     win._check_provider_health()
