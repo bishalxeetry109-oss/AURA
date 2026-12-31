@@ -98,7 +98,6 @@ class MainWindowEventsMixin:
         )
         self.state.events.output_message.connect(self.output_panel.log)
         self.state.events.status_message.connect(self.statusBar().showMessage)
-        self.chat_panel.run_finished.connect(self.refresh_usage_indicator)
         self.chat_panel.run_finished.connect(self.git_panel.refresh)
         self.chat_panel.open_git_requested.connect(
             lambda _=None: self._select_workspace("git")
@@ -121,7 +120,6 @@ class MainWindowEventsMixin:
         self.spatial_widget.file_open_requested.connect(self.editor_tabs.open_file)
         self.editor_tabs.current_file_changed.connect(lambda _path: self._refresh_context())
         self.editor_tabs.current_file_changed.connect(self._update_lang_status)
-        self.editor_tabs.ai_action_requested.connect(self._on_editor_ai_action)
         self.editor_tabs.split_requested.connect(self._open_in_split_group)
         self.editor_tabs.editor_fallback.connect(
             lambda msg: self.statusBar().showMessage(f"Editor fallback: {msg}", 5000)
@@ -136,7 +134,6 @@ class MainWindowEventsMixin:
         editor_b.file_saved.connect(lambda p: self.statusBar().showMessage(f"Saved: {p}", 3000))
         editor_b.current_file_changed.connect(lambda _path: self._refresh_context())
         editor_b.current_file_changed.connect(self._update_lang_status)
-        editor_b.ai_action_requested.connect(self._on_editor_ai_action)
         self.explorer.file_deleted.connect(editor_b.handle_external_delete)
         editor_c = self.editor_tabs_c
         editor_c.split_requested.connect(self._open_in_split_group)
@@ -148,7 +145,6 @@ class MainWindowEventsMixin:
         editor_c.file_saved.connect(lambda p: self.statusBar().showMessage(f"Saved: {p}", 3000))
         editor_c.current_file_changed.connect(lambda _path: self._refresh_context())
         editor_c.current_file_changed.connect(self._update_lang_status)
-        editor_c.ai_action_requested.connect(self._on_editor_ai_action)
         self.explorer.file_deleted.connect(editor_c.handle_external_delete)
         editor_d = self.editor_tabs_d
         editor_d.split_requested.connect(self._open_in_split_group)
@@ -160,7 +156,6 @@ class MainWindowEventsMixin:
         editor_d.file_saved.connect(lambda p: self.statusBar().showMessage(f"Saved: {p}", 3000))
         editor_d.current_file_changed.connect(lambda _path: self._refresh_context())
         editor_d.current_file_changed.connect(self._update_lang_status)
-        editor_d.ai_action_requested.connect(self._on_editor_ai_action)
         self.explorer.file_deleted.connect(editor_d.handle_external_delete)
         self.chat_panel.code_insert_requested.connect(self._insert_code_into_editor)
         self.chat_panel.context_requested.connect(self._attach_workspace_context)

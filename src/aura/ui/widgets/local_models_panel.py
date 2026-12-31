@@ -7,16 +7,12 @@ from __future__ import annotations
 
 import queue
 import threading
-import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from aura.ai.model_catalog import default_context_for, installation_plan, recommend_profiles
-from aura.ai.model_manager import ModelManager
-from aura.ai.tool_call_validation import validate_tool_call_sync
 from aura.core.compatibility import build_compatibility_report
-from aura.core.config import AppConfig
 from aura.core.hardware import detect_hardware
 from aura.integrations.kilo_config import (
     KiloConfigManager,
@@ -308,10 +304,6 @@ class LocalModelsPanel(QWidget):
         self.kilo_btn.clicked.connect(self.apply_to_kilo)
         self.inspect_btn = QPushButton("Inspect")
         self.inspect_btn.clicked.connect(self.inspect_selected)
-        self.smoke_btn = QPushButton("Smoke test")
-        self.smoke_btn.clicked.connect(self.smoke_test_selected)
-        self.validate_btn = QPushButton("Validate tool calls")
-        self.validate_btn.clicked.connect(self.validate_tool_calls_selected)
         self.load_btn = QPushButton("Load")
         self.load_btn.clicked.connect(self.load_selected)
         self.unload_btn = QPushButton("Unload")
@@ -322,8 +314,6 @@ class LocalModelsPanel(QWidget):
             self.use_btn,
             self.kilo_btn,
             self.inspect_btn,
-            self.smoke_btn,
-            self.validate_btn,
             self.load_btn,
             self.unload_btn,
             self.delete_btn,
@@ -353,11 +343,9 @@ class LocalModelsPanel(QWidget):
         self.copy_btn.clicked.connect(self.copy_selected)
         self.create_model_btn = QPushButton("Create / Modelfile")
         self.create_model_btn.clicked.connect(self.create_custom_model)
-        self.embed_btn = QPushButton("Embed test")
-        self.embed_btn.clicked.connect(self.embed_test_selected)
         mrow2.addWidget(QLabel("Keep-alive"))
         mrow2.addWidget(self.keep_alive_combo)
-        for b in (self.copy_btn, self.create_model_btn, self.embed_btn):
+        for b in (self.copy_btn, self.create_model_btn):
             b.setObjectName("compactButton")
             b.setProperty("secondary", True)
             mrow2.addWidget(b)
@@ -1061,125 +1049,6 @@ class LocalModelsPanel(QWidget):
         except Exception as exc:
             QMessageBox.warning(self, "Inspect failed", str(exc))
 
-    def smoke_test_selected(self) -> None:
-        name = self._selected_model_name()
-        if not name:
-            return
-        answer = QMessageBox.question(
-            self,
-            "Smoke test model",
-            f"Run a minimal local smoke test for '{name}'?\n\n"
-            "This will send a tiny prompt to Ollama and may load the model into memory (RAM/VRAM/CPU use). "
-            "It does NOT validate full coding-agent tool use.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-        self.log_line(f"Smoke test started: {name}")
-        self.smoke_btn.setEnabled(False)
-
-        def worker() -> None:
-            err = ""
-            res: dict[str, Any] = {}
-            try:
-                res = self._mgr.smoke_test(name)
-            except Exception as exc:
-                err = str(exc)
-
-            def done() -> None:
-                self.smoke_btn.setEnabled(True)
-                if err:
-                    self.log_line(f"Smoke test failed: {err}")
-                    QMessageBox.warning(self, "Smoke test failed", err)
-                    self.refresh()
-                    return
-                if res.get("error"):
-                    detail = str(res.get("error"))
-                    self.log_line(f"Smoke test error: {detail}")
-                    QMessageBox.warning(self, "Smoke test failed", detail)
-                    self.refresh()
-                    return
-                text = str(res.get("response") or "").strip()
-                self.log_line(f"Smoke test response: {text[:200]}")
-                QMessageBox.information(
-                    self,
-                    "Smoke test",
-                    f"Model responded.\n\nResponse: {text[:200] or '(empty)'}\n\n"
-                    "Result: chat smoke test only. Tool-calling/agent validation still required.",
-                )
-                self.refresh()
-
-            self._bg_done.emit(done)
-
-        threading.Thread(target=worker, daemon=True, name="ollama-smoke-test").start()
-
-    def validate_tool_calls_selected(self) -> None:
-        name = self._selected_model_name()
-        if not name:
-            return
-        answer = QMessageBox.warning(
-            self,
-            "Validate tool calling",
-            f"Run a local tool-calling validation for '{name}'?\n\n"
-            "This sends a test prompt that asks the model to emit a tool call. It may load the model into memory "
-            "and can be slow on CPU. A pass means the model emitted one valid tool call in this test; it does NOT "
-            "guarantee reliable multi-step coding-agent behavior.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-
-        self.log_line(f"Tool-call validation started: {name}")
-        self.validate_btn.setEnabled(False)
-
-        def worker() -> None:
-            err = ""
-            result = None
-            try:
-                cfg = AppConfig()
-                cfg.ai.provider = "ollama"
-                cfg.ai.base_url = self._mgr.base_url
-                cfg.ai.model_name = name
-                cfg.ai.model_path = name
-                mm = ModelManager(cfg)
-                result = validate_tool_call_sync(mm, model=name)
-            except Exception as exc:
-                err = str(exc)
-
-            def done() -> None:
-                self.validate_btn.setEnabled(True)
-                if err:
-                    self.log_line(f"Tool-call validation failed: {err}")
-                    QMessageBox.warning(self, "Tool-call validation failed", err)
-                    self.refresh()
-                    return
-                if result is None:
-                    QMessageBox.warning(self, "Tool-call validation failed", "No result.")
-                    return
-                if result.ok:
-                    self.log_line(f"Tool-call validation passed: {name} ({result.tool_name})")
-                    QMessageBox.information(
-                        self,
-                        "Tool-call validation",
-                        f"PASS (single-tool test)\n\nModel: {name}\nTool: {result.tool_name}\n\n"
-                        "This confirms one valid tool call. Run broader agent tasks before marking as agent-validated.",
-                    )
-                else:
-                    self.log_line(f"Tool-call validation failed: {name}: {result.error}")
-                    QMessageBox.warning(
-                        self,
-                        "Tool-call validation",
-                        f"FAIL\n\nModel: {name}\nReason: {result.error}\n\n"
-                        "Do not mark this model as coding-agent compatible based on this result.",
-                    )
-                self.refresh()
-
-            self._bg_done.emit(done)
-
-        threading.Thread(target=worker, daemon=True, name="ollama-tool-validate").start()
-
     def load_selected(self) -> None:
         name = self._selected_model_name()
         if not name:
@@ -1545,41 +1414,6 @@ class LocalModelsPanel(QWidget):
             self._bg_done.emit(done)
 
         threading.Thread(target=worker, daemon=True, name="ollama-create").start()
-
-    def embed_test_selected(self) -> None:
-        name = self._selected_model_name()
-        if not name:
-            QMessageBox.warning(self, "Embed test", "Select a local model first.")
-            return
-        self.embed_btn.setEnabled(False)
-        self.log_line(f"Embedding test started: {name}")
-
-        def worker() -> None:
-            err = ""
-            res: dict[str, Any] = {}
-            t0 = time.monotonic()
-            try:
-                res = self._mgr.embed(name, "def hello(): return 'kali'")
-            except Exception as exc:
-                err = str(exc)
-            elapsed_ms = int((time.monotonic() - t0) * 1000)
-
-            def done() -> None:
-                self.embed_btn.setEnabled(True)
-                if err or res.get("error"):
-                    detail = err or str(res.get("error"))
-                    self.log_line(f"Embed test failed ({name}): {detail}")
-                    QMessageBox.warning(self, "Embed test failed", detail)
-                    return
-                vectors = res.get("embeddings") or []
-                dim = len(vectors[0]) if vectors and isinstance(vectors[0], list) else 0
-                summary = f"{len(vectors)} vector(s) x {dim} dims in {elapsed_ms} ms"
-                self.log_line(f"Embed test OK ({name}): {summary}")
-                QMessageBox.information(self, "Embed test OK", f"Model: {name}\nResult: {summary}")
-
-            self._bg_done.emit(done)
-
-        threading.Thread(target=worker, daemon=True, name="ollama-embed-test").start()
 
     def _render_kilo_extensions(self, payload: dict[str, Any]) -> None:
         rules = payload.get("kilo_rules") or []

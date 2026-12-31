@@ -167,18 +167,6 @@ class MainWindowStatusMixin:
         self.model_label.setObjectName("modelIndicator")
         self.model_label.setToolTip("Active AI provider and model")
 
-        self.usage_label = _StatusChipLabel("0 tok")
-        self.usage_label.setObjectName("usageIndicator")
-        self.usage_label.setToolTip("Tokens used in this session")
-        self.cost_label = _StatusChipLabel("—")
-        self.cost_label.setObjectName("costIndicator")
-        self.cost_label.setToolTip(
-            "Estimated session cost. Shows — when the model has no known price."
-        )
-        self.budget_label = _StatusChipLabel("")
-        self.budget_label.setObjectName("budgetIndicator")
-        self.budget_label.setVisible(False)
-
         # VS Code-style right-hand indicators: cursor position and language
         # mode stay visible instead of flashing through showMessage.
         self.cursor_label = self._make_status_button(
@@ -282,9 +270,6 @@ class MainWindowStatusMixin:
         bar.addPermanentWidget(self.status_beacon)
         bar.addPermanentWidget(self.agent_label)
         bar.addPermanentWidget(self.model_label)
-        bar.addPermanentWidget(self.budget_label)
-        bar.addPermanentWidget(self.usage_label)
-        bar.addPermanentWidget(self.cost_label)
         self.blame_label = self._make_status_button(
             "",
             "blameIndicator",
@@ -302,7 +287,6 @@ class MainWindowStatusMixin:
         ChromePointerLight(bar, getattr(self, "_tokens", None))
         self.status_aurora.setGeometry(0, 0, bar.width(), 2)
         self.status_aurora.raise_()
-        self.refresh_usage_indicator()
         self._refresh_status_icons()
 
     def _provider_display_name(self) -> str:

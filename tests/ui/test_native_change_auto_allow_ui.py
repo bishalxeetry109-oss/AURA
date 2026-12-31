@@ -48,7 +48,6 @@ def test_trusted_mode_emits_auto_allowed_for_reviewable_write(qapp, tmp_path: Pa
     target.write_text("line one\n", encoding="utf-8")
     client = _FakeClient()
     worker = KiloWorker(
-        None,  # type: ignore[arg-type] - cli unused on the permission path
         client,  # type: ignore[arg-type]
         "",
         "",
@@ -73,7 +72,6 @@ def test_legacy_auto_approve_emits_mode(qapp, tmp_path: Path) -> None:
     target.write_text("line one\n", encoding="utf-8")
     client = _FakeClient()
     worker = KiloWorker(
-        None,  # type: ignore[arg-type]
         client,  # type: ignore[arg-type]
         "",
         "",

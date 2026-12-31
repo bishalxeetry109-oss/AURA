@@ -43,9 +43,7 @@ class MainWindowShellMixin:
         if foreground is not None:
             foreground.follow_host()
 
-    _TEXT_STATUS_CHIPS = frozenset(
-        {"blame_label", "cost_label", "usage_label", "agent_label"}
-    )
+    _TEXT_STATUS_CHIPS = frozenset({"blame_label", "agent_label"})
 
     @staticmethod
     def _status_chip_has_content(widget) -> bool:
@@ -64,8 +62,6 @@ class MainWindowShellMixin:
         width = self.width()
         for attr, visible in (
             ("blame_label", width >= 1480),
-            ("cost_label", width >= 1620),
-            ("usage_label", width >= 1300),
             ("indent_label", width >= 1180),
             ("encoding_label", width >= 1100),
             ("eol_label", width >= 1060),

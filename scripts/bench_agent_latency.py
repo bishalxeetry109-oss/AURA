@@ -293,7 +293,7 @@ def _model_config(model: str, base_url: str) -> dict[str, Any]:
             }
         },
         "permission": {"edit": "ask", "write": "ask", "bash": "ask"},
-        "tool_output": {"max_lines": 120, "max_bytes": 8000},
+        "tool_output": {"max_lines": 80, "max_bytes": 4000},
     }
 
 

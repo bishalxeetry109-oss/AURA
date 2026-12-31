@@ -9,7 +9,7 @@ try:
 except Exception:
     pytest.skip("No Qt binding available", allow_module_level=True)
 
-from aura.ui.qt import QColor, QImage, QPainter, QPushButton, QRect, Qt
+from aura.ui.qt import QColor, QImage, QPainter, QRect, Qt
 from aura.ui.theme.tokens import build_qss, tokens_for
 from aura.ui.widgets.ambient_backdrop import clear_ambient_cache, paint_ambient
 from aura.ui.widgets.brand_mark import HoloMark
@@ -19,7 +19,6 @@ from aura.ui.widgets.output_panel import OutputPanel
 from aura.ui.widgets.problems_panel import ProblemsPanel
 from aura.ui.widgets.project_explorer import _paint_depth_gutter
 from aura.ui.widgets.search_panel import SearchPanel
-from aura.ui.widgets.starter_tile import StarterTile
 
 
 def _ambient_frame(
@@ -220,31 +219,7 @@ def test_holo_mark_renders_distinct_frames_and_stops_when_disabled(qapp) -> None
     mark.close()
 
 
-def test_starter_tile_keeps_button_contract_and_paints_hover(qapp) -> None:
-    tile = StarterTile("Explain file", "file", tokens_for("aurora"))
-    tile.resize(248, 62)
-    tile.show()
-    qapp.processEvents()
-    idle = tile.grab().toImage()
-    tile._hover = 1.0
-    tile._sheen = 0.55
-    tile.update()
-    qapp.processEvents()
-    hovered = tile.grab().toImage()
-
-    assert isinstance(tile, QPushButton)
-    assert tile.objectName() == "starterCard"
-    assert tile.text() == "Explain file"
-    assert tile.accessibleName() == "Explain file"
-    assert idle != hovered
-    fired: list[bool] = []
-    tile.clicked.connect(lambda: fired.append(True))
-    tile.click()
-    assert fired == [True]
-    tile.close()
-
-
-def test_holo_mark_and_starter_tiles_are_wired_into_agent_empty_state(qapp, app_state) -> None:
+def test_holo_mark_is_wired_into_agent_empty_state(qapp, app_state) -> None:
     from aura.ui.main_window import MainWindow
 
     win = MainWindow(app_state)
@@ -252,9 +227,6 @@ def test_holo_mark_and_starter_tiles_are_wired_into_agent_empty_state(qapp, app_
     win.show()
     qapp.processEvents()
     assert isinstance(win.chat_panel.empty_mark, HoloMark)
-    tiles = [w for w in win.chat_panel.findChildren(StarterTile)]
-    assert len(tiles) == 6
-    assert all(tile.objectName() == "starterCard" for tile in tiles)
     win._toggle_zen_mode()
     assert win._ambient_intensity == 0.55
     win._on_focus_changed(None, win.editor_tabs_b)

@@ -134,13 +134,13 @@ class ChatPanelKiloSessionMixin:
         if pending is None:
             self._maybe_start_kilo_prefix_warm()
             return
-        text, status, display_title, deferred = pending
+        text, status, display_title = pending
         # Config and client were already prepared for this send; re-writing
         # them now trips Kilo's own config normalisation and needlessly
         # discards the freshly connected client.
         self._kilo_skip_config_sync = True
         try:
-            self._start_kilo_task(text, status, display_title=display_title, deferred=deferred)
+            self._start_kilo_task(text, status, display_title=display_title)
         finally:
             self._kilo_skip_config_sync = False
 
@@ -280,10 +280,8 @@ class ChatPanelKiloSessionMixin:
         pending = getattr(self, "_kilo_prefix_warm_pending", None)
         if pending is not None:
             self._kilo_prefix_warm_pending = None
-            text, status, display_title, deferred = pending
-            self._start_kilo_task(
-                text, status, display_title=display_title, deferred=deferred
-            )
+            text, status, display_title = pending
+            self._start_kilo_task(text, status, display_title=display_title)
             return
         if str(getattr(self, "_status_text", "") or "").startswith("Warming local model"):
             try:
@@ -390,10 +388,8 @@ class ChatPanelKiloSessionMixin:
             self._kilo_prefix_warm_pending = None
             self._kilo_send_probe_bypass = True
             try:
-                text, status, display_title, deferred = pending
-                self._start_kilo_task(
-                    text, status, display_title=display_title, deferred=deferred
-                )
+                text, status, display_title = pending
+                self._start_kilo_task(text, status, display_title=display_title)
             finally:
                 self._kilo_send_probe_bypass = False
 
@@ -416,7 +412,7 @@ class ChatPanelKiloSessionMixin:
         return (time.monotonic() - confirmed) >= _KILO_MODEL_PROBE_FRESH_SECONDS
 
     def _park_kilo_send_for_probe(
-        self, text: str, status: object, display_title: str | None, deferred: object | None
+        self, text: str, status: object, display_title: str | None
     ) -> None:
         """Hold a send behind a fast /api/ps check so an evicted model is re-warmed first."""
         shown = (display_title or text).strip()
@@ -424,7 +420,7 @@ class ChatPanelKiloSessionMixin:
             self.input.setPlainText(shown)
             self._set_status("Checking local model...")
             return
-        self._kilo_send_probe_pending = (text, status, display_title, deferred)
+        self._kilo_send_probe_pending = (text, status, display_title)
         self.input.clear()
         self.send_btn.setEnabled(False)
         self._set_status("Checking local model...")
@@ -458,12 +454,10 @@ class ChatPanelKiloSessionMixin:
         if pending is None:
             return
         self._kilo_send_probe_pending = None
-        text, status, display_title, deferred = pending
+        text, status, display_title = pending
         self._kilo_send_probe_bypass = True
         try:
-            self._start_kilo_task(
-                text, status, display_title=display_title, deferred=deferred
-            )
+            self._start_kilo_task(text, status, display_title=display_title)
         finally:
             self._kilo_send_probe_bypass = False
 
@@ -523,7 +517,7 @@ class ChatPanelKiloSessionMixin:
             f"{_esc(f'Kilo ACP connection failed: {err}')}</i><br>"
         )
         if pending is not None:
-            text, _status, display_title, _deferred = pending
+            text, _status, display_title = pending
             self.input.setPlainText((display_title or text).strip())
         self._set_status("Kilo connection failed")
 

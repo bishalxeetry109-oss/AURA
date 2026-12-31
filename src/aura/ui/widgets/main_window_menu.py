@@ -757,19 +757,6 @@ class MainWindowMenuMixin:
         checks_action.triggered.connect(self._on_chat_run_checks)
         run_menu.addAction(checks_action)
 
-        run_menu.addSeparator()
-        review_action = QAction("Agent: Review Active File", self)
-        review_action.triggered.connect(lambda: self._trigger_editor_action("review"))
-        run_menu.addAction(review_action)
-
-        explain_action = QAction("Agent: Explain Selection or File", self)
-        explain_action.triggered.connect(lambda: self._trigger_editor_action("explain"))
-        run_menu.addAction(explain_action)
-
-        docs_action = QAction("Agent: Generate Docstrings", self)
-        docs_action.triggered.connect(lambda: self._trigger_editor_action("docs"))
-        run_menu.addAction(docs_action)
-
         # -- Terminal -------------------------------------------------------
         terminal_menu = menubar.addMenu("&Terminal")
         new_terminal_action = QAction("New Terminal", self)

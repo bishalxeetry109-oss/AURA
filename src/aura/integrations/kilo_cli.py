@@ -1,7 +1,7 @@
-"""Compatibility runner for the separately installed Kilo CLI.
+"""Discovery helpers for the separately installed Kilo CLI.
 
-The structured ACP client lives in ``kilo_acp``. This module intentionally
-keeps only Kilo's legacy text-streaming path for versions without ACP.
+The structured ACP client lives in ``kilo_acp``; this module only probes
+the CLI's status, ACP support, and installed model list.
 """
 from __future__ import annotations
 
@@ -12,14 +12,9 @@ import shutil
 import subprocess
 import threading
 import time
-from collections.abc import Callable
 from dataclasses import dataclass
 
-from aura.integrations.kilo_process import (
-    process_group_options,
-    resolve_kilo_path,
-    terminate_process_tree,
-)
+from aura.integrations.kilo_process import resolve_kilo_path
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
@@ -146,12 +141,10 @@ class KiloStatus:
 
 
 class KiloCLI:
-    """Version probe and deliberate legacy ``kilo run`` fallback."""
+    """Version, ACP-support and model probes."""
 
     def __init__(self, binary: str = "kilo") -> None:
         self.binary = binary
-        self._proc: subprocess.Popen | None = None
-        self._process_lock = threading.Lock()
 
     def _command(self, path: str) -> list[str]:
         return resolve_kilo_path(path)
@@ -310,68 +303,3 @@ class KiloCLI:
                 unauth = any(tok in lower for tok in ("not logged", "unauthenticated", "login required"))
                 return {"authenticated": not unauth, "summary": combined.splitlines()[0][:120]}
         return {"authenticated": False, "summary": "Unknown auth status"}
-
-    def run_stream(
-        self,
-        prompt: str,
-        *,
-        model: str = "",
-        cwd: str | None = None,
-        auto_approve: bool = False,
-        on_line: Callable[[str], None] | None = None,
-        cancelled: Callable[[], bool] | None = None,
-    ) -> int:
-        """Run ``kilo run`` and stream text lines. Returns the exit code."""
-        path = shutil.which(self.binary)
-        if not path:
-            raise RuntimeError("kilo command not found in PATH")
-        args = [*self._command(path), "run", prompt]
-        if model:
-            args.extend(["-m", model])
-        if auto_approve:
-            args.append("--auto")
-        proc = subprocess.Popen(
-            args,
-            cwd=cwd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            **process_group_options(),
-        )
-        with self._process_lock:
-            self._proc = proc
-        assert proc.stdout is not None
-        try:
-            for line in proc.stdout:
-                if cancelled is not None and cancelled():
-                    self.terminate_current()
-                    break
-                clean = strip_ansi(line).rstrip("\r\n")
-                if clean and on_line is not None:
-                    on_line(clean)
-        finally:
-            close = getattr(proc.stdout, "close", None)
-            if close is not None:
-                close()
-        try:
-            return proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            self.terminate_current()
-            return proc.wait(timeout=10)
-        finally:
-            with self._process_lock:
-                if self._proc is proc:
-                    self._proc = None
-
-    def terminate_current(self) -> None:
-        with self._process_lock:
-            proc = self._proc
-        if proc is not None:
-            terminate_process_tree(proc)
-
-    def cancel_current(self) -> None:
-        """Stop the active legacy runner."""
-        self.terminate_current()

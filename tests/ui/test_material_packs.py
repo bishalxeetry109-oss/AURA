@@ -89,9 +89,7 @@ def test_depth_qss_uses_theme_shadow_and_specular_weight() -> None:
     assert cyber.count("{") == cyber.count("}")
 
 
-def test_tokens_carry_material_weights_and_starter_tiles_use_them(qapp, app_state) -> None:
-    from aura.ui.widgets.starter_tile import StarterTile
-
+def test_tokens_carry_material_weights(qapp, app_state) -> None:
     win = MainWindow(app_state)
     win.show()
     qapp.processEvents()
@@ -102,22 +100,6 @@ def test_tokens_carry_material_weights_and_starter_tiles_use_them(qapp, app_stat
         assert win._tokens["specular_weight"] == material_for("cyber").specular
     finally:
         win.close()
-
-    def _render(tile: StarterTile) -> QImage:
-        tile.resize(320, 74)
-        tile.ensurePolished()
-        image = QImage(tile.size(), QImage.Format.Format_ARGB32)
-        image.fill(Qt.GlobalColor.black)
-        tile.render(image)
-        return image
-
-    base = dict(PALETTES["aurora"])
-    heavy = dict(base, shadow_weight=0.96, specular_weight=0.96)
-    soft = StarterTile("Explain file", "file", base)
-    raised = StarterTile("Explain file", "file", heavy)
-    assert _render(soft) != _render(raised)
-    soft.close()
-    raised.close()
 
 
 def test_palette_material_scales_follow_active_tokens(qapp) -> None:

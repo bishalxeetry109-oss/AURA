@@ -255,8 +255,8 @@ class KiloConfigManager:
     def ensure_tool_output_limits(
         self,
         *,
-        max_lines: int = 120,
-        max_bytes: int = 8000,
+        max_lines: int = 80,
+        max_bytes: int = 4000,
         allow_sidecar_for_jsonc: bool = False,
     ) -> KiloConfigChange:
         """Bound native Kilo tool output so one result can't flood the model.

@@ -10,7 +10,7 @@ except Exception:
     pytest.skip("No Qt binding available", allow_module_level=True)
 
 from aura.core.config import AppConfig
-from aura.ui.qt import QCheckBox, QLabel, QWidget
+from aura.ui.qt import QCheckBox, QLabel
 from aura.ui.theme.palettes import PALETTES
 from aura.ui.theme.tokens import build_qss
 from aura.ui.widgets.settings_workspace import SettingsWorkspace
@@ -48,8 +48,6 @@ def test_boolean_rows_are_bare_toggles_with_accessible_names(qapp) -> None:
         assert toggle.text() == "", f"{name} must not repeat its row label"
         assert toggle.accessibleName(), f"{name} needs an accessible name"
         assert toggle.toolTip(), f"{name} needs the original wording as a tooltip"
-    # The budget switch keeps its inline wording next to the amount field.
-    assert workspace.budget_enabled.text() == "Warn when session cost reaches"
 
 
 def test_every_page_groups_its_rows_under_titles(qapp) -> None:
@@ -67,16 +65,11 @@ def test_every_page_groups_its_rows_under_titles(qapp) -> None:
         "Model",
         "Local models",
         "Sampling",
-        "Session budget",
         "Approval policy",
     ):
         assert expected in titles, expected
     headings = workspace.findChildren(QLabel, "settingsGroupTitle")
     assert len(headings) == len(workspace._groups)
-    budget_row = workspace.findChild(QWidget, "settingsBudgetRow")
-    assert budget_row is not None
-    assert workspace.budget_enabled.parent() is budget_row
-    assert workspace.session_budget.parent() is budget_row
 
 
 def test_search_hides_group_titles_without_matches(qapp) -> None:

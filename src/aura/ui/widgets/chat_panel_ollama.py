@@ -187,7 +187,7 @@ class ChatPanelOllamaMixin:
         self._kilo_ollama_probe_payload = None
         if payload is None:
             return
-        text, status, display_title, deferred = payload
+        text, status, display_title = payload
         shown_title = (display_title or text).strip()
         if isinstance(result, Exception):
             timed_out = isinstance(result, TimeoutError) or "timed out" in str(result).lower()
@@ -224,7 +224,7 @@ class ChatPanelOllamaMixin:
             self.input.setPlainText(shown_title)
             self.send_btn.setEnabled(True)
             return
-        self._start_kilo_task(text, status, display_title=display_title, deferred=deferred)
+        self._start_kilo_task(text, status, display_title=display_title)
 
     @staticmethod
     def _kilo_config_fingerprint(root: Path) -> tuple:

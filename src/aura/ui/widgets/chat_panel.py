@@ -552,8 +552,8 @@ class ChatPanel(
         if prompt:
             self.send_btn.setEnabled(True)
             if isinstance(prompt, tuple):
-                payload, raw, deferred = prompt
-                self._start_kilo_task(payload, status, display_title=raw, deferred=deferred)
+                payload, raw = prompt
+                self._start_kilo_task(payload, status, display_title=raw)
             else:
                 self._start_kilo_task(prompt, status)
         elif status.available:
@@ -984,7 +984,6 @@ class ChatPanel(
         text: str,
         *,
         full_prompt: str | None = None,
-        deferred: object | None = None,
     ) -> None:
         payload = full_prompt if full_prompt is not None else text
         status = self._kilo_discovery_status
@@ -993,19 +992,17 @@ class ChatPanel(
                 # Kilo discovery is still running with one prompt already
                 # waiting on it. Queue this one instead of dropping it: the
                 # existing queue runs it after the current turn finishes.
-                self._kilo_queue.append(
-                    {"text": text, "full_prompt": payload, "deferred": deferred}
-                )
+                self._kilo_queue.append({"text": text, "full_prompt": payload})
                 self._update_queue_label()
                 self.input.clear()
                 self._set_status("Queued")
                 return
-            self._kilo_pending_prompt = (payload, text, deferred)
+            self._kilo_pending_prompt = (payload, text)
             self.input.clear()
             self.send_btn.setEnabled(False)
             self._start_kilo_discovery()
             return
-        self._start_kilo_task(payload, status, display_title=text, deferred=deferred)
+        self._start_kilo_task(payload, status, display_title=text)
 
     @Slot(str)
     def _on_kilo_line(self, line: str) -> None:
@@ -1932,28 +1929,6 @@ class ChatPanel(
             self.input.clear()
             self._set_status("Kilo CLI is the active agent")
             return True
-        if cmd in {"/code", "/plan", "/ask", "/debug"}:
-            label = cmd[1:].capitalize()
-            self._set_mode_label(label)
-            if arg:
-                self.input.setPlainText(arg)
-                return False
-            self.input.clear()
-            self._set_status(f"Mode: {label}")
-            return True
-        if cmd == "/review":
-            self._set_mode_label("Review")
-            self.context_requested.emit("git_diff")
-            self.input.setPlainText(arg or "Review the current uncommitted Git diff by severity.")
-            return False
-        if cmd == "/diff":
-            self.input.clear()
-            self.context_requested.emit("git_diff")
-            return True
-        if cmd == "/context":
-            self.input.clear()
-            self.context_requested.emit("workspace")
-            return True
         if cmd in {"/new", "/clear"}:
             self.input.clear()
             self.clear_chat()
@@ -1995,8 +1970,8 @@ class ChatPanel(
             self.input.clear()
             self._add_bubble(
                 "System",
-                "Slash commands: /kilo, /code, /plan, /ask, /debug, /review, /diff, "
-                "/context, /steer, /undo, /stop, /export, /new, /fork, /clear. "
+                "Slash commands: /kilo, /new, /fork, /steer, /undo, /stop, /export, "
+                "/clear, /help. "
                 "Type / in the composer for autocomplete. "
                 "Use /steer <correction> to interrupt and redirect a running agent.",
                 kind="tool",
@@ -2079,9 +2054,7 @@ class ChatPanel(
             or self._kilo_pending_prompt
         ):
             # Queue the message; it will run after the current task finishes.
-            self._kilo_queue.append(
-                {"text": raw_text, "full_prompt": full_prompt, "deferred": None}
-            )
+            self._kilo_queue.append({"text": raw_text, "full_prompt": full_prompt})
             self._update_queue_label()
             self.input.clear()
             self._set_status("Queued")
@@ -2092,9 +2065,8 @@ class ChatPanel(
         self,
         raw_text: str,
         full_prompt: str,
-        deferred: object | None = None,
     ) -> None:
-        self._send_kilo(raw_text, full_prompt=full_prompt, deferred=deferred)
+        self._send_kilo(raw_text, full_prompt=full_prompt)
 
     @property
     def session(self) -> SimpleNamespace:

@@ -257,7 +257,7 @@ def test_switch_during_active_prompt_prevents_cross_workspace_delivery(
     # be composed only from workspace B state.
     routed: list[tuple[str, str]] = []
     monkeypatch.setattr(
-        panel, "_route_prompt", lambda raw, full, deferred=None: routed.append((raw, full))
+        panel, "_route_prompt", lambda raw, full: routed.append((raw, full))
     )
     panel.input.setPlainText("what changed in this project?")
     panel.send_message()

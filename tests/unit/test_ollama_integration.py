@@ -134,23 +134,6 @@ def test_adopt_running_service_records_observed_not_owned(tmp_path: Path, monkey
     assert rec["external"] is True
     assert rec["api_reachable"] is True
 
-def test_smoke_test_uses_generate_endpoint(tmp_path: Path, monkeypatch) -> None:
-    mgr = OllamaRuntimeManager(state_path=tmp_path / "ollama.json")
-    seen = {}
-
-    def fake_post(path, payload):
-        seen["path"] = path
-        seen["payload"] = payload
-        return {"response": "OK", "done": True}
-
-    monkeypatch.setattr(mgr, "_post_json", fake_post)
-    res = mgr.smoke_test("qwen2.5-coder:7b")
-    assert seen["path"] == "/api/generate"
-    assert seen["payload"]["model"] == "qwen2.5-coder:7b"
-    assert seen["payload"]["stream"] is False
-    assert res["response"] == "OK"
-
-
 def test_stop_without_confirmation_is_refused(tmp_path: Path, monkeypatch) -> None:
     mgr = OllamaRuntimeManager(state_path=tmp_path / "ollama.json")
     mgr._save_state({"pid": os.getpid(), "owned_by_kali": True, "base_url": "http://127.0.0.1:11434"})

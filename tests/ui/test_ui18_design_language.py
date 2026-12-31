@@ -370,57 +370,6 @@ def test_history_filter_buttons_stay_compact(qapp) -> None:
 
 
 
-def test_agent_quick_start_labels_fit_their_tiles(qapp, app_state) -> None:
-    from aura.ui.main_window import MainWindow
-    from aura.ui.qt import QFont, QFontMetrics
-    from aura.ui.widgets.starter_tile import StarterTile
-
-    win = MainWindow(app_state)
-    win.resize(1440, 900)
-    win.show()
-    qapp.processEvents()
-    try:
-        tiles = win.chat_panel.findChildren(StarterTile)
-        assert len(tiles) == 6
-        font = QFont(tiles[0].font())
-        font.setPixelSize(13)
-        font.setWeight(QFont.Weight.DemiBold)
-        metrics = QFontMetrics(font)
-        for tile in tiles:
-            available = tile.width() - 55 - 28
-            assert available > 24
-            assert metrics.horizontalAdvance(tile.text()) <= available, tile.text()
-    finally:
-        win.close()
-
-
-def test_agent_quick_start_grid_reflows_when_the_dock_is_narrow(qapp, app_state) -> None:
-    from aura.ui.main_window import MainWindow
-    from aura.ui.widgets.starter_tile import StarterTile
-
-    win = MainWindow(app_state)
-    win.resize(1440, 900)
-    win.show()
-    qapp.processEvents()
-    # Let the deferred shell-size pass finish before exercising a manual dock width.
-    qapp.processEvents()
-    try:
-        panel = win.chat_panel
-        tiles = panel.findChildren(StarterTile)
-        assert len(tiles) == 6
-        panel._reflow_starter_grid(340)
-        qapp.processEvents()
-        lefts = {tile.mapTo(panel, tile.rect().topLeft()).x() for tile in tiles}
-        assert len(lefts) == 1
-        assert panel.empty_card.minimumSizeHint().width() <= 340
-        panel._reflow_starter_grid(520)
-        qapp.processEvents()
-        lefts = {tile.mapTo(panel, tile.rect().topLeft()).x() for tile in tiles}
-        assert len(lefts) == 2
-    finally:
-        win.close()
-
-
 def test_sidebar_views_keep_a_compact_minimum_width(qapp) -> None:
     from aura.ui.widgets.run_debug_panel import RunDebugPanel
     from aura.ui.widgets.search_panel import SearchPanel

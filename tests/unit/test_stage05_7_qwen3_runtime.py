@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-from aura.ai.agent_response import inspect_assistant_response
 from aura.ai.thinking_control import (
     UnsupportedThinkingOption,
     normalize_thinking_option,
@@ -236,8 +235,6 @@ def test_genuine_tool_call_lifecycle_counts_and_timing() -> None:
 def test_assistant_text_json_is_never_a_tool_event() -> None:
     client, _transport = _client()
     raw_json = '{"name": "read", "arguments": {"path": "README.md"}}'
-    issues = inspect_assistant_response(raw_json)
-    assert issues and issues[0].kind == "malformed_tool_call"
     events = client._map_update(
         "s1",
         {

@@ -43,15 +43,15 @@ def test_composer_popups_use_compact_row_slabs(qapp, app_state) -> None:
 def test_popup_filters_and_executes_command(qapp, app_state, tmp_path: Path) -> None:
     panel = ChatPanel(app_state)
 
-    panel.input.setPlainText("/co")
+    panel.input.setPlainText("/k")
     assert panel.input._slash_popup.isVisible()
-    assert panel.input._slash_popup.count() == 2
+    assert panel.input._slash_popup.count() == 1
     item = panel.input._slash_popup.item(0)
-    assert str(item.data(Qt.ItemDataRole.UserRole)) == "/code"
+    assert str(item.data(Qt.ItemDataRole.UserRole)) == "/kilo"
 
     panel.input._accept_slash_item(item)
     assert not panel.input._slash_popup.isVisible()
-    assert _mode_of(panel).lower() == "code"
+    assert "Kilo" in panel.status_label.text()
 
 
 def test_popup_hides_for_plain_text_and_unknown_token(qapp, app_state, tmp_path: Path) -> None:
@@ -114,6 +114,7 @@ def test_mention_files_scan_skips_ignored_dirs(qapp, app_state, tmp_path: Path) 
 
 def test_command_table_matches_web() -> None:
     cmds = [c for c, _ in SLASH_COMMANDS]
-    for expected in ("/kilo", "/code", "/plan", "/ask", "/debug",
-                     "/review", "/diff", "/context", "/new", "/fork", "/clear", "/help"):
+    for expected in ("/kilo", "/new", "/fork", "/stop", "/steer", "/undo", "/export", "/clear", "/help"):
         assert expected in cmds
+    for removed in ("/code", "/plan", "/ask", "/debug", "/review", "/diff", "/context"):
+        assert removed not in cmds

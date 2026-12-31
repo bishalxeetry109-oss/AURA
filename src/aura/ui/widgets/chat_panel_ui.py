@@ -14,7 +14,6 @@ from aura.ui.qt import (
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -57,17 +56,9 @@ from aura.ui.widgets.diff_view import DiffView
 from aura.ui.widgets.file_icons import ui_icon
 from aura.ui.widgets.living_chrome import ChromePointerLight
 from aura.ui.widgets.send_orb import DepthSendButton
-from aura.ui.widgets.starter_tile import StarterTile
 
 SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/kilo", "Kilo CLI is the active agent backend"),
-    ("/code", "Switch to Code mode (workspace edits + verification)"),
-    ("/plan", "Switch to Plan mode (numbered file-level blueprint)"),
-    ("/ask", "Switch to Ask mode (read-only Q&A and explanations)"),
-    ("/debug", "Switch to Debug mode (root-cause trace and minimal fix)"),
-    ("/review", "Set Code Review role and audit uncommitted Git changes"),
-    ("/diff", "Attach uncommitted Git diff to prompt context"),
-    ("/context", "Open workspace context inspector"),
     ("/new", "Start a fresh chat session"),
     ("/fork", "Fork the current chat session"),
     ("/steer", "Interrupt and redirect the running agent: /steer <correction>"),
@@ -1243,7 +1234,6 @@ class ChatPanelUIMixin:
             return
         self._sync_chat_column()
         width = self.width()
-        self._reflow_starter_grid(width)
         compact = width < BREAKPOINTS["dock_compact"]
         for widget in (
             getattr(self, "strip_label", None),
@@ -1268,26 +1258,6 @@ class ChatPanelUIMixin:
         plan_toggle = getattr(self, "plan_toggle", None)
         if plan_toggle is not None:
             plan_toggle.setVisible(not compact)
-
-    def _reflow_starter_grid(self, width: int) -> None:
-        """Stack quick-start tiles in one column when the dock is narrow."""
-        grid = getattr(self, "_starter_grid", None)
-        tiles = getattr(self, "_starter_tiles", None)
-        if grid is None or not tiles:
-            return
-        columns = 2 if width >= 400 else 1
-        if getattr(self, "_starter_grid_columns", None) == columns:
-            return
-        for tile in tiles:
-            grid.removeWidget(tile)
-        for index, tile in enumerate(tiles):
-            row, column = divmod(index, columns)
-            grid.addWidget(tile, row, column)
-        grid.setColumnStretch(0, 1)
-        grid.setColumnStretch(1, 1 if columns == 2 else 0)
-        self._starter_grid_columns = columns
-        grid.invalidate()
-        grid.activate()
 
     def _sync_approval_chip(self) -> None:
         """Mirror the permission combo's current mode onto the composer chip."""
@@ -1357,43 +1327,12 @@ class ChatPanelUIMixin:
 
         self.empty_state = QLabel(
             "Describe a task and the agent will plan, edit, and verify it in your "
-            "workspace. Attach files with @ or pick a quick start."
+            "workspace. Attach files with @ or just describe the task."
         )
         self.empty_state.setObjectName("kali-text-muted")
         self.empty_state.setWordWrap(True)
         self.empty_state.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.empty_state)
-
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(10)
-        starters = [
-            ("Explain", "Explain active file", "explain_file", "file", "Active file"),
-            ("Review", "Review Git diff", "review_diff", "git_branch", "Git diff"),
-            ("Fix error", "Fix this error", "fix_error", "alert", "This error"),
-            ("Tests", "Generate tests", "generate_tests", "check", "New tests"),
-            ("Refactor", "Refactor selection", "refactor_selection", "activity", "Selection"),
-            ("Docs", "Add documentation", "add_documentation", "output", "Docstrings"),
-        ]
-        self._starter_tiles: list[StarterTile] = []
-        motion_on = motion_allowed(getattr(self, "state", None))
-        for index, (label, description, kind, icon_name, subtitle) in enumerate(starters):
-            btn = StarterTile(label, icon_name, tokens, card, description=subtitle)
-            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            btn.setToolTip(f"Start with: {description}")
-            btn.setAccessibleName(description)
-            btn.set_animated(motion_on)
-            btn.clicked.connect(lambda _=False, k=kind: self._trigger_starter(k))
-            self._starter_tiles.append(btn)
-            grid.addWidget(btn, index // 2, index % 2)
-        grid.setColumnStretch(0, 1)
-        grid.setColumnStretch(1, 1)
-        grid.setHorizontalSpacing(12)
-        grid.setVerticalSpacing(12)
-        self._starter_grid = grid
-        self._starter_grid_columns = 2
-        layout.addSpacing(4)
-        layout.addLayout(grid)
 
         self._empty_recents_widget = QWidget(card)
         recents_wrap = QVBoxLayout(self._empty_recents_widget)
@@ -1561,9 +1500,6 @@ class ChatPanelUIMixin:
         if mark is not None:
             mark.set_tokens(tokens)
             mark.set_animated(motion_on)
-        for tile in getattr(self, "_starter_tiles", []):
-            tile.set_tokens(tokens)
-            tile.set_animated(motion_on)
         hero = getattr(self, "empty_hero", None)
         if hero is not None and hasattr(hero, "set_tokens"):
             hero.set_tokens(tokens)

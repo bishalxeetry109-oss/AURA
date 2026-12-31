@@ -390,7 +390,6 @@ class MainWindow(
         self._apply_sidebar_position(cfg.sidebar.position)
         self._apply_panel_position(cfg.sidebar.panel_position)
         self._apply_activity_bar_position(getattr(cfg.sidebar, "activity_bar_position", "left"))
-        self.refresh_usage_indicator()
         self.statusBar().showMessage(f"Settings imported from {path}", 5000)
 
     def _apply_settings(self) -> None:
@@ -435,8 +434,6 @@ class MainWindow(
             cfg.terminal.font_size,
             profiles=list(getattr(cfg.terminal, "profiles", []) or []),
         )
-        if self.state.usage_tracker is not None:
-            self.state.usage_tracker.budget_usd = cfg.ai.session_budget_usd
         self.chat_panel.set_permission_mode(cfg.approval.mode)
         self.model_label.setText(self._model_status_text())
         title_model = getattr(self, "title_model_chip", None)
@@ -483,7 +480,6 @@ class MainWindow(
         current.editor = config.editor
         current.terminal = config.terminal
         current.ai.temperature = config.ai.temperature
-        current.ai.session_budget_usd = config.ai.session_budget_usd
         current.ai.local_only = config.ai.local_only
         current.kilo.prewarm = bool(getattr(getattr(config, "kilo", None), "prewarm", True))
         current.approval.mode = config.approval.mode
@@ -493,7 +489,6 @@ class MainWindow(
         self._apply_sidebar_position(current.sidebar.position)
         self._apply_panel_position(current.sidebar.panel_position)
         self._apply_activity_bar_position(getattr(current.sidebar, "activity_bar_position", "left"))
-        self.refresh_usage_indicator()
         try:
             self.chat_panel.refresh_runtime_state()
         except Exception as exc:

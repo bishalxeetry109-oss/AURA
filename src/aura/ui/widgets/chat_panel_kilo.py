@@ -46,66 +46,6 @@ def _detach_running_worker(worker: object) -> None:
         _DETACHED_WORKERS.discard(worker)
 
 class ChatPanelKiloMixin:
-    def _trigger_starter(self, kind: str) -> None:
-        prompts = {
-            "explain_file": (
-                "active_file", "Explain how the attached file works, its key abstractions, and any edge cases."
-            ),
-            "review_diff": (
-                "git_diff", "Review the current uncommitted Git diff for bugs, regressions, and missing tests."
-            ),
-            "run_tests": (
-                "workspace", "Inspect the project structure, run the relevant test suite, and diagnose any failures."
-            ),
-            "refactor_docs": ("active_file", "Suggest clean refactors and add clear docstrings for the attached file."),
-            "explain_selection": (
-                "editor_context",
-                "Explain the selected code in detail. Cover its purpose, control flow, "
-                "inputs, outputs, side effects, and assumptions.",
-            ),
-            "refactor_selection": (
-                "editor_context",
-                "Refactor the selected code for clarity, safety, and maintainability without "
-                "changing its public behavior. Show the replacement.",
-            ),
-            "fix_error": (
-                "diagnostics",
-                "Diagnose the current editor diagnostics using the attached surrounding "
-                "code, then propose a minimal fix.",
-            ),
-            "generate_tests": (
-                "editor_context",
-                "Generate focused unit tests for the attached editor context using the "
-                "project's test framework.",
-            ),
-            "review_current_file": (
-                "editor_context",
-                "Review the current file for correctness bugs, edge cases, security issues, "
-                "and maintainability problems. Reference concrete lines.",
-            ),
-            "add_documentation": (
-                "editor_context",
-                "Add clear docstrings and documentation for the attached editor context "
-                "without changing runtime behavior.",
-            ),
-            "optimize_function": (
-                "editor_context",
-                "Optimize the current function for performance and allocation pressure "
-                "while preserving behavior.",
-            ),
-            "propose_fix": (
-                "editor_context",
-                "Investigate the attached editor context and propose a corrected version "
-                "with file/line references and suggested tests. Do not modify files; "
-                "return the proposal for review only.",
-            ),
-        }
-        ctx_kind, text = prompts.get(kind, ("", ""))
-        if ctx_kind:
-            self.context_requested.emit(ctx_kind)
-        if text:
-            self.input.setPlainText(text)
-            self.input.setFocus()
     @Slot(int)
     def _on_runtime_model_changed(self, index: int) -> None:
         if index < 0:

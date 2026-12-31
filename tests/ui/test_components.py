@@ -160,14 +160,12 @@ def test_settings_workspace_collects_only_active_preferences(qapp):
     workspace.editor_font_size.setValue(13)
     workspace.terminal_shell.setText("local-shell")
     workspace.temperature.setValue(0.7)
-    workspace.budget_enabled.setChecked(False)
     workspace.permission_mode.setCurrentIndex(workspace.permission_mode.findData("supervised"))
 
     updated = workspace.updated_config()
     assert updated.editor.font_size == 13
     assert updated.terminal.shell == "local-shell"
     assert updated.ai.temperature == 0.7
-    assert updated.ai.session_budget_usd is None
     assert updated.approval.mode == "supervised"
     workspace.close()
 

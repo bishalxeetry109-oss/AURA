@@ -20,7 +20,7 @@ def test_missing_ollama_model_reports_missing(
     started: list[tuple] = []
     monkeypatch.setattr(panel, "_start_kilo_task", lambda *a, **k: started.append(a))
     status = SimpleNamespace(available=True, version="test", error="")
-    panel._kilo_ollama_probe_payload = ("hello", status, "hello", None)
+    panel._kilo_ollama_probe_payload = ("hello", status, "hello")
 
     panel._on_ollama_probe_done("missing:1b", ["qwen2.5-coder:3b"])
 

@@ -68,11 +68,7 @@ class ChatPanelKiloCompletionMixin:
         next_task = self._kilo_queue.pop(0)
         self._update_queue_label()
         self._set_status("Running queued task")
-        self._route_prompt(
-            next_task["text"],
-            next_task["full_prompt"],
-            deferred=next_task.get("deferred"),
-        )
+        self._route_prompt(next_task["text"], next_task["full_prompt"])
     def _record_kilo_error(self, message: str) -> None:
         """Best-effort audit entry for Kilo-side failures; never raises."""
         storage = self.state.storage
@@ -250,7 +246,6 @@ class ChatPanelKiloCompletionMixin:
             if not worker.wait(6000):
                 if worker.client is not None:
                     worker.client.shutdown()
-                self._kilo.cancel_current()
                 worker.wait(2000)
         connect_worker = self._kilo_connect_worker
         if connect_worker is not None and connect_worker.isRunning():

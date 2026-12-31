@@ -42,7 +42,6 @@ def _write_request(path: str, body: str = "hello") -> PermissionRequest:
 
 def _worker(client: _FakeClient, cwd: str, mode: str = "") -> KiloWorker:
     return KiloWorker(
-        None,  # type: ignore[arg-type] - cli unused on the permission path
         client,  # type: ignore[arg-type]
         "",
         "",

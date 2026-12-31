@@ -3,12 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from aura.core.editor_context import (
-    CHAT_ACTIONS,
-    build_chat_context,
-    build_workspace_edit_prompt,
-)
-from aura.ui.qt import QInputDialog, QMessageBox
+from aura.ui.qt import QMessageBox
 
 
 class MainWindowAIActionsMixin:
@@ -54,107 +49,6 @@ class MainWindowAIActionsMixin:
             auto_send=True,
         )
         self.statusBar().showMessage("Sent diagnostics for AI fix", 3000)
-
-    def _on_editor_ai_action(self, action: str, file_path: str, code: str) -> None:
-        if action == "multi_file":
-            self._start_multi_file_edit()
-            return
-        if action == "diagnostics":
-            diagnostics = self._lsp_diagnostics_text() or ""
-            if not diagnostics.strip():
-                self.statusBar().showMessage("No diagnostics for the active file", 2500)
-                return
-            self._select_workspace("agent")
-            name = Path(file_path).name if file_path else "Active file"
-            self.chat_panel.attach_context(f"Diagnostics — {name}", diagnostics[:20000])
-            self.chat_panel.set_prefilled_prompt(
-                f"Explain the diagnostics in {name} and suggest a safe, read-only correction plan.",
-                auto_send=False,
-            )
-            self.chat_panel.input.setFocus()
-            return
-        self._select_workspace("agent")
-        editor, context = self._current_editor_context()
-        if context is None and file_path:
-            label = Path(file_path).name if file_path else "Selection"
-            self.chat_panel.attach_context(f"{label} ({action})", code[:16000])
-            self.chat_panel.set_prefilled_prompt(self._editor_action_prompt(action, label), auto_send=False)
-            self.chat_panel.input.setFocus()
-            return
-        if context is not None:
-            label = Path(context.path).name if context.path else "Selection"
-            self.chat_panel.attach_context(f"{label} ({action})", build_chat_context(context)[:20000])
-            if not context.path and code:
-                self.chat_panel.attach_context("Selection", code[:16000])
-        else:
-            label = Path(file_path).name if file_path else "Selection"
-            self.chat_panel.attach_context(f"{label} ({action})", code[:16000])
-        action_map = {
-            "explain": "explain_selection",
-            "review": "review_current_file",
-            "refactor": "refactor_selection",
-            "docs": "add_documentation",
-            "fix": "fix_error",
-            "tests": "generate_tests",
-            "optimize": "optimize_function",
-            "apply": "propose_fix",
-        }
-        canonical = action_map.get(action, action)
-        if canonical in CHAT_ACTIONS:
-            _, prompt = CHAT_ACTIONS[canonical]
-        else:
-            prompt = self._editor_action_prompt(action, label)
-        self.chat_panel.set_prefilled_prompt(prompt, auto_send=False)
-        self.chat_panel.input.setFocus()
-
-    def _start_multi_file_edit(self) -> None:
-        editor, context = self._current_editor_context()
-        if editor is None or context is None:
-            self.statusBar().showMessage("Open a file in the editor first", 3000)
-            return
-        if self.coordinator.has_active_kilo_task():
-            self.statusBar().showMessage("Kilo is busy with another task; wait or cancel it first", 5000)
-            return
-        instruction, ok = QInputDialog.getText(
-            self,
-            "Multi-file edit with Kilo",
-            "Describe the change to apply across the workspace:",
-        )
-        if not ok or not instruction.strip():
-            return
-        prompt = build_workspace_edit_prompt(instruction, context)
-        self._select_workspace("agent")
-        self.chat_panel.attach_context(
-            f"Editor context: {Path(context.path).name if context.path else 'Untitled'}",
-            build_chat_context(context)[:20000],
-        )
-        self.chat_panel.set_prefilled_prompt(prompt, auto_send=True)
-        self.statusBar().showMessage("Sent multi-file edit request to Kilo", 3000)
-
-    @staticmethod
-    def _editor_action_prompt(action: str, label: str) -> str:
-        prompts = {
-            "explain": f"Explain how `{label}` works, including key control flow, inputs, and side effects.",
-            "review": f"Review `{label}` for bugs, edge cases, security issues, and maintainability improvements.",
-            "refactor": f"Propose a clean, safer refactor for `{label}` without changing its public behavior.",
-            "docs": f"Generate clear docstrings and inline documentation for `{label}`.",
-            "fix": f"Fix the current error in `{label}` using the attached diagnostics.",
-            "tests": f"Generate focused unit tests for `{label}`.",
-            "optimize": f"Optimize `{label}` without changing behavior.",
-            "multi_file": "Apply the requested multi-file edit for the workspace.",
-        }
-        return prompts.get(action, f"Analyze `{label}`:")
-
-    def _trigger_editor_action(self, action: str) -> None:
-        editor = self._active_editor()
-        if editor is None:
-            self.statusBar().showMessage("Open a file in the editor first", 3000)
-            return
-        code = editor.selected_or_all_text()
-        if not code.strip():
-            self.statusBar().showMessage("Current file is empty", 3000)
-            return
-        self._on_editor_ai_action(action, str(editor.path or ""), code)
 
     def _on_agent_activity(self, phase: str, title: str, detail: str) -> None:
         if phase == "start":

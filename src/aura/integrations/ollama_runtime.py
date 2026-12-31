@@ -521,13 +521,6 @@ class OllamaRuntimeManager:
             payload["options"] = {"num_ctx": num_ctx}
         return self._post_json("/api/generate", payload)
 
-    def smoke_test(self, name: str, *, prompt: str = "Reply with the word OK only.") -> dict[str, Any]:
-        """Run a minimal local generation. This may load the model into memory."""
-        return self._post_json(
-            "/api/generate",
-            {"model": name, "prompt": prompt, "stream": False, "options": {"num_predict": 16}},
-        )
-
     def format_running_models(running_models: list[dict[str, Any]]) -> str:
         """Format /api/ps entries with RAM/VRAM usage and expiry info."""
         if not running_models:

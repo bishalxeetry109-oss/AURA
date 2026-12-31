@@ -111,7 +111,6 @@ class KiloWorker(QObject):
 
     def __init__(
         self,
-        cli: KiloCLI,
         client: KiloACPClient | None,
         prompt: str,
         model: str,
@@ -123,9 +122,6 @@ class KiloWorker(QObject):
         approval_mode: str = "",
         approval_auto_tools: tuple[str, ...] = (),
         approval_deny_patterns: tuple[str, ...] | None = None,
-        legacy: bool = False,
-        deferred: object | None = None,
-        raw_prompt: str = "",
         event_sink: Callable[[ACPEvent], None] | None = None,
         coordinator: object | None = None,
         task_id: str = "",
@@ -133,7 +129,6 @@ class KiloWorker(QObject):
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
-        self.cli = cli
         self.client = client
         self.coordinator = coordinator
         self.task_id = task_id
@@ -149,9 +144,6 @@ class KiloWorker(QObject):
         self.approval_mode = approval_mode
         self.approval_auto_tools = tuple(approval_auto_tools or ())
         self.approval_deny_patterns = list(approval_deny_patterns) if approval_deny_patterns else None
-        self.legacy = legacy
-        self.deferred = deferred
-        self.raw_prompt = raw_prompt or prompt
         self.event_sink = event_sink
         self._cancelled = False
         self._thread: threading.Thread | None = None
@@ -206,9 +198,7 @@ class KiloWorker(QObject):
                 self.coordinator.set_task_state(self.task_id, "cancelling")
             except Exception:
                 pass
-        if self.legacy:
-            self.cli.cancel_current()
-        elif self.client is not None:
+        if self.client is not None:
             self.client.cancel_prompt()
 
     def resolve_permission(self, request_id: int | str, option_id: str | None) -> None:
@@ -343,19 +333,6 @@ class KiloWorker(QObject):
             # Baseline + pre-change checkpoint overlap the ACP handshake below;
             # they are joined before any prompt is dispatched.
             self._start_baseline_prepare()
-            if self.legacy:
-                self._wait_for_baseline()
-                code = self.cli.run_stream(
-                    self.prompt,
-                    model=self.model,
-                    cwd=self.cwd or None,
-                    auto_approve=self.auto_approve,
-                    on_line=self.line.emit,
-                    cancelled=lambda: self._cancelled,
-                )
-                task_outcome = "cancelled" if self._cancelled else "completed"
-                self.finished_ok.emit(code, "", f"legacy CLI exit code {code}")
-                return
             client = self.client or KiloACPClient()
             self.client = client
             client.on_event = self.event_sink or self._forward_event
@@ -453,11 +430,6 @@ class KiloWorker(QObject):
                 task_outcome = "cancelled"
                 self.finished_ok.emit(1, active_session_id, "cancelled")
                 return
-            if self.deferred is not None:
-                # Enhancement overlapped with the session setup above; swap the
-                # raw prompt tail for the rewrite before dispatching (bounded
-                # wait, falls back to the raw prompt on timeout/failure).
-                self.prompt = self.deferred.apply_to(self.prompt, self.raw_prompt)
             self._set_phase("preparing_context")
             self.prompt_started.emit()
             self._set_phase("waiting_for_first_response")

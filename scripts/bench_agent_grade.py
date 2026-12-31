@@ -37,6 +37,7 @@ from aura.integrations.kilo_acp import (  # noqa: E402
     ToolCallStart,
     ToolFailure,
     UsageUpdate,
+    send_prompt_with_policy,
 )
 from bench_agent_latency import _model_config  # noqa: E402
 
@@ -194,7 +195,7 @@ def _make_workspace(model: str, base_url: str, task: dict[str, Any]) -> Path:
     config_dir.mkdir(parents=True, exist_ok=True)
     config = _model_config(model, base_url)
     template = _active_project_config()
-    for key in ("permission", "tool_output"):
+    for key in ("permission", "tool_output", "agent"):
         if isinstance(template.get(key), dict):
             config[key] = template[key]
     (config_dir / "kilo.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
@@ -242,13 +243,67 @@ def _grade(ws: Path, check: str) -> tuple[bool, str]:
     return False, detail[-400:]
 
 
+def _warm_prefix(client: KiloACPClient, ws: Path, model: str, mode: str) -> None:
+    """Populate Ollama's KV prefix cache with Kilo's system prompt and tools.
+
+    Mirrors the app's warm path: a throwaway ACP session (permissions denied,
+    events muted) sends a one-word prompt through the same model/mode so the
+    following graded turn reuses the cached prefix instead of paying the full
+    multi-thousand-token prefill.
+    """
+    previous_event = client.on_event
+    previous_permission = client.on_permission
+
+    def deny(request: PermissionRequest) -> None:
+        try:
+            client.resolve_permission(request.request_id, None)
+        except Exception:
+            pass
+
+    session_id = ""
+    client.on_event = None
+    client.on_permission = deny
+    try:
+        session = client.create_session(str(ws))
+        if not isinstance(session, dict):
+            return
+        session_id = str(session.get("sessionId") or session.get("id") or "")
+        if not session_id:
+            return
+        client.set_model(session_id, model)
+        if mode:
+            try:
+                client.set_mode(session_id, mode)
+            except Exception:
+                pass
+        send_prompt_with_policy(
+            client,
+            session_id,
+            "Reply with exactly: OK",
+            policy=PromptTimeoutPolicy.local_agent(),
+        )
+    except Exception:
+        pass
+    finally:
+        client.on_event = previous_event
+        client.on_permission = previous_permission
+        if session_id:
+            try:
+                client.close_session(session_id)
+            except Exception:
+                pass
+
+
 def _run_task(
     client: KiloACPClient,
     ws: Path,
     model: str,
     task: dict[str, Any],
     mode: str = "code",
+    warm: bool = True,
 ) -> dict[str, Any]:
+    if warm:
+        _warm_prefix(client, ws, model, mode)
     session = client.create_session(str(ws))
     session_id = str(session.get("sessionId") or session.get("id") or "")
     if not session_id:
@@ -364,6 +419,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help="Ollama OpenAI-compatible base URL")
     parser.add_argument("--task", action="append", dest="tasks", help="Run only this graded task")
     parser.add_argument("--mode", default="code", help="Kilo mode: code (tool edits) or ask (text answers)")
+    parser.add_argument(
+        "--no-warm",
+        action="store_true",
+        help="Skip the prefix-cache warm (measures the cold prefill instead of the app path)",
+    )
     parser.add_argument("--json-out", default="", help="Write the full JSON report to this file")
     args = parser.parse_args(argv)
 
@@ -379,14 +439,14 @@ def main(argv: list[str] | None = None) -> int:
             _reset_workspace(ws, task)
             client = KiloACPClient(
                 binary="kilo",
-                startup_timeout=60.0,
+                startup_timeout=180.0,
                 request_timeout=180.0,
                 prompt_timeout=1200.0,
             )
             try:
                 client.connect(str(ws))
                 client.initialize()
-                entry = _run_task(client, ws, model, task, mode=args.mode)
+                entry = _run_task(client, ws, model, task, mode=args.mode, warm=not args.no_warm)
             except Exception as exc:  # noqa: BLE001
                 entry = {
                     "task": task["name"],

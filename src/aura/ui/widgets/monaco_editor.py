@@ -185,7 +185,6 @@ class MonacoEditorWidget(QWidget):
     selection_changed = Signal(dict)
     save_requested = Signal(str)
     save_as_requested = Signal()
-    inline_edit_requested = Signal(str, str)  # instruction/action, selected code
     action_requested = Signal(str, str)
     apply_edits_requested = Signal(str, list)
     failed = Signal(str)
@@ -368,10 +367,6 @@ class MonacoEditorWidget(QWidget):
             self.save_requested.emit(self._text)
         elif action == "saveAs":
             self.save_as_requested.emit()
-        elif action == "inlineEdit":
-            self.inline_edit_requested.emit("inlineEdit", str(self._selection.get("text") or ""))
-        elif action == "explain":
-            self.inline_edit_requested.emit("explain", str(self._selection.get("text") or self._text))
         else:
             self.action_requested.emit(action, json.dumps(data))
 

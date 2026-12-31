@@ -14,34 +14,11 @@ from aura.ui.theme.tokens import apply_app_font
 from aura.ui.widgets.chat_cards import _MessageBubble, _ToolCard
 from aura.ui.widgets.chat_panel import ChatPanel
 from aura.ui.widgets.flow_layout import FlowLayout
-from aura.ui.widgets.starter_tile import StarterTile
 
 
 def test_app_font_uses_the_bundled_ui_face(qapp) -> None:
     assert apply_app_font(qapp) is True
     assert qapp.font().family() == "Plus Jakarta Sans"
-
-
-def test_starter_tiles_carry_descriptions(qapp) -> None:
-    tile = StarterTile("Explain", "file", description="Active file")
-    assert tile.height() == 68
-    assert tile.description() == "Active file"
-    assert "Active file" in tile.toolTip()
-    tile.close()
-
-
-def test_agent_empty_state_tiles_have_short_descriptions(qapp, app_state) -> None:
-    panel = ChatPanel(app_state)
-    panel.show()
-    qapp.processEvents()
-    try:
-        tiles = panel.findChildren(StarterTile)
-        assert len(tiles) == 6
-        assert all(tile.description() for tile in tiles)
-        # Descriptions must fit the two-column compact dock without eliding.
-        assert max(len(tile.description()) for tile in tiles) <= 12
-    finally:
-        panel.close()
 
 
 def test_composer_focus_ring_is_wired_to_the_frame(qapp, app_state) -> None:

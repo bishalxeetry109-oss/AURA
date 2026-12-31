@@ -74,7 +74,6 @@ def _run_worker(monkeypatch, client: _FakeClient, *, mode: str) -> KiloWorker:
 
     monkeypatch.setattr(chat_workers, "send_prompt_with_policy", fake_prompt)
     worker = KiloWorker(
-        None,  # type: ignore[arg-type] - CLI unused on the ACP path
         client,  # type: ignore[arg-type]
         "do the thing",
         "kilo/test-model",

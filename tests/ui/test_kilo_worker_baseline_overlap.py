@@ -62,7 +62,6 @@ def test_worker_overlaps_baseline_with_acp_setup(qapp, monkeypatch) -> None:
         order.append("baseline-end")
 
     worker = KiloWorker(
-        None,  # type: ignore[arg-type] - CLI unused on the ACP path
         client,  # type: ignore[arg-type]
         "hi",
         "kilo/test-model",
@@ -85,7 +84,6 @@ def test_worker_fails_when_baseline_preparation_raises(qapp, monkeypatch) -> Non
         raise RuntimeError("checkpoint failed")
 
     worker = KiloWorker(
-        None,  # type: ignore[arg-type]
         client,  # type: ignore[arg-type]
         "hi",
         "kilo/test-model",
@@ -109,7 +107,6 @@ def test_worker_skips_baseline_when_cancelled_before_run(qapp, monkeypatch) -> N
         called.set()
 
     worker = KiloWorker(
-        None,  # type: ignore[arg-type]
         client,  # type: ignore[arg-type]
         "hi",
         "kilo/test-model",

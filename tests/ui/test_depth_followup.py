@@ -15,7 +15,6 @@ from aura.ui.theme.tokens import tokens_for
 from aura.ui.widgets.editor_tabs import EditorTabs, _DepthRim
 from aura.ui.widgets.premium_pages import AuroraEmblem, DepthButton, GradientTextLabel
 from aura.ui.widgets.project_explorer import ProjectExplorer
-from aura.ui.widgets.starter_tile import StarterTile
 
 
 def test_volumetric_materials_cover_every_theme() -> None:
@@ -72,23 +71,6 @@ def test_editor_group_breath_respects_motion(qapp) -> None:
     assert tabs._depth_rim._breath is False
     assert tabs._depth_rim.isHidden()
     tabs.close()
-
-
-def test_starter_tile_tilts_under_pointer(qapp) -> None:
-    tile = StarterTile("Explain file", "file", tokens_for("aurora"))
-    tile.resize(248, 62)
-    tile.show()
-    qapp.processEvents()
-    idle = tile.grab().toImage()
-    tile._hover = 1.0
-    tile._tilt = (1.0, -1.0)
-    tile.update()
-    qapp.processEvents()
-    tilted = tile.grab().toImage()
-    assert idle != tilted
-    tile.set_animated(False)
-    assert tile._tilt == (0.0, 0.0)
-    tile.close()
 
 
 def test_explorer_empty_state_uses_3d_emblem_and_gradient_title(qapp) -> None:

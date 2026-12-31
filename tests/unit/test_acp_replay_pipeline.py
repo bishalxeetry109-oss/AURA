@@ -7,7 +7,6 @@ import queue
 from pathlib import Path
 from typing import Any
 
-from aura.ai.agent_response import inspect_assistant_response
 from aura.core.change_proposals import ChangeProposalService
 from aura.core.change_sets import ChangeSetService
 from aura.core.kilo_change_proposals import create_change_set_from_response
@@ -196,9 +195,6 @@ def test_replay_turn_maps_events_response_and_change_set(monkeypatch, tmp_path: 
             event.text for event in events if isinstance(event, AgentMessageDelta)
         )
         assert json.loads(response_text)["type"] == "kali_change_proposal"
-
-        issues = inspect_assistant_response(response_text)
-        assert issues == []
 
         proposal_service = ChangeProposalService(
             coordinator=AgentCoordinator(), application_root=tmp_path / "app-data"

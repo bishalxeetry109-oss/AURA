@@ -21,7 +21,6 @@ from aura.integrations.kilo_acp import (
     ToolCallComplete,
     ToolCallStart,
 )
-from aura.integrations.kilo_cli import KiloCLI
 from aura.storage.db import KiloSessionRecord, SessionRecord, Storage
 from aura.ui.dialogs.history_dialog import HistoryDialog, session_title
 from aura.ui.qt import QTimer
@@ -163,7 +162,6 @@ def test_kilo_worker_keeps_qt_event_loop_responsive(qapp) -> None:
             )
 
     worker = KiloWorker(
-        cli=KiloCLI(),
         client=_Client(),
         prompt="hello",
         model="model",

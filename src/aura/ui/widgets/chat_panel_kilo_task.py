@@ -11,7 +11,7 @@ from pathlib import Path
 from aura.integrations.kilo_acp import KiloACPClient
 from aura.integrations.kilo_cli import KiloStatus
 from aura.storage.db import TaskRecord
-from aura.ui.qt import QFileDialog, QMessageBox
+from aura.ui.qt import QFileDialog
 from aura.ui.theme.tokens import active_tokens
 from aura.ui.widgets.chat_panel_ui import _esc
 from aura.ui.widgets.chat_workers import KiloWorker
@@ -51,7 +51,6 @@ class ChatPanelKiloTaskMixin:
         status: KiloStatus,
         *,
         display_title: str | None = None,
-        deferred: object | None = None,
         proposal_retry: bool = False,
     ) -> None:
         if getattr(self, "_kilo_shutting_down", False):
@@ -62,7 +61,7 @@ class ChatPanelKiloTaskMixin:
             # The disposable warm turn holds the client's single prompt slot.
             # Resume this send when it finishes; its prefill is reused.
             if getattr(self, "_kilo_prefix_warm_pending", None) is None:
-                self._kilo_prefix_warm_pending = (text, status, display_title, deferred)
+                self._kilo_prefix_warm_pending = (text, status, display_title)
                 self.input.clear()
                 self.send_btn.setEnabled(False)
                 self._set_status("Warming local model...")
@@ -74,7 +73,7 @@ class ChatPanelKiloTaskMixin:
             and not getattr(self, "_kilo_send_probe_bypass", False)
             and self._needs_kilo_send_probe()
         ):
-            self._park_kilo_send_for_probe(text, status, display_title, deferred)
+            self._park_kilo_send_for_probe(text, status, display_title)
             return
         self._kilo_last_full_prompt = text
         selected_model = self._routed_kilo_model_id()
@@ -83,7 +82,7 @@ class ChatPanelKiloTaskMixin:
             if self._kilo_connect_pending is None:
                 # Handshake in flight (prewarm or an earlier connect): wait for
                 # it and resume this prompt when the client is ready.
-                self._kilo_connect_pending = (text, status, display_title, deferred)
+                self._kilo_connect_pending = (text, status, display_title)
                 self.input.clear()
                 self.send_btn.setEnabled(False)
                 self._set_agent_phase("connecting")
@@ -147,7 +146,7 @@ class ChatPanelKiloTaskMixin:
                     self._set_status("Checking Ollama models...")
                     return
                 self._kilo_ollama_probe_pending = True
-                self._kilo_ollama_probe_payload = (text, status, display_title, deferred)
+                self._kilo_ollama_probe_payload = (text, status, display_title)
                 self.input.clear()
                 self.send_btn.setEnabled(False)
                 self._set_status("Checking Ollama models...")
@@ -204,24 +203,15 @@ class ChatPanelKiloTaskMixin:
             except (OSError, sqlite3.Error):
                 project_id = ""
         self._kilo_project_id = project_id
-        use_legacy = not status.acp_supported
-        if use_legacy:
-            answer = QMessageBox.warning(
-                self,
-                "ACP is unavailable",
-                f"Kilo {status.version} does not expose ACP. Continue with the legacy text runner?\n\n"
-                "Legacy mode cannot show structured tool events or route per-action ACP permission "
-                "requests through KALI. Kilo still runs with its own process permissions.",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
+        if not status.acp_supported and not status.acp_probe_inconclusive:
+            self._set_status("Kilo ACP unavailable")
+            self._append_html(
+                f"<b>Kilo ACP</b><br><pre>{_esc(status.error or 'This Kilo CLI build does not expose ACP.')}"
+                "\nUpgrade Kilo CLI to a build with ACP support, then retry.</pre>"
             )
-            if answer != QMessageBox.StandardButton.Yes:
-                self.input.setPlainText(shown_title)
-                return
-            self._kilo_session_id = ""
-            self._kilo_session_cwd = ""
-            self._kilo_resume_selected = False
-            self.kilo_session_combo.setCurrentIndex(0)
+            self.input.setPlainText(shown_title)
+            self.send_btn.setEnabled(True)
+            return
         if self.kilo_auto_approve.isChecked() and not getattr(self, "_auto_approve_warned", False):
             self._auto_approve_warned = True
             warn_color = str(active_tokens().get("warning") or "#d8a54a")
@@ -294,12 +284,9 @@ class ChatPanelKiloTaskMixin:
         self._active_trace = None
         self._tool_cards = {}
         self._tool_terminal = set()
-        if use_legacy:
-            self._hide_streaming_indicator()
-        else:
-            # Optimistic placeholder: "Kilo is working…" row on frame 1 while
-            # the ACP session spins up, before the first event arrives.
-            self._show_streaming_indicator()
+        # Optimistic placeholder: "Kilo is working…" row on frame 1 while
+        # the ACP session spins up, before the first event arrives.
+        self._show_streaming_indicator()
         self.task_card.setVisible(True)
         self._cancel_requested = False
         self.task_title.setText(shown_title)
@@ -319,19 +306,14 @@ class ChatPanelKiloTaskMixin:
         self._kilo_replay_agent_open = False
         self._kilo_replay_user_open = False
         self._kilo_prompt_rendered = False
-        if use_legacy:
-            self._append_html(
-                f"<b>You</b><br><pre style='white-space:pre-wrap'>{_esc(shown_title)}</pre>"
-            )
-            self._kilo_prompt_rendered = True
         selected_model = self._routed_kilo_model_id()
-        interface = "Kilo CLI (legacy text)" if use_legacy else "Kilo ACP"
+        interface = "Kilo ACP"
         self._append_html(
             f"<b>{interface}</b> v{_esc(status.version)} — {_esc(self._kilo_model_id())}<br>"
         )
         self.cancel_btn.setVisible(True)
         self.cancel_btn.setEnabled(True)
-        self._set_status("Kilo CLI running..." if use_legacy else "Kilo ACP running...")
+        self._set_status("Kilo ACP running...")
         self.activity.emit("start", "Kilo task started", self._kilo_model_id())
 
         session_id = (
@@ -339,7 +321,7 @@ class ChatPanelKiloTaskMixin:
             if self._kilo_session_cwd == self._kilo_task_cwd
             else ""
         )
-        replay_history = bool(session_id and self._kilo_resume_selected and not use_legacy)
+        replay_history = bool(session_id and self._kilo_resume_selected)
         if replay_history:
             self.transcript.clear()
             self._kilo_replay_agent_open = False
@@ -375,7 +357,7 @@ class ChatPanelKiloTaskMixin:
         if not self._kilo_acp_client.initialized:
             from aura.ui.widgets.chat_workers import _KiloConnectWorker
 
-            self._kilo_connect_pending = (text, status, display_title, deferred)
+            self._kilo_connect_pending = (text, status, display_title)
             self.input.clear()
             self.send_btn.setEnabled(False)
             self._set_agent_phase("connecting")
@@ -393,7 +375,6 @@ class ChatPanelKiloTaskMixin:
             return
 
         worker = KiloWorker(
-            self._kilo,
             self._kilo_acp_client,
             text,
             selected_model,
@@ -413,9 +394,6 @@ class ChatPanelKiloTaskMixin:
             approval_deny_patterns=tuple(
                 getattr(getattr(self.state.config_service.config, "approval", None), "deny_patterns", ()) or ()
             ),
-            legacy=use_legacy,
-            deferred=deferred,
-            raw_prompt=display_title or text,
             event_sink=self._dispatch_acp_event,
             coordinator=coordinator,
             task_id=self._kilo_task_id,

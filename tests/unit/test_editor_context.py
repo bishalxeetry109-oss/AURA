@@ -6,9 +6,7 @@ from typing import Any
 from aura.core.diff_review import DiffReviewSession
 from aura.core.editor_ai_api import apply_edits_to_text
 from aura.core.editor_context import (
-    CHAT_ACTIONS,
     build_chat_context,
-    build_inline_edit_prompt,
     build_workspace_edit_prompt,
     collect_editor_context,
     edit_for_scope,
@@ -117,11 +115,6 @@ def test_edit_for_scope_and_apply_edits() -> None:
 def test_prompt_builders_and_code_response_parsing() -> None:
     editor = _FakeEditor("src/app.ts", "const x = 1;\n")
     context = collect_editor_context(editor)
-    scope = scope_text(context, "file")
-    prompt = build_inline_edit_prompt("rename x to total", context, scope, language="typescript")
-    assert "rename x to total" in prompt
-    assert "Return ONLY" in prompt
-    assert "src" not in prompt or "app.ts" in prompt
     workspace_prompt = build_workspace_edit_prompt("add feature", context, extra_context="tests")
     assert "Work directly in the open workspace" in workspace_prompt
     assert "add feature" in workspace_prompt
@@ -130,7 +123,6 @@ def test_prompt_builders_and_code_response_parsing() -> None:
     assert parse_code_response("before\n```js\nconst a = 1;\n```\nafter") == "const a = 1;"
     assert parse_code_response("plain replacement") == "plain replacement"
     assert parse_code_response("") == ""
-    assert "explain_selection" in CHAT_ACTIONS
 
 
 def test_diff_review_hunk_accept_reject_and_restore() -> None:

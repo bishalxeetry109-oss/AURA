@@ -783,18 +783,6 @@ class MainWindowPaletteMixin:
         palette.add_command("notifications", "View: Show Notifications", self._show_notifications_menu, "info")
         palette.add_command("about", "Help: About KALI", self.show_about, "info")
         palette.add_command("refresh_outline", "View: Refresh Outline", self._refresh_outline, "refresh")
-        palette.add_command(
-            "agent_review_file", "Agent: Review Active File", lambda: self._trigger_editor_action("review"), "activity"
-        )
-        palette.add_command(
-            "agent_explain_sel",
-            "Agent: Explain Selection or File",
-            lambda: self._trigger_editor_action("explain"),
-            "activity",
-        )
-        palette.add_command(
-            "agent_docs_file", "Agent: Generate Docstrings", lambda: self._trigger_editor_action("docs"), "activity"
-        )
         palette.add_command("kilo_fork", "Kilo: Fork Active Session", self.chat_panel.fork_kilo_session, "chat")
         palette.add_command("kilo_close", "Kilo: Close Active Session", self.chat_panel.close_kilo_session, "chat")
         if root:

@@ -45,7 +45,7 @@ def test_stale_cache_re_probes(qapp, app_state) -> None:
 def test_successful_probe_refreshes_cache_timestamp(qapp, app_state) -> None:
     panel = _panel(app_state)
     panel._kilo_ollama_probe_pending = True
-    panel._kilo_ollama_probe_payload = ("hello", type("S", (), {"version": "1"})(), "", None)
+    panel._kilo_ollama_probe_payload = ("hello", type("S", (), {"version": "1"})(), "")
     panel._kilo_ollama_model_names = set()
     started: list[tuple] = []
     panel._start_kilo_task = lambda *a, **k: started.append((a, k))  # type: ignore[assignment]
@@ -59,7 +59,7 @@ def test_successful_probe_refreshes_cache_timestamp(qapp, app_state) -> None:
 def test_unreachable_ollama_reports_and_restores_prompt(qapp, app_state) -> None:
     panel = _panel(app_state)
     panel._kilo_ollama_probe_pending = True
-    panel._kilo_ollama_probe_payload = ("fix the bug", type("S", (), {"version": "1"})(), "", None)
+    panel._kilo_ollama_probe_payload = ("fix the bug", type("S", (), {"version": "1"})(), "")
     panel._on_ollama_probe_done("granite4.1:3b", ConnectionError("connection refused"))
     assert "fix the bug" in panel.input.toPlainText()
     assert panel._kilo_ollama_probe_pending is False
@@ -69,7 +69,7 @@ def test_unreachable_ollama_reports_and_restores_prompt(qapp, app_state) -> None
 def test_transient_probe_timeout_retries_then_succeeds(qapp, app_state, monkeypatch) -> None:
     panel = _panel(app_state)
     panel._kilo_ollama_probe_pending = True
-    panel._kilo_ollama_probe_payload = ("hello", type("S", (), {"version": "1"})(), "", None)
+    panel._kilo_ollama_probe_payload = ("hello", type("S", (), {"version": "1"})(), "")
     panel._kilo_ollama_model_names = set()
     started: list[tuple] = []
     panel._start_kilo_task = lambda *a, **k: started.append((a, k))  # type: ignore[assignment]

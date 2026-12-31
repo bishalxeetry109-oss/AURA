@@ -831,30 +831,6 @@ class SettingsWorkspace(QWidget):
         self.temperature.setSingleStep(0.1)
         self._form_row(sampling, "Temperature", self.temperature, "ai sampling temperature creativity")
 
-        budget = self._group(layout, "Session budget")
-        self.budget_enabled = QCheckBox("Warn when session cost reaches")
-        self.session_budget = QDoubleSpinBox()
-        self.session_budget.setRange(0.01, 1000.0)
-        self.session_budget.setSingleStep(0.5)
-        self.budget_enabled.toggled.connect(self.session_budget.setEnabled)
-        budget_row = QWidget()
-        budget_row.setObjectName("settingsBudgetRow")
-        budget_layout = QHBoxLayout(budget_row)
-        budget_layout.setContentsMargins(0, 0, 0, 0)
-        budget_layout.setSpacing(8)
-        budget_layout.addWidget(self.budget_enabled)
-        budget_layout.addWidget(self.session_budget)
-        budget_unit = QLabel("USD")
-        budget_unit.setObjectName("settingsUnit")
-        budget_layout.addWidget(budget_unit)
-        budget_layout.addStretch(1)
-        self._form_row(
-            budget,
-            "Session cost cap",
-            budget_row,
-            "ai budget cost warn session spend usd limit",
-        )
-
     def _build_agent_page(self) -> None:
         _, layout = self._add_page(
             "Agent Safety",
@@ -955,9 +931,6 @@ class SettingsWorkspace(QWidget):
             bool(getattr(getattr(config, "kilo", None), "prewarm", True))
         )
         self.temperature.setValue(config.ai.temperature)
-        self.budget_enabled.setChecked(config.ai.session_budget_usd is not None)
-        self.session_budget.setEnabled(config.ai.session_budget_usd is not None)
-        self.session_budget.setValue(config.ai.session_budget_usd or 2.0)
         self._select_data(self.permission_mode, config.approval.mode)
         self._update_permission_description()
 
@@ -997,7 +970,6 @@ class SettingsWorkspace(QWidget):
         config.ai.local_only = self.local_only.isChecked()
         config.kilo.prewarm = self.kilo_prewarm.isChecked()
         config.ai.temperature = self.temperature.value()
-        config.ai.session_budget_usd = self.session_budget.value() if self.budget_enabled.isChecked() else None
         config.approval.mode = str(self.permission_mode.currentData())
         return config
 

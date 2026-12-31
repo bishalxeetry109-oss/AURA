@@ -6,7 +6,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from aura.ai.model_manager import ModelManager
-from aura.ai.usage_tracker import UsageTracker
 from aura.core.config import ConfigService
 from aura.core.events import EventBus
 from aura.core.process_supervisor import ProcessSupervisor
@@ -22,7 +21,6 @@ class AppState:
     storage: Storage = field(default_factory=Storage)
     process_supervisor: ProcessSupervisor = field(default_factory=ProcessSupervisor)
     model_manager: ModelManager | None = None
-    usage_tracker: UsageTracker | None = None
     agent_coordinator: Any = None
     controller: Any = None
 
@@ -33,11 +31,6 @@ class AppState:
             self.agent_coordinator = AgentCoordinator()
         cfg = self.config_service.load()
         self.model_manager = ModelManager(cfg)
-        self.usage_tracker = UsageTracker(
-            self.model_manager,
-            self.storage,
-            budget_usd=cfg.ai.session_budget_usd,
-        )
         # Ollama discovery is a network probe with a multi-second timeout;
         # run it off the startup path so the window can paint first.
         threading.Thread(

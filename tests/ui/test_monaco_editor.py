@@ -162,12 +162,9 @@ def test_editor_ai_api_native_editing_preview_and_ghost(qapp, tmp_path: Path) ->
     preview_edits = [
         {"startLine": 3, "startColumn": 1, "endLine": 3, "endColumn": 6, "text": "GAMMA"}
     ]
-    assert editor.preview_edits(preview_edits) is True
-    editor.reject_preview()
+    assert editor.preview_edits(preview_edits) is False
     assert "gamma" in editor.text()
-    assert editor.preview_edits(preview_edits) is True
-    assert editor.accept_preview() is True
-    assert "GAMMA" in editor.text()
+    assert editor.accept_preview() is False
 
     editor.set_ghost_text("suggestion")
     assert editor.editor.ghost_text == "suggestion"

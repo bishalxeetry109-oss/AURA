@@ -205,20 +205,25 @@ Next step (idle host): `python scripts/bench_agent_grade.py --model ollama/grani
 --model ollama/qwen2.5-coder:3b --model ollama/qwen2.5-coder:1.5b --json-out
 ~/.capy/work/grade.json`.
 
-**Matrix run (2026-12-30, ~23 min, report `~/.capy/work/phase_d_grade.json`):**
+**Matrix run (2026-12-30):**
 
-| Model | Score | Tool calls | Notes |
-|---|---:|---:|---|
-| `granite4.1:3b` | **2/4** | 1–3 per task | `fix_dedupe`, `is_balanced` pass; `parse_semver`, `fix_binary_search` fail check (tool edits written, content error) |
-| `qwen2.5-coder:3b` | 0/4 | 0 on completed tasks | first two tasks failed with no tool calls; last two aborted by ACP `initialize` timeout |
-| `qwen2.5-coder:1.5b` | 0/4 | 0 | all four aborted by ACP `initialize` timeout as the host slowed (infrastructure, not graded) |
+| Model | Score | Tool calls | Mean total | Report |
+|---|---:|---:|---:|---|
+| `granite4.1:3b` | **2/4** | 1–3 per task | 121 s | `~/.capy/work/phase_d_grade.json` |
+| `qwen2.5-coder:3b` | 0/4 | 0 | 37 s | `~/.capy/work/phase_d_qwen.json` |
+| `qwen2.5-coder:1.5b` | 0/4 | 0 | 21 s | `~/.capy/work/phase_d_qwen.json` |
 
-**Decision:** no promotion — `granite4.1:3b` is the only model that emits native tool
-calls and passes tasks on the real pipeline. `.kilocode/kilo.json` and the app config
-now select `ollama/granite4.1:3b` (model entry context 8192, output 1024, keep-alive
-1h). The Qwen timeouts are an infrastructure artifact of the harness creating a fresh
-Kilo process per task; re-check the Qwen rows on an idle host before drawing any
-conclusion about them.
+- Granite passed `fix_dedupe` and `is_balanced`; `parse_semver` and `fix_binary_search`
+  failed the check on the content it wrote. It is the only model emitting native tool
+  calls in the Kilo ACP pipeline.
+- A first Qwen pass was aborted by ACP `initialize` timeouts under host load; the
+  harness `startup_timeout` was raised 60 s → 180 s and the clean re-run completed all
+  eight tasks with no timeouts. Both Qwen models consistently reply with fenced JSON
+  tool calls in prose (e.g. `{"name":"read",...}`) instead of native ACP tool calls, so
+  no edit is executed and every task fails.
+- **Decision:** no promotion — `granite4.1:3b` stays the active model.
+  `.kilocode/kilo.json` and the app config select `ollama/granite4.1:3b` (context 8192,
+  output 1024, keep-alive 1h).
 
 Result (2026-12-30): `scripts/bench_agent_grade.py` in `code` mode with a
 fresh Kilo client per task and a stable workspace confirms granite performs
@@ -289,6 +294,17 @@ RESULT: PASS
 4.7 s warm TTFT and **98.7 % of the 4,098-token prompt served from the KV cache** — the
 warm-prefix path works end to end with the new output/tool caps. Report:
 `~/.capy/work/phase_g_warm_gate.json`.
+
+**Decode tail (2026-12-31 addendum):** in that gate the 136 completion tokens took
+~21 s after first text (**≈6.5 tok/s**), versus a simultaneous direct benchmark at a
+2,956-token prompt (`qwen2.5-coder:3b`, ctx 8192) of 19.7 tok/s prefill /
+11.7 tok/s decode. Decode is both context- and load-sensitive, so output length is the
+largest remaining per-turn cost: at ~7–12 tok/s a 1,024-token cap is still a 85–146 s
+worst-case tail. Next candidate lever: a concise-answer rule (applied 2026-12-31 as a
+single bullet in `.kilocode/rules/workflow.md` — "Reply concisely: state the outcome
+and check result; do not restate code or narrate steps") and a possible 512-token cap
+once real answer lengths are in `agent-turns.jsonl`. The rule is not yet measured; the
+cap was left at 1024.
 
 ---
 

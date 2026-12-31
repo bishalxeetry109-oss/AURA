@@ -114,8 +114,6 @@ class AISettings(BaseModel):
     model_name: str = ""
     temperature: float = 0.2
     top_p: float = 1.0
-    # Soft ceiling for a single agent session, in USD. None disables the warning.
-    session_budget_usd: float | None = 2.0
     # When true, block non-local model endpoints (best-effort).
     local_only: bool = False
     # Local Ollama/Kilo model limits (used when writing Kilo config).

@@ -323,33 +323,6 @@ def edit_for_scope(
     return {**rng, "text": replacement}
 
 
-def build_inline_edit_prompt(
-    instruction: str,
-    context: EditorContext,
-    scope: EditScope,
-    *,
-    extra_context: str = "",
-    language: str = "",
-) -> str:
-    lang = language or context.language or "text"
-    extra = f"\nAdditional context:\n{extra_context.strip()[:12000]}\n" if extra_context.strip() else ""
-    return (
-        "You are editing code inside an IDE through a read-only proposal channel.\n"
-        "Return ONLY the complete replacement code for the target scope. "
-        "Do not edit files, do not run tools, do not use markdown fences unless needed, "
-        "and do not repeat the entire file unless the scope is the whole file.\n"
-        "Preserve existing behavior outside the requested change and keep formatting consistent.\n\n"
-        f"File: {Path(context.path).name if context.path else 'Untitled'} ({lang})\n"
-        f"Target scope: {scope.label} (lines {scope.start_line}-{scope.end_line})\n"
-        f"Cursor: line {context.cursor.get('line', 1)}, column {context.cursor.get('column', 1)}\n"
-        f"Instruction: {instruction.strip()}\n{'=' * 60}\n"
-        f"Target code:\n{scope.original}\n{'=' * 60}\n"
-        f"Surrounding context:\n{context.surrounding.get('text', '')}\n"
-        f"{extra}"
-        "Replacement code:"
-    )
-
-
 def build_workspace_edit_prompt(
     instruction: str,
     context: EditorContext,
@@ -410,56 +383,6 @@ def parse_code_response(response: str) -> str:
     while lines and not lines[-1].strip():
         lines.pop()
     return "\n".join(lines)
-
-CHAT_ACTIONS: dict[str, tuple[str, str]] = {
-    "explain_selection": (
-        "Explain selected code",
-        "Explain the selected code in detail. Cover its purpose, control flow, inputs, "
-        "outputs, side effects, and any risky assumptions.",
-    ),
-    "refactor_selection": (
-        "Refactor selection",
-        "Refactor the selected code for clarity, safety, and maintainability without "
-        "changing its public behavior. Show the proposed replacement.",
-    ),
-    "fix_error": (
-        "Fix this error",
-        "Diagnose the current error using the attached diagnostics and surrounding code, "
-        "then propose a minimal fix.",
-    ),
-    "generate_tests": (
-        "Generate unit tests",
-        "Generate focused unit tests for the selected code or current file. Match the "
-        "project's test framework and cover edge cases.",
-    ),
-    "optimize_function": (
-        "Optimize function",
-        "Optimize the selected function/current function for performance and allocation "
-        "pressure while preserving behavior. Explain the tradeoffs.",
-    ),
-    "add_documentation": (
-        "Add documentation",
-        "Add clear documentation/docstrings for the selected code or current file "
-        "without changing runtime behavior.",
-    ),
-    "review_current_file": (
-        "Review current file",
-        "Review the current file for correctness bugs, edge cases, security issues, and "
-        "maintainability problems. Reference concrete lines.",
-    ),
-    "propose_fix": (
-        "Propose a fix",
-        "Investigate the selected code or current file and propose a correction with "
-        "file and line references, rationale, and tests that would verify it. "
-        "Do not modify files; provide the proposal for review only.",
-    ),
-    "apply_suggested_changes": (
-        "Propose a fix",
-        "Propose a correction for the active editor context without modifying files. "
-        "Show the suggested code, rationale, and verification tests.",
-    ),
-}
-
 
 CHAT_EDITOR_CONTEXT_MAX_CHARS = 12000
 

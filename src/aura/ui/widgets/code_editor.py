@@ -12,7 +12,6 @@ from typing import Any
 from aura.core.editor_ai_api import (
     normalize_edits,
     surrounding_context,
-    unified_diff_for_edits,
 )
 from aura.core.lsp_bridge import LSPBridge
 from aura.core.lsp_client import (
@@ -60,8 +59,6 @@ from aura.ui.theme.tokens import DARK as DEFAULT_TOKENS
 from aura.ui.widgets.code_editor_breadcrumb import _BreadcrumbBar
 from aura.ui.widgets.code_editor_inline import (
     PAIRS,
-    _InlineDiffPreview,
-    _InlinePromptBar,
     _language_id,
     _monaco_language,
     _preserve_case,
@@ -73,17 +70,8 @@ from aura.ui.widgets.code_editor_workers import (
 )
 from aura.ui.widgets.code_minimap import CodeMinimap
 from aura.ui.widgets.file_icons import file_icon, ui_icon
-from aura.ui.widgets.monaco_editor import MonacoEditorWidget, monaco_available, monaco_status
-
-try:
-    from PySide6.QtGui import QKeySequence, QShortcut  # type: ignore
-except Exception:  # pragma: no cover - PyQt6 fallback
-    try:
-        from PyQt6.QtGui import QKeySequence, QShortcut  # type: ignore
-    except Exception:
-        QShortcut = None  # type: ignore
-        QKeySequence = None  # type: ignore
 from aura.ui.widgets.highlighter import HAVE_PYGMENTS, PygmentsHighlighter
+from aura.ui.widgets.monaco_editor import MonacoEditorWidget, monaco_available, monaco_status
 
 MAX_HIGHLIGHT_BYTES = 2_000_000
 
@@ -2035,26 +2023,6 @@ class CodeEditorWidget(QPlainTextEdit):
             format_action = QAction("Format Document", menu)
             format_action.triggered.connect(lambda _checked=False, ed=parent_editor: ed.format_document())
             menu.addAction(format_action)
-            menu.addSeparator()
-            ai_menu = menu.addMenu("Agent Actions")
-            actions = [
-                ("Explain with Agent", "explain"),
-                ("Review for Bugs", "review"),
-                ("Refactor Code", "refactor"),
-                ("Fix this Error", "fix"),
-                ("Generate Unit Tests", "tests"),
-                ("Optimize Function", "optimize"),
-                ("Add Documentation", "docs"),
-                ("Propose a Fix", "apply"),
-                ("Explain Diagnostics", "diagnostics"),
-                ("Multi-file Edit with Agent", "multi_file"),
-            ]
-            for label, action_id in actions:
-                act = QAction(label, menu)
-                act.triggered.connect(
-                    lambda _checked=False, aid=action_id, ed=parent_editor: ed._emit_ai_action(aid)
-                )
-                ai_menu.addAction(act)
         menu.exec(event.globalPos())
 
 
@@ -2065,7 +2033,6 @@ class CodeEditor(QWidget):
     cursor_position_changed = Signal(int, int)
     save_requested = Signal()
     save_as_requested = Signal()
-    ai_action_requested = Signal(str, str, str)  # action, file_path, code
     breakpoint_toggled = Signal(str, int, bool)  # file_path, line, enabled
     file_activated = Signal(str)
     files_dropped = Signal(list)
@@ -2104,7 +2071,6 @@ class CodeEditor(QWidget):
         }
         self._symbol_cache_key: tuple | None = None
         self._symbol_cache: list[Any] = []
-        self._pending_ai_edits: list[dict[str, Any]] = []
         self._hover_coords = (1, 1)
         self._hover_worker: _HoverWorker | None = None
         self._hover_timer = QTimer(self)
@@ -2143,8 +2109,6 @@ class CodeEditor(QWidget):
             self.load(path)
         elif self._should_use_monaco():
             self._ensure_monaco()
-
-    inline_edit_requested = Signal(str, str)
 
     # -- breakpoints -------------------------------------------------------
     def set_breakpoints(self, lines) -> None:
@@ -2278,117 +2242,11 @@ class CodeEditor(QWidget):
             return width, False
         return None
 
-    # -- AI inline edit (Cursor Ctrl+K) -----------------------------------
-    def _ensure_inline_widgets(self) -> None:
-        if getattr(self, "_inline_prompt", None) is None:
-            self._inline_prompt = _InlinePromptBar(self)
-            self._inline_prompt.submitted.connect(self._on_inline_submit)
-        if getattr(self, "_inline_preview", None) is None:
-            self._inline_preview = _InlineDiffPreview(self._tokens, self)
-            self._inline_preview.accepted.connect(self._handle_preview_accept)
-            self._inline_preview.rejected.connect(self._handle_preview_reject)
-        if getattr(self, "_inline_shortcut", None) is None and QShortcut is not None:
-            self._inline_shortcut = QShortcut(QKeySequence("Ctrl+K"), self)
-            self._inline_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
-            self._inline_shortcut.activated.connect(self.show_inline_prompt)
-
-    def show_inline_prompt(self) -> None:
-        """Open the inline prompt anchored to the current selection."""
-        self._ensure_inline_widgets()
-        if self.engine_name() == "monaco":
-            selection = self.get_selection()
-            self._inline_selection = selection
-            self._inline_old = selection.get("text") or self._current_line_text()
-            self._inline_preview.hide()
-            prompt = self._inline_prompt
-            prompt.resize(max(self.width() - 24, 280), prompt.height())
-            prompt.move(12, 8)
-            prompt.show()
-            prompt.raise_()
-            prompt.input.setFocus()
-            prompt.input.selectAll()
-            return
-        cursor = self.editor.textCursor()
-        if not cursor.hasSelection():
-            cursor.select(QTextCursor.SelectionType.LineUnderCursor)
-            self.editor.setTextCursor(cursor)
-        self._inline_anchor = (cursor.selectionStart(), cursor.selectionEnd())
-        self._inline_old = cursor.selectedText().replace(chr(0x2029), chr(10))
-        self._inline_preview.hide()
-        prompt = self._inline_prompt
-        prompt.resize(max(self.width() - 24, 280), prompt.height())
-        prompt.move(12, self.editor.y() + 6)
-        prompt.show()
-        prompt.raise_()
-        prompt.input.setFocus()
-        prompt.input.selectAll()
-
-    def _current_line_text(self) -> str:
-        line = int(self.get_cursor_position().get("line", 1))
-        lines = self.text().splitlines()
-        if 1 <= line <= len(lines):
-            return lines[line - 1]
-        return ""
-
-    def _on_inline_submit(self, instruction: str) -> None:
-        self._inline_prompt.hide()
-        self.inline_edit_requested.emit(instruction, self._inline_old or "")
-
-    def _accept_inline_edit(self) -> None:
-        if self.engine_name() == "monaco":
-            selection = getattr(self, "_inline_selection", None) or {}
-            if selection.get("text"):
-                range_info = {
-                    "startLine": selection.get("startLine", 1),
-                    "startColumn": selection.get("startColumn", 1),
-                    "endLine": selection.get("endLine", selection.get("startLine", 1)),
-                    "endColumn": selection.get("endColumn", selection.get("startColumn", 1)),
-                }
-            else:
-                line = int(self.get_cursor_position().get("line", 1))
-                lines = self.text().splitlines()
-                content = lines[line - 1] if 1 <= line <= len(lines) else ""
-                range_info = {
-                    "startLine": line,
-                    "startColumn": 1,
-                    "endLine": line,
-                    "endColumn": len(content) + 1,
-                }
-            self.apply_edits([{**range_info, "text": self._inline_new or ""}])
-            self._dismiss_inline()
-            return
-        start, end = getattr(self, "_inline_anchor", (0, 0))
-        cursor = self.editor.textCursor()
-        cursor.setPosition(start)
-        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
-        cursor.insertText(self._inline_new or "")
-        self._dismiss_inline()
-
-    def _dismiss_inline(self) -> None:
-        self._inline_preview.hide()
-        self._inline_prompt.hide()
-
-    def _handle_preview_accept(self) -> None:
-        if self._pending_ai_edits:
-            self.accept_preview()
-        else:
-            self._accept_inline_edit()
-
-    def _handle_preview_reject(self) -> None:
-        if self._pending_ai_edits:
-            self.reject_preview()
-            self._dismiss_inline()
-        else:
-            self._dismiss_inline()
-
     def apply_theme(self, tokens: dict) -> None:
         self._tokens = tokens
         self.editor.apply_theme(tokens)
         if self._highlighter is not None:
             self._highlighter.set_colors(tokens["syntax"])
-        preview = getattr(self, "_inline_preview", None)
-        if preview is not None:
-            preview.set_tokens(tokens)
         minimap = getattr(self, "minimap", None)
         if minimap is not None:
             minimap.set_tokens(tokens)
@@ -2462,7 +2320,6 @@ class CodeEditor(QWidget):
         widget.cursor_changed.connect(self._on_monaco_cursor)
         widget.save_requested.connect(self._on_monaco_save_requested)
         widget.save_as_requested.connect(self.save_as_requested.emit)
-        widget.inline_edit_requested.connect(self._on_monaco_inline_action)
         widget.action_requested.connect(self._on_monaco_action)
         widget.apply_edits_requested.connect(self._on_monaco_apply_edits_requested)
         widget.failed.connect(self._on_monaco_failed)
@@ -2513,28 +2370,9 @@ class CodeEditor(QWidget):
         self._text_cache = text
         self.save_requested.emit()
 
-    def _on_monaco_inline_action(self, action: str, code: str) -> None:
-        if action == "inlineEdit":
-            self._inline_old = code
-            self._inline_selection = self.get_selection()
-            self._ensure_inline_widgets()
-            prompt = self._inline_prompt
-            prompt.resize(max(self.width() - 24, 280), prompt.height())
-            prompt.move(12, 8)
-            prompt.show()
-            prompt.raise_()
-            prompt.input.setFocus()
-            return
-        if action == "explain":
-            self.ai_action_requested.emit("explain", str(self.path or ""), code)
-            return
-        self._emit_ai_action(action)
-
     def _on_monaco_action(self, action: str, payload: str) -> None:
         if action == "navigationBlocked":
             self.engine_fallback.emit(f"Blocked external navigation: {payload}")
-            return
-        self.ai_action_requested.emit(action, str(self.path or ""), self.selected_or_all_text())
 
     def _on_monaco_apply_edits_requested(self, path: str, edits: list) -> None:
         tabs = self.parent()
@@ -3825,44 +3663,20 @@ class CodeEditor(QWidget):
         normalized = normalize_edits(edits)
         if not normalized:
             return False
-        self._pending_ai_edits = normalized
         if self.engine_name() == "monaco" and self._monaco is not None:
             self._monaco.preview_edits(normalized)
             return True
-        self._ensure_inline_widgets()
-        diff = unified_diff_for_edits(self.text(), normalized, self.path or "")
-        if not diff.strip():
-            return False
-        self._inline_preview.set_diff(diff)
-        self._inline_preview.resize(max(self.width() - 24, 320), self._inline_preview.sizeHint().height())
-        self._inline_preview.move(12, self.editor.y() + 6)
-        self._inline_preview.show()
-        self._inline_preview.raise_()
-        return True
+        return False
 
     def accept_preview(self) -> bool:
         if self.engine_name() == "monaco" and self._monaco is not None:
             self._monaco.accept_preview()
-            self._pending_ai_edits = []
             return True
-        edits = list(self._pending_ai_edits)
-        self._pending_ai_edits = []
-        preview = getattr(self, "_inline_preview", None)
-        if preview is not None:
-            preview.hide()
-        if not edits:
-            return False
-        self.apply_edits(edits)
-        return True
+        return False
 
     def reject_preview(self) -> None:
-        self._pending_ai_edits = []
         if self.engine_name() == "monaco" and self._monaco is not None:
             self._monaco.reject_preview()
-            return
-        preview = getattr(self, "_inline_preview", None)
-        if preview is not None:
-            preview.hide()
 
     def set_ghost_text(self, text: str) -> None:
         if self.engine_name() == "monaco" and self._monaco is not None:
@@ -4614,8 +4428,4 @@ class CodeEditor(QWidget):
         cursor.endEditBlock()
         return True
 
-    def _emit_ai_action(self, action: str) -> None:
-        code = self.selected_or_all_text()
-        if not code.strip():
-            return
-        self.ai_action_requested.emit(action, str(self.path or ""), code)
+

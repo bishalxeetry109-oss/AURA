@@ -85,7 +85,6 @@ class _FakeACPClient:
 def test_worker_fails_when_selected_model_cannot_be_set(qapp) -> None:
     client = _FakeACPClient(model_error=RuntimeError("model not advertised"))
     worker = KiloWorker(
-        None,
         client,  # type: ignore[arg-type]
         "hello",
         "ollama/missing:1b",
@@ -103,7 +102,6 @@ def test_worker_fails_when_selected_model_cannot_be_set(qapp) -> None:
 def test_worker_recovers_session_and_reports_replacement(qapp) -> None:
     client = _FakeACPClient(recovered="s2")
     worker = KiloWorker(
-        None,
         client,  # type: ignore[arg-type]
         "hello",
         "kilo/free",

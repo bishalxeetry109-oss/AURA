@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 
-from aura.ai.agent_response import inspect_assistant_response
 from aura.core.change_proposals import (
     ChangeProposalService,
     ProposalError,
@@ -106,8 +105,6 @@ def test_ordinary_prose_and_tool_call_json_are_not_proposals(tmp_path: Path) -> 
     )
     assert extract_proposal_payload(raw_tool) is None
     assert parse_proposal_response(raw_tool, root) is None
-    issues = inspect_assistant_response(raw_tool)
-    assert any(issue.kind == "malformed_tool_call" for issue in issues)
     assert (root / "service.py").read_text(encoding="utf-8") == "def run():\n    return 1\n"
 
 
