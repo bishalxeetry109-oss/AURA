@@ -225,6 +225,75 @@ def test_declining_kilo_legacy_mode_does_not_create_running_task(
     win.close()
 
 
+def test_kilo_acp_startup_failure_finalizes_task(qapp, tmp_path: Path, monkeypatch) -> None:
+    state = _isolated_state(tmp_path)
+    win = MainWindow(state)
+    win.open_workspace(str(tmp_path))
+    panel = win.chat_panel
+    monkeypatch.setattr(panel, "_ensure_kilo_ollama_config", lambda *_args: "")
+    monkeypatch.setattr(panel._change_tracker, "finalize_task", lambda *_args, **_kwargs: [])
+
+    class BrokenACPClient:
+        connected = False
+        initialized = False
+        capabilities = None
+
+        def connect(self, _cwd: str) -> None:
+            self.connected = True
+
+        def initialize(self) -> None:
+            raise RuntimeError("ACP handshake failed")
+
+        def shutdown(self) -> None:
+            return
+
+    monkeypatch.setattr(
+        "aura.ui.widgets.chat_panel.KiloACPClient", BrokenACPClient
+    )
+    panel._start_kilo_task(
+        "inspect this project",
+        KiloStatus(True, version="7.8.12", acp_supported=True),
+    )
+
+    task = state.storage.load_task(panel._kilo_task_id)
+    assert task is not None
+    assert task.state == "failed"
+    assert "ACP handshake failed" in task.failure_reason
+    assert not panel._timer.isActive()
+    assert panel.send_btn.isEnabled()
+    assert panel.cancel_btn.isHidden()
+    win.close()
+
+
+def test_send_during_ollama_probe_queues_and_runs_after_probe_failure(
+    qapp, tmp_path: Path, monkeypatch
+) -> None:
+    win = MainWindow(_isolated_state(tmp_path))
+    panel = win.chat_panel
+    panel._kilo_ollama_probe_pending = True
+    panel._kilo_ollama_probe_payload = (
+        "first prompt",
+        KiloStatus(True, version="7.8.12", acp_supported=True),
+        "first prompt",
+        None,
+    )
+    panel.input.setPlainText("second prompt")
+    routed: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        panel,
+        "_route_prompt",
+        lambda text, full_prompt, **_kwargs: routed.append((text, full_prompt)),
+    )
+
+    panel.send_message()
+    assert len(panel._kilo_queue) == 1
+    panel._on_ollama_probe_done("missing-model", set())
+
+    assert routed == [("second prompt", "second prompt")]
+    assert panel._kilo_queue == []
+    win.close()
+
+
 def test_kilo_failed_changes_keep_failed_task_state(qapp, tmp_path: Path, monkeypatch) -> None:
     state = _isolated_state(tmp_path)
     win = MainWindow(state)
