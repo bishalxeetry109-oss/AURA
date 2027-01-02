@@ -3525,8 +3525,7 @@ class ChatPanel(QWidget):
             )
             self._record_kilo_error(f"Ollama unreachable: {result}")
             self._set_status("Ollama unavailable")
-            self.input.setPlainText(shown_title)
-            self.send_btn.setEnabled(True)
+            self._finish_kilo_ollama_preflight_failure(shown_title)
             return
         names = {str(n).strip().lower() for n in result}
         self._kilo_ollama_model_names = names
@@ -3538,10 +3537,20 @@ class ChatPanel(QWidget):
             )
             self._record_kilo_error(f"Ollama model not installed: {wanted}")
             self._set_status("Ollama model missing")
-            self.input.setPlainText(shown_title)
-            self.send_btn.setEnabled(True)
+            self._finish_kilo_ollama_preflight_failure(shown_title)
             return
         self._start_kilo_task(text, status, display_title=display_title, deferred=deferred)
+
+    def _finish_kilo_ollama_preflight_failure(self, prompt: str) -> None:
+        if self._kilo_queue:
+            self._append_html(
+                f"<b>Not sent</b><br><pre style='white-space:pre-wrap'>{_esc(prompt)}</pre>"
+            )
+            self.input.clear()
+            self._dequeue_next()
+            return
+        self.input.setPlainText(prompt)
+        self.send_btn.setEnabled(True)
 
     def _kilo_mcp_specs(self, root: Path | None = None) -> list[dict]:
         """MCP servers for ``session/new``: the IDE context server first, then user servers."""
@@ -4292,14 +4301,10 @@ class ChatPanel(QWidget):
             if not self._kilo_acp_client.initialized:
                 self._kilo_acp_client.initialize()
         except Exception as exc:
-            self._append_html(
-                f"<i style='color:{self._tokens['error']}'>"
-                f"{_esc(f'Kilo ACP connection failed: {type(exc).__name__}: {exc}')}</i><br>"
+            self._on_kilo_failed(
+                f"Kilo ACP connection failed: {type(exc).__name__}: {exc}"
             )
-            self.send_btn.setEnabled(True)
-            self.cancel_btn.setVisible(False)
-            self.cancel_btn.setEnabled(False)
-            self._set_status("Kilo connection failed")
+            self._dequeue_next()
             return
 
         worker = KiloWorker(
@@ -5466,7 +5471,11 @@ class ChatPanel(QWidget):
             full_prompt = _AUTONOMOUS_PREAMBLE + full_prompt
         self._attached_contexts.clear()
         self._rebuild_context_bar()
-        if self._kilo_worker is not None or self._kilo_pending_prompt:
+        if (
+            self._kilo_worker is not None
+            or self._kilo_pending_prompt
+            or self._kilo_ollama_probe_pending
+        ):
             # Queue the message; it will run after the current task finishes.
             self._kilo_queue.append(
                 {"text": raw_text, "full_prompt": full_prompt, "deferred": None}
